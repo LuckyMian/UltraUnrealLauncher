@@ -1,0 +1,12 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0.0",
+  "FriendlyName": "UUL 测试内容插件",
+  "Description": "用于验证标准插件结构、Marketplace 复制和列表刷新。",
+  "Category": "UUL Tests",
+  "CreatedBy": "UltraUnrealLauncher",
+  "CanContainContent": true,
+  "EnabledByDefault": false,
+  "Installed": false
+}

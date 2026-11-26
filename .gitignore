@@ -1,0 +1,9 @@
+.conda/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.idea/
+.vscode/
+logs/
+plugin_backups/
+plugin_builds/

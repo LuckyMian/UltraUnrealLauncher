@@ -1,0 +1,1 @@
+此插件故意使用多层包装和不一致的目录名；安装后应位于 Marketplace/UULTestWrapped。

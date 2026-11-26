@@ -1,0 +1,12 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0.0",
+  "FriendlyName": "UUL 包装结构修正测试插件",
+  "Description": "用于验证多层包装定位、插件目录命名修正和 Marketplace 复制。",
+  "Category": "UUL Tests",
+  "CreatedBy": "UltraUnrealLauncher",
+  "CanContainContent": true,
+  "EnabledByDefault": false,
+  "Installed": false
+}
