@@ -4,6 +4,8 @@
 
 ## 新电脑部署（Windows）
 
+详细的 .conda 创建、验证、手动部署和排错步骤见 [docs/conda-environment-setup.md](docs/conda-environment-setup.md)。
+
 准备 Git、Node.js 20 或以上版本（含 npm）和 [Miniconda](https://docs.anaconda.com/miniconda/)。使用有权读取团队仓库的 GitHub 账号完成 Git 身份验证。
 
 ### 1. 同步 TeamAI 技能
