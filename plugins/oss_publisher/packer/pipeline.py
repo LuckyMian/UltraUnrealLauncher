@@ -154,6 +154,7 @@ class PackResult:
     previous_version: str | None = None
     built_at: str = ""
     build_fingerprint: str = ""
+    paks: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -184,14 +185,42 @@ def _physical_bytes(manifest: PakManifest, temp_root: Path, release_root: Path) 
     return total
 
 
-def _copy_runtime(build_dir: Path, release_dir: Path) -> None:
+def _find_non_ufs_manifest(build_dir: Path) -> Path | None:
+    direct = build_dir / "Manifest_NonUFSFiles_Win64.txt"
+    if direct.is_file():
+        return direct
+    for candidate in sorted(build_dir.glob("Manifest_NonUFSFiles_*.txt"), key=lambda p: p.name.lower()):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _copy_runtime(build_dir: Path, release_dir: Path) -> int:
     if not build_dir.is_dir():
-        return
+        return 0
     excluded_dirs = {".svn", ".git", "saved", "hotpack"}
-    for source in sorted(build_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
-        if not source.is_file():
-            continue
-        rel = source.relative_to(build_dir).as_posix()
+    non_ufs_manifest = _find_non_ufs_manifest(build_dir)
+    if non_ufs_manifest is not None:
+        # 优先按 UE 官方 NonUFS 清单精准拷贝运行时文件（.exe / Engine / Binaries），
+        # 彻底跳过无 -pak Stage 目录下的松散 .uasset/.umap 资产。
+        candidates = []
+        build_resolved = build_dir.resolve()
+        for rel in parse_manifest(non_ufs_manifest):
+            source = (build_dir / Path(*rel.split("/"))).resolve()
+            try:
+                source.relative_to(build_resolved)
+            except ValueError:
+                continue
+            if source.is_file():
+                candidates.append((rel, source))
+    else:
+        candidates = [
+            (source.relative_to(build_dir).as_posix(), source)
+            for source in sorted(build_dir.rglob("*"), key=lambda p: p.as_posix().lower())
+            if source.is_file()
+        ]
+    copied = 0
+    for rel, source in candidates:
         parts = rel.split("/")
         lower = rel.lower()
         if any(part.lower() in excluded_dirs for part in parts):
@@ -210,6 +239,8 @@ def _copy_runtime(build_dir: Path, release_dir: Path) -> None:
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
+        copied += 1
+    return copied
 
 
 def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> PackResult:
@@ -228,6 +259,16 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
     requested_project = request.project_name or _infer_project(project_root, build_dir, manifest_path)
     if not requested_project:
         raise PackError("无法推导 project_name", "ERR_INVALID_ARGS")
+    resolved_engine: Path = Path(request.engine_dir).expanduser().absolute() if request.engine_dir else project_root
+    if not request.engine_dir:
+        try:
+            from ..engine_resolver import discover_engines, match_engine_for_project
+            discovered = discover_engines()
+            matched = match_engine_for_project(project_root, discovered.engines)
+            if matched.engine and matched.engine.get("path"):
+                resolved_engine = Path(matched.engine["path"]).expanduser().resolve()
+        except Exception:
+            resolved_engine = project_root
     index_path = Path(request.cook_index_path) if request.cook_index_path else default_cook_index_path(project_root)
     _emit(emit, {"event": "phase", "phase": "stage_sync", "message": "正在同步 Stage"})
     with tempfile.TemporaryDirectory(prefix="releasetooss-pack-") as temp_name:
@@ -239,7 +280,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             manifest_path,
             cooked_dir,
             stage_root,
-            request.engine_dir or project_root,
+            resolved_engine,
             project_root,
             requested_project,
             cancel_event=cancel_event,
@@ -248,7 +289,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             manifest_path,
             cooked_dir,
             stage_root,
-            request.engine_dir or project_root,
+            resolved_engine,
             project_root,
             requested_project,
             hash_rels=[],
@@ -291,7 +332,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                 manifest_path,
                 cooked_dir,
                 stage_root,
-                request.engine_dir or project_root,
+                resolved_engine,
                 project_root,
                 requested_project,
                 cancel_event=cancel_event,
@@ -317,6 +358,23 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         version = compute_version(previous_version, strategy=request.strategy,
                                   effective_strategy=plan.effective_strategy,
                                   no_changes=plan.no_changes, override=request.version)
+        rebuilt_set = set(plan.rebuilt_ids)
+        pak_summaries = []
+        for entry in plan.manifest.paks:
+            file_rows = [
+                {"path": rel, "size": int(rec.size)}
+                for rel, rec in sorted(entry.files.items(), key=lambda pair: pair[0].lower())
+            ]
+            pak_summaries.append({
+                "id": entry.id,
+                "role": entry.role,
+                "is_container": bool(entry.is_container),
+                "artifacts": list(entry.artifacts),
+                "file_count": len(file_rows),
+                "total_bytes": sum(item["size"] for item in file_rows),
+                "rebuilt": entry.id in rebuilt_set,
+                "files": file_rows,
+            })
         result = PackResult(
             project_name=requested_project,
             release_dir=str(release_dir),
@@ -337,6 +395,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             pak_count=len(plan.manifest.paks),
             version=version,
             previous_version=previous_version,
+            paks=pak_summaries,
         )
         if config.dry_run:
             return result
@@ -344,7 +403,10 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         output = None
         if not plan.no_changes and plan.rebuilt_ids:
             _check_cancel(cancel_event)
-            executable = find_unrealpak(request.engine_dir, request.unrealpak)
+            executable = find_unrealpak(
+                request.engine_dir or (resolved_engine if resolved_engine != project_root else None),
+                request.unrealpak,
+            )
             output = build_plan(
                 plan,
                 sources,
@@ -396,6 +458,10 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         release_dir.mkdir(parents=True, exist_ok=True)
         _reject_links(release_dir / requested_project)
         _copy_runtime(build_dir, release_dir)
+        if not any(path.is_file() for path in release_dir.glob("*.exe")):
+            result.warnings.append(
+                "Release 目录未检测到顶层 .exe 可执行文件；请先执行“构建运行时 (Build+Stage)”或指定包含可执行文件的打包输出目录 (build_dir)。"
+            )
         pak_root = release_dir / requested_project / "Content" / "Paks"
         pak_root.mkdir(parents=True, exist_ok=True)
         new_artifacts = _artifact_paths(manifest)

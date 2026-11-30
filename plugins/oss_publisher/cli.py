@@ -93,6 +93,16 @@ def parser():
     iterate.add_argument('--iterate', dest='iterate', action='store_true')
     iterate.add_argument('--no-iterate', dest='iterate', action='store_false')
     cook.set_defaults(iterate=None)
+    stage = commands.add_parser('stage')
+    stage.add_argument('--project-root', required=True)
+    stage.add_argument('--engine-dir', default='')
+    stage.add_argument('--build-dir', default=None)
+    stage.add_argument('--cook-config', choices=('Shipping', 'Development'), default='Shipping')
+    stage.add_argument('--platform', default='Win64')
+    skip_cook_group = stage.add_mutually_exclusive_group()
+    skip_cook_group.add_argument('--skip-cook', dest='skip_cook', action='store_true')
+    skip_cook_group.add_argument('--with-cook', dest='skip_cook', action='store_false')
+    stage.set_defaults(skip_cook=None)
     return root
 
 

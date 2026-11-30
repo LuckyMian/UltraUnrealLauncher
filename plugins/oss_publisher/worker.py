@@ -21,7 +21,7 @@ from plugins.oss_publisher.core.scanner import scan_dir
 from plugins.oss_publisher.core.storage import FSStore
 from plugins.oss_publisher.core.verify import verify_remote
 from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
-from plugins.oss_publisher.packer.cooker import CookRequest, run_cook
+from plugins.oss_publisher.packer.cooker import CookRequest, StageRequest, run_cook, run_stage
 
 SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN')
 
@@ -207,10 +207,23 @@ def execute(operation, params, emit, cancel_event):
             platform=params.get('platform', 'Win64'), log_file=params.get('log_file'),
         )
         return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
+    if operation == 'stage':
+        if not params.get('project_root'):
+            raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
+        request = StageRequest(
+            project_root=params['project_root'],
+            engine_dir=params.get('engine_dir', ''),
+            build_dir=params.get('build_dir') or None,
+            cook_config=params.get('cook_config', 'Shipping'),
+            platform=params.get('platform', 'Win64'),
+            skip_cook=params.get('skip_cook'),
+            log_file=params.get('log_file'),
+        )
+        return run_stage(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'verify':
         return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
             prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
-    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish 或 cook')
+    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、cook 或 stage')
 
 
 def error_event(exc):
