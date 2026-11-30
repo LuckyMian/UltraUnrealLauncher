@@ -1,0 +1,287 @@
+"""UUL QProcess 后台入口：stdin 单请求，stdout UTF-8 JSONL。"""
+from concurrent.futures import CancelledError
+from dataclasses import fields
+from datetime import datetime, timezone
+import json
+import hashlib
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from plugins.oss_publisher.core import contract as c
+from plugins.oss_publisher.core.diff import diff_manifests, format_diff_summary
+from plugins.oss_publisher.core.options import ScanOptions
+from plugins.oss_publisher.core.publisher import PublishConfig, publish_release
+from plugins.oss_publisher.core.scanner import scan_dir
+from plugins.oss_publisher.core.storage import FSStore
+from plugins.oss_publisher.core.verify import verify_remote
+from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
+from plugins.oss_publisher.packer.cooker import CookRequest, run_cook
+
+SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN')
+
+
+def secret_values(params):
+    values = [os.environ.get(name, '') for name in SECRET_NAMES]
+    if isinstance(params, dict):
+        values.extend(params.get(name, '') for name in ('access_key_id', 'access_key_secret', 'security_token'))
+    return sorted({s for s in values if isinstance(s, str) and s}, key=len, reverse=True)
+
+
+def redact(value, secrets):
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, '[REDACTED]')
+        return value
+    if isinstance(value, dict):
+        return {redact(k, secrets): redact(v, secrets) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(v, secrets) for v in value]
+    return value
+
+
+class EventWriter:
+    def __init__(self, params=None, log_file=None):
+        self.secrets = secret_values(params)
+        self._lock = threading.RLock()
+        self._log = None
+        if log_file:
+            path = Path(log_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._log = path.open('a', encoding='utf-8', newline='\n')
+
+    def __call__(self, event):
+        with self._lock:
+            event = redact({'ts': c.format_utc_rfc3339(datetime.now(timezone.utc)), **event}, self.secrets)
+            line = json.dumps(event, ensure_ascii=False, allow_nan=False)
+            print(line, flush=True)
+            if self._log:
+                self._log.write(line + '\n')
+                self._log.flush()
+
+    def close(self):
+        if self._log:
+            self._log.close()
+
+
+def make_store(params):
+    if params.get('local_store'):
+        return FSStore(params['local_store'])
+    from plugins.oss_publisher.core.oss_store import OSSConfig, OSSStore
+    config = OSSConfig(**{name: params.get(name, os.environ.get(env, '')) for name, env in
+        (('endpoint', 'OSS_ENDPOINT'), ('region', 'OSS_REGION'), ('bucket', 'OSS_BUCKET'))},
+        **{name: os.environ.get(env) or params.get(name, '') for name, env in
+        (('access_key_id', 'OSS_ACCESS_KEY_ID'), ('access_key_secret', 'OSS_ACCESS_KEY_SECRET'), ('security_token', 'OSS_SECURITY_TOKEN'))})
+    return OSSStore(config)
+
+
+def _normal_params(params):
+    if not isinstance(params, dict):
+        raise ValueError('params 必须是 JSON 对象')
+    values = dict(params)
+    for source, dest in (('dir', 'release_dir'), ('root_dir', 'release_dir'), ('project', 'project_name'), ('notes', 'release_notes'), ('exclude', 'exclude_globs')):
+        if source in values:
+            if dest in values:
+                raise ValueError(f'不能同时指定 {source} 和 {dest}')
+            values[dest] = values.pop(source)
+    for name in ('dry_run', 'skip_latest', 'force', 'include_readme', 'markdown', 'follow_symlinks',
+                 'allow_shadowed_deletes', 'force_full_hash', 'verify_after_publish'):
+        if name in values and type(values[name]) is not bool:
+            raise ValueError(f'{name} 必须是布尔值')
+    for name in ('workers', 'concurrency', 'max_attempts', 'split_size_mb'):
+        if name in values and type(values[name]) is not int:
+            raise ValueError(f'{name} 必须是整数')
+    for name in ('exclude_globs', 'preserved_user_dirs'):
+        if name in values and (type(values[name]) is not list or any(type(x) is not str for x in values[name])):
+            raise ValueError(f'{name} 必须是字符串数组')
+    values.setdefault('prefix', os.environ.get('OSS_PREFIX', ''))
+    values.setdefault('latest_cache_control', os.environ.get('OSS_LATEST_CACHE_CONTROL', c.CACHE_CONTROL_LATEST_DEFAULT))
+    return values
+
+
+def _scan(params, emit, cancel_event):
+    allowed = {f.name for f in fields(ScanOptions)} - {'on_progress', 'cancel_event'}
+    opts = {k: v for k, v in params.items() if k in allowed}
+    if opts.get('workers', 0) < 0 or opts.get('workers', 0) > 64:
+        raise ValueError('扫描线程数必须为 0 到 64')
+    emit({'event': 'phase', 'phase': 'scan', 'message': '正在校验并扫描 Release 目录'})
+
+    def progress(p):
+        emit({'event': 'progress', 'phase': p.phase, 'completed': p.completed_files, 'total': p.total_files,
+              'bytes_done': p.hashed_bytes, 'bytes_total': p.total_bytes, 'speed_bps': 0, 'current_item': p.current_path})
+    return scan_dir(params['release_dir'], ScanOptions(**opts, on_progress=progress, cancel_event=cancel_event))
+
+
+def execute(operation, params, emit, cancel_event):
+    params = _normal_params(params)
+    if operation == 'pack-and-publish':
+        operation = 'pack_and_publish'
+    if operation in ('pack', 'pack_and_publish'):
+        for name in ('project_root',):
+            if not params.get(name):
+                raise PackError(f'缺少参数: {name}', 'ERR_INVALID_ARGS')
+        pack_keys = {
+            'project_root', 'release_dir', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak',
+            'project_name', 'pack_mode', 'strategy', 'split_size_mb', 'io_compression_format',
+            'allow_shadowed_deletes', 'force_full_hash', 'dry_run', 'cook_index_path',
+            'bloat_warn_patch_count', 'bloat_warn_shadowed_bytes', 'bloat_warn_ratio',
+            'version',
+        }
+        request = PackRequest(**{k: params[k] for k in pack_keys if k in params})
+        packed = run_pack_pipeline(request, emit=emit, cancel_event=cancel_event).to_dict()
+        if operation == 'pack':
+            return packed
+        if request.dry_run:
+            return {'pack': packed, 'publish': None}
+        allowed = {f.name for f in fields(PublishConfig)}
+        publish_params = {k: v for k, v in params.items() if k in allowed}
+        publish_params.setdefault('release_dir', packed.get('release_dir', str(request.release_dir or '')))
+        if not publish_params.get('version'):
+            publish_params['version'] = packed.get('version', '')
+        published = publish_release(make_store(params), PublishConfig(**publish_params), emit, cancel_event)
+        result = {'pack': packed, 'publish': published.to_dict()}
+        if params.get('verify_after_publish'):
+            verify_channel = None if params.get('skip_latest') else params.get('channel', 'stable')
+            verify_version = params.get('version') if params.get('skip_latest') else None
+            verified = verify_remote(make_store(params), verify_channel, verify_version, emit,
+                                     prefix=params.get('prefix', ''), concurrency=params.get('concurrency', 4),
+                                     cancel_event=cancel_event)
+            result['verify'] = verified.to_dict()
+        return result
+    if operation == 'scan':
+        manifest = _scan(params, emit, cancel_event)
+        if params.get('out'):
+            Path(params['out']).write_bytes(c.marshal_canonical_json(manifest))
+        return manifest.to_dict()
+    if operation == 'diff':
+        def load(name):
+            value = params[name]
+            if name == 'old' and value == 'remote_latest':
+                from plugins.oss_publisher.core.options import check_cancel
+                from plugins.oss_publisher.core.publisher import PublishError
+                check_cancel(cancel_event)
+                emit({'event': 'phase', 'phase': 'diff', 'message': '正在读取远端最新清单'})
+                store = make_store(params)
+                channel = params.get('channel', 'stable')
+                latest_raw = store.get_bytes(c.join_prefix(params['prefix'], c.latest_key_for_channel(channel)))
+                latest = c.LatestInfo.from_dict(c.load_json(latest_raw))
+                if latest.channel != channel:
+                    raise PublishError('渠道入口不一致', 'ERR_INTEGRITY')
+                check_cancel(cancel_event)
+                raw = store.get_bytes(c.join_prefix(params['prefix'], latest.manifest_key))
+                if len(raw) != latest.manifest_size or hashlib.sha256(raw).hexdigest() != latest.manifest_sha256:
+                    raise PublishError('远端清单 SHA-256 或大小不一致', 'ERR_INTEGRITY')
+                manifest = c.Manifest.from_dict(c.load_json(raw))
+                c.validate_manifest_matches_latest(manifest, latest)
+                return manifest
+            if isinstance(value, dict):
+                return c.Manifest.from_dict(value)
+            path = Path(value)
+            if path.is_dir():
+                options = {**params, 'release_dir': path, 'version': params.get(name + '_version', name)}
+                return _scan(options, emit, cancel_event)
+            return c.Manifest.from_dict(c.load_json(path.read_bytes()))
+        summary = diff_manifests(load('old'), load('new'))
+        report = format_diff_summary(summary, params.get('markdown', False))
+        if params.get('out'):
+            Path(params['out']).write_text(report, encoding='utf-8')
+        return {**summary.to_dict(), 'report': report}
+    if operation == 'publish':
+        allowed = {f.name for f in fields(PublishConfig)}
+        config = PublishConfig(**{k: v for k, v in params.items() if k in allowed})
+        return publish_release(make_store(params), config, emit, cancel_event).to_dict()
+    if operation == 'cook':
+        required = ('project_root',)
+        for name in required:
+            if not params.get(name):
+                raise PackError(f'缺少参数: {name}', 'ERR_INVALID_ARGS')
+        request = CookRequest(
+            project_root=params['project_root'], engine_dir=params.get('engine_dir', ''),
+            cook_config=params.get('cook_config', 'Shipping'), pack_mode=params.get('pack_mode', 'io'),
+            strategy=params.get('strategy', 'patch'), iterate=params.get('iterate'),
+            platform=params.get('platform', 'Win64'), log_file=params.get('log_file'),
+        )
+        return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
+    if operation == 'verify':
+        return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
+            prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
+    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish 或 cook')
+
+
+def error_event(exc):
+    if isinstance(exc, PackError):
+        event = {'event': 'error', 'code': exc.code, 'message': str(exc)}
+        if exc.details is not None:
+            event['details'] = exc.details
+        status = 130 if exc.code == 'ERR_CANCELLED' else 2 if exc.code == 'ERR_INVALID_ARGS' else 1
+        return event, status
+    if isinstance(exc, CancelledError):
+        return {'event': 'error', 'code': 'ERR_CANCELLED', 'message': '操作已取消'}, 130
+    code = getattr(exc, 'code', None) or ('ERR_INVALID_ARGS' if isinstance(exc, (ValueError, TypeError, KeyError)) else 'ERR_STORAGE')
+    event = {'event': 'error', 'code': code, 'message': str(exc)}
+    if getattr(exc, 'details', None) is not None:
+        event['details'] = exc.details
+    return event, 2 if code == 'ERR_INVALID_ARGS' else 1
+
+
+def watch_cancel_file(path, cancel_event, stop_event):
+    """GUI-only cooperative cancellation; the JSON request format is unchanged."""
+    while not stop_event.is_set():
+        try:
+            if path.exists():
+                cancel_event.set()
+                return
+        except OSError:
+            cancel_event.set()
+            return
+        stop_event.wait(0.05)
+
+
+def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+    cancel_event = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: cancel_event.set())
+    writer = EventWriter()
+    monitor_stop = threading.Event()
+    monitor = None
+    try:
+        request = c.load_json(sys.stdin.read())
+        params = request.get('params', {})
+        # Install redaction before opening the requested log path, whose errors
+        # may include a credential-shaped string supplied in the request.
+        writer.secrets = secret_values(params)
+        writer = EventWriter(params, request.get('log_file'))
+        cancel_file = os.environ.get('RELEASETOOSS_CANCEL_FILE')
+        if cancel_file:
+            path = Path(cancel_file)
+            # Catch a cancel click during process startup before doing any work.
+            if path.exists():
+                cancel_event.set()
+            monitor = threading.Thread(target=watch_cancel_file, args=(path, cancel_event, monitor_stop), daemon=True)
+            monitor.start()
+        operation = request.get('operation')
+        data = execute(operation, params, writer, cancel_event)
+        ok = data.get('ok', True)
+        writer({'event': 'result', 'operation': operation, 'ok': ok, 'data': data})
+        return 0 if ok else 1
+    except Exception as exc:
+        event, status = error_event(exc)
+        writer(event)
+        return status
+    finally:
+        monitor_stop.set()
+        if monitor is not None:
+            monitor.join(timeout=0.2)
+        writer.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

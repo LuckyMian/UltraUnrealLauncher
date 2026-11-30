@@ -1,0 +1,436 @@
+"""End-to-end local packaging pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+
+from .config import PackConfig, PackError
+from .cook_index import (
+    compute_fingerprint,
+    cook_metadata_paths,
+    default_cook_index_path,
+    load_index,
+    matches,
+    save_index,
+    stat_extras,
+)
+from .guards import check_required_global_artifacts, check_uproject_plugin_consistency, verify_effective_records
+from .manifest import PakManifest
+from .planner import plan_pack
+from .stage_sync import SourceFile, collect_source_files, parse_manifest, sync_stage
+from .unrealpak import build_plan, find_unrealpak
+from .versioning import compute_build_fingerprint, compute_version
+
+
+def _utc() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _sha1_bytes(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        while True:
+            chunk = stream.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _manifest_bytes(manifest: PakManifest) -> bytes:
+    return (json.dumps(manifest.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _reject_links(path: Path) -> None:
+    current = path.absolute()
+    parts = list(current.parts)
+    if not parts:
+        return
+    probe = Path(parts[0])
+    for part in parts[1:]:
+        probe = probe / part
+        try:
+            info = probe.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            raise PackError(f"release_dir 不允许符号链接或目录联接: {path}", "ERR_UNSAFE_PATH", [str(path)])
+
+
+def _infer_project(project_root: Path, build_dir: Path, manifest_path: Path | None) -> str:
+    candidates = sorted(project_root.glob("*.uproject"), key=lambda p: p.name.lower())
+    if candidates:
+        return candidates[0].stem
+    if manifest_path and manifest_path.is_file():
+        for rel in parse_manifest(manifest_path):
+            first = rel.split("/", 1)[0]
+            if first.lower() != "engine":
+                return first
+    exes = sorted(build_dir.glob("*.exe"), key=lambda p: p.name.lower())
+    if exes:
+        return exes[0].stem
+    return project_root.name
+
+
+def _find_manifest(project_root: Path, build_dir: Path) -> Path | None:
+    preferred = build_dir / "Manifest_UFSFiles_Win64.txt"
+    fallback = project_root / "Saved" / "StagedBuilds" / "Windows" / "Manifest_UFSFiles_Win64.txt"
+    for path in (preferred, fallback):
+        if path.is_file():
+            return path
+    return None
+
+
+def _fallback_manifest(cooked_dir: Path, path: Path) -> Path:
+    lines = []
+    for item in sorted(cooked_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(cooked_dir).as_posix()
+        if any(part.lower() in {"metadata", "saved", ".git", ".svn"} for part in rel.split("/")):
+            continue
+        lines.append(rel)
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8", newline="\n")
+    return path
+
+
+@dataclass
+class PackRequest:
+    project_root: str | Path
+    release_dir: str | Path | None = None
+    build_dir: str | Path | None = None
+    cooked_dir: str | Path | None = None
+    engine_dir: str | Path | None = None
+    unrealpak: str | Path | None = None
+    project_name: str = ""
+    pack_mode: str = "io"
+    strategy: str = "patch"
+    split_size_mb: int = 256
+    io_compression_format: str = "Zlib"
+    allow_shadowed_deletes: bool = False
+    force_full_hash: bool = False
+    dry_run: bool = False
+    cook_index_path: str | Path | None = None
+    bloat_warn_patch_count: int = 10
+    bloat_warn_shadowed_bytes: int = 2 * 1024**3
+    bloat_warn_ratio: float = 0.20
+    version: str = ""
+
+
+@dataclass
+class PackResult:
+    project_name: str
+    release_dir: str
+    pack_mode: str
+    requested_strategy: str
+    effective_strategy: str
+    downgrade_reason: str | None = None
+    dry_run: bool = False
+    no_changes: bool = False
+    hash_skipped: bool = False
+    rebuilt_ids: list[str] = field(default_factory=list)
+    added_count: int = 0
+    modified_count: int = 0
+    deleted_count: int = 0
+    sensitive_deleted: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    bloat_stats: dict = field(default_factory=dict)
+    artifacts_written: list[str] = field(default_factory=list)
+    artifacts_deleted: list[str] = field(default_factory=list)
+    pak_count: int = 0
+    version: str = ""
+    previous_version: str | None = None
+    built_at: str = ""
+    build_fingerprint: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _emit(emit, event: dict) -> None:
+    if emit:
+        emit(event)
+
+
+def _check_cancel(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise PackError("操作已取消", "ERR_CANCELLED")
+
+
+def _artifact_paths(manifest: PakManifest) -> set[str]:
+    return set(manifest.global_artifacts) | {path for entry in manifest.paks for path in entry.artifacts}
+
+
+def _physical_bytes(manifest: PakManifest, temp_root: Path, release_root: Path) -> int:
+    total = 0
+    for rel in _artifact_paths(manifest):
+        candidate = temp_root / rel.replace("\\", "/")
+        if not candidate.is_file():
+            candidate = release_root / rel.replace("\\", "/")
+        if candidate.is_file():
+            total += candidate.stat().st_size
+    return total
+
+
+def _copy_runtime(build_dir: Path, release_dir: Path) -> None:
+    if not build_dir.is_dir():
+        return
+    excluded_dirs = {".svn", ".git", "saved", "hotpack"}
+    for source in sorted(build_dir.rglob("*"), key=lambda p: p.as_posix().lower()):
+        if not source.is_file():
+            continue
+        rel = source.relative_to(build_dir).as_posix()
+        parts = rel.split("/")
+        lower = rel.lower()
+        if any(part.lower() in excluded_dirs for part in parts):
+            continue
+        if parts[-1].lower().startswith("manifest_") and parts[-1].lower().endswith(".txt"):
+            continue
+        if parts[-1].lower() in {"pakmanifest.json", "readme.md"}:
+            continue
+        if "/content/paks/" in f"/{lower}" or lower.endswith((".pak", ".utoc", ".ucas")):
+            continue
+        destination = release_dir / Path(*parts)
+        try:
+            if source.resolve() == destination.resolve():
+                continue
+        except OSError:
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+
+def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> PackResult:
+    if not isinstance(request, PackRequest):
+        raise PackError("request 必须是 PackRequest", "ERR_INVALID_ARGS")
+    project_root = Path(request.project_root).expanduser().absolute()
+    build_dir = Path(request.build_dir or project_root / "Windows").expanduser().absolute()
+    cooked_dir = Path(request.cooked_dir or project_root / "Saved" / "Cooked" / "Windows").expanduser().absolute()
+    release_dir = Path(request.release_dir or project_root / "Release").expanduser().absolute()
+    if release_dir == project_root or project_root.is_relative_to(release_dir) or release_dir.is_relative_to(cooked_dir):
+        raise PackError("release_dir 路径不安全", "ERR_INVALID_ARGS")
+    _reject_links(release_dir)
+    if not project_root.is_dir() or not cooked_dir.is_dir():
+        raise PackError("project_root 或 cooked_dir 不存在", "ERR_INVALID_ARGS")
+    manifest_path = _find_manifest(project_root, build_dir)
+    requested_project = request.project_name or _infer_project(project_root, build_dir, manifest_path)
+    if not requested_project:
+        raise PackError("无法推导 project_name", "ERR_INVALID_ARGS")
+    index_path = Path(request.cook_index_path) if request.cook_index_path else default_cook_index_path(project_root)
+    _emit(emit, {"event": "phase", "phase": "stage_sync", "message": "正在同步 Stage"})
+    with tempfile.TemporaryDirectory(prefix="releasetooss-pack-") as temp_name:
+        temp_root = Path(temp_name)
+        stage_root = temp_root / "stage"
+        if manifest_path is None:
+            manifest_path = _fallback_manifest(cooked_dir, temp_root / "Manifest_UFSFiles_Win64.txt")
+        sync_stage(
+            manifest_path,
+            cooked_dir,
+            stage_root,
+            request.engine_dir or project_root,
+            project_root,
+            requested_project,
+            cancel_event=cancel_event,
+        )
+        metadata_sources = collect_source_files(
+            manifest_path,
+            cooked_dir,
+            stage_root,
+            request.engine_dir or project_root,
+            project_root,
+            requested_project,
+            hash_rels=[],
+            cancel_event=cancel_event,
+        )
+        fingerprint = compute_fingerprint(
+            metadata_sources,
+            extras=stat_extras(cook_metadata_paths(cooked_dir, manifest_path)),
+        )
+        previous = PakManifest.load(release_dir / "PakManifest.json") if (release_dir / "PakManifest.json").is_file() else None
+        previous_index = load_index(index_path)
+        previous_manifest_sha = None
+        previous_manifest_path = release_dir / "PakManifest.json"
+        if previous_manifest_path.is_file():
+            try:
+                previous_manifest_sha = _sha1_bytes(previous_manifest_path.read_bytes())
+            except OSError:
+                previous_manifest_sha = None
+        try:
+            previous_split = int(previous_index.get("split_size_mb", -1)) if previous_index else -1
+        except (TypeError, ValueError):
+            previous_split = -1
+        hash_skipped = bool(
+            not request.force_full_hash
+            and previous_index
+            and previous_index.get("project_name") == requested_project
+            and previous_index.get("mode") == request.pack_mode
+            and previous_split == int(request.split_size_mb)
+            and matches(previous_index, fingerprint, previous_manifest_sha)
+        )
+        _emit(emit, {"event": "phase", "phase": "hash_diff", "hash_skipped": hash_skipped, "total": len(metadata_sources)})
+        if hash_skipped and previous is not None:
+            old_records = previous.effective_files()
+            sources = [
+                SourceFile(item.rel, item.src, item.size, old_records.get(item.rel).sha1 if item.rel in old_records else item.sha1, item.mtime_ns)
+                for item in metadata_sources
+            ]
+        else:
+            sources = collect_source_files(
+                manifest_path,
+                cooked_dir,
+                stage_root,
+                request.engine_dir or project_root,
+                project_root,
+                requested_project,
+                cancel_event=cancel_event,
+            )
+        config = PackConfig(
+            pack_mode=request.pack_mode,
+            strategy=request.strategy,
+            split_size_mb=request.split_size_mb,
+            io_compression_format=request.io_compression_format,
+            allow_shadowed_deletes=request.allow_shadowed_deletes,
+            force_full_hash=request.force_full_hash,
+            dry_run=request.dry_run,
+            bloat_warn_patch_count=request.bloat_warn_patch_count,
+            bloat_warn_shadowed_bytes=request.bloat_warn_shadowed_bytes,
+            bloat_warn_ratio=request.bloat_warn_ratio,
+        )
+        _emit(emit, {"event": "phase", "phase": "plan_paks", "message": "正在规划分包"})
+        check_uproject_plugin_consistency(sources, requested_project)
+        plan = plan_pack(requested_project, sources, previous, config)
+        check_required_global_artifacts(cooked_dir, sources, plan.manifest)
+        verify_effective_records(plan.manifest, sources)
+        previous_version = previous.version if previous else None
+        version = compute_version(previous_version, strategy=request.strategy,
+                                  effective_strategy=plan.effective_strategy,
+                                  no_changes=plan.no_changes, override=request.version)
+        result = PackResult(
+            project_name=requested_project,
+            release_dir=str(release_dir),
+            pack_mode=config.pack_mode,
+            requested_strategy=config.strategy,
+            effective_strategy=plan.effective_strategy,
+            downgrade_reason=plan.downgrade_reason,
+            dry_run=config.dry_run,
+            no_changes=plan.no_changes,
+            hash_skipped=hash_skipped,
+            rebuilt_ids=sorted(plan.rebuilt_ids),
+            added_count=len(plan.added),
+            modified_count=len(plan.modified),
+            deleted_count=len(plan.deleted),
+            sensitive_deleted=list(plan.sensitive_deleted),
+            warnings=list(plan.warnings),
+            bloat_stats=dict(plan.manifest.bloat_stats),
+            pak_count=len(plan.manifest.paks),
+            version=version,
+            previous_version=previous_version,
+        )
+        if config.dry_run:
+            return result
+        _emit(emit, {"event": "phase", "phase": "unrealpak", "message": "正在执行 UnrealPak"})
+        output = None
+        if not plan.no_changes and plan.rebuilt_ids:
+            _check_cancel(cancel_event)
+            executable = find_unrealpak(request.engine_dir, request.unrealpak)
+            output = build_plan(
+                plan,
+                sources,
+                unrealpak=executable,
+                out_root=temp_root,
+                cooked_root=cooked_dir,
+                project_name=requested_project,
+                io_compression_format=config.io_compression_format,
+                emit=emit,
+                cancel_event=cancel_event,
+            )
+        _emit(emit, {"event": "phase", "phase": "guard_verify", "message": "正在核对构建产物"})
+        _check_cancel(cancel_event)
+        manifest = plan.manifest
+        manifest.version = version
+        manifest.previous_version = previous_version
+        complete_previous = bool(previous and previous.version and previous.built_at and previous.build_fingerprint)
+        if plan.no_changes and complete_previous:
+            manifest.version = previous.version
+            manifest.built_at = previous.built_at
+            manifest.build_fingerprint = previous.build_fingerprint
+        else:
+            manifest.built_at = _utc()
+            logical_files = [(source.rel, source.size, source.sha1) for source in sources]
+            artifact_records = []
+            for rel in sorted(_artifact_paths(manifest)):
+                candidate = temp_root / rel.replace("\\", "/")
+                if not candidate.is_file():
+                    candidate = release_dir / rel.replace("\\", "/")
+                if candidate.is_file():
+                    artifact_records.append((rel, candidate.stat().st_size, _sha256_file(candidate)))
+                else:
+                    artifact_records.append((rel, 0, ""))
+            manifest.build_fingerprint = compute_build_fingerprint(
+                requested_project, config.pack_mode, config.split_size_mb,
+                plan.effective_strategy, final_artifacts=artifact_records,
+                logical_files=logical_files,
+            )
+        result.build_fingerprint = manifest.build_fingerprint or ""
+        result.built_at = manifest.built_at or ""
+        if output is not None and output.warnings:
+            result.warnings.extend(output.warnings)
+        manifest.bloat_stats["physical_pak_bytes"] = _physical_bytes(manifest, temp_root, release_dir)
+        manifest_bytes = _manifest_bytes(manifest)
+        (temp_root / "PakManifest.json").write_bytes(manifest_bytes)
+        verify_effective_records(manifest, sources)
+        _emit(emit, {"event": "phase", "phase": "commit_release", "message": "正在提交 Release"})
+        _check_cancel(cancel_event)
+        release_dir.mkdir(parents=True, exist_ok=True)
+        _reject_links(release_dir / requested_project)
+        _copy_runtime(build_dir, release_dir)
+        pak_root = release_dir / requested_project / "Content" / "Paks"
+        pak_root.mkdir(parents=True, exist_ok=True)
+        new_artifacts = _artifact_paths(manifest)
+        written: list[str] = []
+        for rel in sorted(new_artifacts, key=str.lower):
+            source = temp_root / rel.replace("\\", "/")
+            destination = release_dir / rel.replace("\\", "/")
+            if source.is_file():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+                written.append(rel)
+        existing = list(pak_root.glob("*.pak")) + list(pak_root.glob("*.utoc")) + list(pak_root.glob("*.ucas"))
+        deleted_artifacts: list[str] = []
+        for path in existing:
+            rel = path.relative_to(release_dir).as_posix()
+            if rel not in new_artifacts:
+                path.unlink()
+                deleted_artifacts.append(rel)
+        manifest_path_out = release_dir / "PakManifest.json"
+        temporary_manifest = manifest_path_out.with_suffix(".json.tmp")
+        temporary_manifest.write_bytes(manifest_bytes)
+        os.replace(temporary_manifest, manifest_path_out)
+        save_index(
+            index_path,
+            fingerprint=fingerprint,
+            project_name=requested_project,
+            mode=config.pack_mode,
+            split_size_mb=config.split_size_mb,
+            manifest_sha1=_sha1_bytes(manifest_bytes),
+            published_at=_utc(),
+        )
+        result.artifacts_written = written
+        result.artifacts_deleted = deleted_artifacts
+        result.bloat_stats = dict(manifest.bloat_stats)
+        return result
+
+
+__all__ = ["PackRequest", "PackResult", "run_pack_pipeline"]

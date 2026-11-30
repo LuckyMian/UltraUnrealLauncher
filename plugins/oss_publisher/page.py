@@ -1,0 +1,1139 @@
+"""Publisher workbench: all filesystem/network work runs in a QProcess."""
+import codecs
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sys
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QVBoxLayout, QWidget,
+)
+
+from .config_store import ConfigStore, LOCAL_PACK_DEFAULTS, PRESET_FIELDS, export_preset_file, import_preset_file
+
+
+class _PathComboBox(QComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(True)
+        self.activated.connect(self._apply_selected_path)
+
+    def _apply_selected_path(self, index):
+        data = self.itemData(index)
+        if isinstance(data, str) and data:
+            self.setEditText(data)
+
+    def text(self):
+        current = self.currentText().strip()
+        index = self.currentIndex()
+        if index >= 0 and current == self.itemText(index).strip():
+            data = self.itemData(index)
+            if isinstance(data, str) and data:
+                return data
+        return current
+
+    def setText(self, value):
+        self.setEditText(str(value))
+
+SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN')
+
+
+def redact_text(text, secrets):
+    for value in sorted((s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(value, '[REDACTED]')
+    return text
+
+
+def configure_table(table, labels, widths):
+    table.setColumnCount(len(labels))
+    table.setHorizontalHeaderLabels(labels)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+    table.horizontalHeader().setStretchLastSection(False)
+    for index, width in enumerate(widths):
+        table.setColumnWidth(index, width)
+    table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    table.setAlternatingRowColors(True)
+    table.setStyleSheet('QTableWidget { background: #202836; alternate-background-color: #263143; color: #e8edf5; gridline-color: #39465b; } QHeaderView::section { background: #2b374b; color: #e8edf5; padding: 5px; border: 1px solid #39465b; }')
+
+
+class WorkerJob(QObject):
+    event_received = Signal(dict)
+    completed = Signal(bool)
+    busy_changed = Signal(bool)
+
+    def __init__(self, parent=None, worker_path=None):
+        super().__init__(parent)
+        self.worker_path = Path(worker_path) if worker_path else Path(__file__).with_name('worker.py')
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        self.process.readyReadStandardOutput.connect(self._stdout)
+        self.process.readyReadStandardError.connect(self._stderr)
+        self.process.started.connect(self._started)
+        self.process.finished.connect(self._finished)
+        self.process.errorOccurred.connect(self._process_error)
+        self.timeout = QTimer(self)
+        self.timeout.setSingleShot(True)
+        self.timeout.timeout.connect(self._timed_out)
+        self.kill_timer = QTimer(self)
+        self.kill_timer.setSingleShot(True)
+        self.kill_timer.timeout.connect(self.process.kill)
+        self.busy = False
+        self.last_result = None
+        self.last_log_dir = None
+        self._buffer = b''
+        self._stderr_buffer = ''
+        self._decoder = codecs.getincrementaldecoder('utf-8')('replace')
+        self._secrets = []
+        self._request = b''
+        self._cancelled = False
+        self._failed = False
+        self._cancel_file = None
+
+    def start(self, operation, params, project_root, credentials=None, timeout_ms=None):
+        if self.busy:
+            raise RuntimeError('已有任务运行中')
+        self.last_result = None
+        self._buffer = b''
+        self._stderr_buffer = ''
+        self._decoder.reset()
+        self._failed = self._cancelled = False
+        env = QProcessEnvironment.systemEnvironment()
+        for key, value in (credentials or {}).items():
+            if key in SECRET_NAMES and value:
+                env.insert(key, value)
+        self._secrets = [env.value(key) for key in SECRET_NAMES if env.value(key)]
+        env.insert('PYTHONUTF8', '1')
+        task_id = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid4().hex[:8]
+        self.last_log_dir = Path(project_root) / 'logs/oss_publisher' / task_id
+        self._cancel_file = self.last_log_dir / 'cancel.requested'
+        env.insert('RELEASETOOSS_CANCEL_FILE', str(self._cancel_file))
+        self.process.setProcessEnvironment(env)
+        request = {'operation': operation, 'task_id': task_id,
+                   'log_file': str(self.last_log_dir / 'worker.log'), 'params': params}
+        self._request = json.dumps(request, ensure_ascii=False).encode('utf-8')
+        self.busy = True
+        self.busy_changed.emit(True)
+        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'cook')
+        self.timeout.start(timeout_ms if timeout_ms is not None else (7_200_000 if long_operation else 300_000))
+        self.process.start(sys.executable, [str(self.worker_path)])
+
+    def _started(self):
+        self.process.write(self._request)
+        self._request = b''
+        self.process.closeWriteChannel()
+
+    def _local_event(self, message, code='ERR_WORKER'):
+        self.event_received.emit({'event': 'error', 'code': code,
+                                  'message': redact_text(message, self._secrets)})
+
+    def _stdout(self):
+        self._buffer += bytes(self.process.readAllStandardOutput())
+        if len(self._buffer) > 64 << 20:
+            self._failed = True
+            self._local_event('后台输出超出限制')
+            self.cancel()
+            self._buffer = b''
+            return
+        while b'\n' in self._buffer:
+            line, self._buffer = self._buffer.split(b'\n', 1)
+            if line.strip():
+                try:
+                    event = json.loads(redact_text(line.decode('utf-8'), self._secrets))
+                    if not isinstance(event, dict) or 'event' not in event:
+                        raise ValueError('事件格式无效')
+                    if event['event'] == 'result':
+                        self.last_result = event
+                    if event['event'] == 'error':
+                        self._failed = True
+                    self.event_received.emit(event)
+                except (ValueError, UnicodeError):
+                    self._failed = True
+                    self._local_event('后台输出不是有效的 UTF-8 JSON 事件')
+
+    def _stderr(self):
+        self._stderr_buffer += self._decoder.decode(bytes(self.process.readAllStandardError()))
+        while '\n' in self._stderr_buffer:
+            message, self._stderr_buffer = self._stderr_buffer.split('\n', 1)
+            self._stderr_line(message)
+        if len(self._stderr_buffer) > 4 << 20:
+            self._stderr_buffer = ''
+            self._failed = True
+            self._local_event('后台错误输出超出限制')
+            self.cancel()
+
+    def _stderr_line(self, message):
+        if message:
+            self.event_received.emit({'event': 'log', 'level': 'WARNING',
+                                      'message': redact_text(message, self._secrets)})
+
+    def _process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._failed = True
+            self._local_event('无法启动后台任务：' + self.process.errorString())
+            self._finish(False)
+
+    def _finished(self, code, status):
+        self._stdout()
+        self._stderr()
+        self._stderr_line(self._stderr_buffer + self._decoder.decode(b'', final=True))
+        self._stderr_buffer = ''
+        if self._buffer.strip():
+            self._failed = True
+            self._local_event('后台输出不完整')
+            self._buffer = b''
+        ok = code == 0 and status == QProcess.ExitStatus.NormalExit and not self._failed and not self._cancelled and bool(self.last_result and self.last_result.get('ok'))
+        if not ok and not self._failed and not self._cancelled:
+            self._local_event(f'后台任务异常结束（退出码 {code}）')
+        self._finish(ok)
+
+    def _finish(self, ok):
+        if not self.busy:
+            return
+        self.timeout.stop()
+        self.kill_timer.stop()
+        self.busy = False
+        self._request = b''
+        self.busy_changed.emit(False)
+        self.completed.emit(ok)
+
+    def _timed_out(self):
+        self._failed = True
+        self._local_event('任务超时，已停止；可重试，已上传对象会自动复用', 'ERR_TIMEOUT')
+        self.cancel()
+
+    def cancel(self):
+        if self.busy and not self._cancelled:
+            self._cancelled = True
+            # Windows console workers do not receive a portable SIGTERM from
+            # QProcess. Let the real worker unwind its private snapshots first.
+            try:
+                self._cancel_file.parent.mkdir(parents=True, exist_ok=True)
+                self._cancel_file.touch()
+            except OSError:
+                self.process.terminate()
+            self.kill_timer.start(1500)
+
+    def shutdown(self):
+        self.timeout.stop()
+        self.kill_timer.stop()
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self.cancel()
+            if not self.process.waitForFinished(300):
+                self.process.kill()
+                self.process.waitForFinished(1500)
+        self._finish(False)
+        self._secrets.clear()
+
+
+class OssPublisherPage(QWidget):
+    def __init__(self, context, storage=None, parent=None):
+        super().__init__(parent)
+        self.context = context
+        self.config = ConfigStore(storage)
+        self.dialogs = []
+        self.manifest = None
+        self.fields = {}
+        self.credential_fields = {}
+        self.pack_fields = {}
+        self._preset_id = ''
+        self._closing = False
+        self._last_error = ''
+        self._auto_release_dir = ''
+        self._auto_project_name = ''
+        self._auto_preset_name = ''
+        self._auto_engine_dir = ''
+        self._engine_process = None
+        self._engine_timer = QTimer(self)
+        self._engine_timer.setSingleShot(True)
+        self._engine_timer.timeout.connect(self._engine_discovery_timeout)
+        self._engine_buffer = b''
+        self.setStyleSheet('QTabWidget::pane { border: 1px solid #39465b; } QTabBar::tab { background: #202836; color: #a4b2c8; padding: 7px 14px; } QTabBar::tab:selected { background: #2b374b; color: #e8edf5; } QPushButton:disabled { background: #2b374b; color: #7a889e; } QProgressBar { background: #202836; color: #e8edf5; border: 1px solid #39465b; text-align: center; } QProgressBar::chunk { background: #3478db; }')
+        self.job = WorkerJob(self)
+        self.job.event_received.connect(self._event)
+        self.job.busy_changed.connect(self._busy)
+        self.job.completed.connect(self._completed)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(36, 32, 36, 32)
+        layout.setSpacing(16)
+        title = QLabel('OSS 发布管理')
+        title.setObjectName('title')
+        layout.addWidget(title)
+        description = QLabel('面向 UE Windows 打包产物：无头 Cook、三档分包（FULL / PATCH / COMPACT）、自动版本与阿里云 OSS/CDN 原子发布。')
+        description.setObjectName('description')
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        self.notice = QLabel('本地模式可离线演练；真实发布前请核对工程、渠道和目标存储。')
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+
+        preset_row = QHBoxLayout()
+        self.presets = QComboBox()
+        self.presets.currentIndexChanged.connect(self._select_preset)
+        preset_row.addWidget(self.presets, 1)
+        self.preset_buttons = []
+        for text, callback in [('新建预设', self.new_preset), ('保存预设', self.save_preset),
+                               ('另存为预设…', self.export_preset), ('从文件读取预设…', self.import_preset),
+                               ('删除预设', self.delete_preset)]:
+            button = QPushButton(text)
+            button.clicked.connect(callback)
+            self.preset_buttons.append(button)
+            preset_row.addWidget(button)
+        layout.addLayout(preset_row)
+
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+
+        local_tab = QWidget()
+        local_tab.setObjectName('moduleCard')
+        local_layout = QVBoxLayout(local_tab)
+        local_form = QFormLayout()
+
+        self.fields['project_root'] = QLineEdit()
+        project_row = QHBoxLayout()
+        project_row.addWidget(self.fields['project_root'], 1)
+        browse_project = QPushButton('浏览…')
+        browse_project.clicked.connect(lambda: self._browse(self.fields['project_root']))
+        project_row.addWidget(browse_project)
+        local_form.addRow('UE 工程根目录', project_row)
+        self.pack_fields['project_root'] = self.fields['project_root']
+
+        self.fields['release_dir'] = QLineEdit()
+        release_row = QHBoxLayout()
+        release_row.addWidget(self.fields['release_dir'], 1)
+        browse_release = QPushButton('浏览…')
+        browse_release.clicked.connect(lambda: self._browse(self.fields['release_dir'], manual=True))
+        release_row.addWidget(browse_release)
+        reset_release = QPushButton('恢复默认')
+        reset_release.clicked.connect(self._reset_release_dir)
+        release_row.addWidget(reset_release)
+        self.release_default_button = reset_release
+        local_form.addRow('Release 目录', release_row)
+        self.pack_fields['release_dir'] = self.fields['release_dir']
+
+        for key, label in [('build_dir', '打包输出目录，可留空'), ('cooked_dir', 'Cooked 目录，可留空')]:
+            edit = self._edit(key)
+            self.pack_fields[key] = edit
+            row = QHBoxLayout()
+            row.addWidget(edit, 1)
+            browse = QPushButton('浏览…')
+            browse.clicked.connect(lambda _checked=False, target=edit: self._browse(target, manual=True))
+            row.addWidget(browse)
+            local_form.addRow(label, row)
+
+        self.fields['engine_dir'] = _PathComboBox()
+        self.pack_fields['engine_dir'] = self.fields['engine_dir']
+        engine_row = QHBoxLayout()
+        engine_row.addWidget(self.fields['engine_dir'], 1)
+        self.refresh_engine_button = QPushButton('刷新引擎')
+        self.refresh_engine_button.clicked.connect(self._refresh_engines)
+        engine_row.addWidget(self.refresh_engine_button)
+        browse_engine = QPushButton('浏览…')
+        browse_engine.clicked.connect(lambda: self._browse(self.fields['engine_dir'], manual=True))
+        engine_row.addWidget(browse_engine)
+        local_form.addRow('UE 引擎目录', engine_row)
+        self.engine_status = QLabel('正在读取「引擎管理」列表…')
+        self.engine_status.setWordWrap(True)
+        local_form.addRow('', self.engine_status)
+
+        unrealpak = self._edit('unrealpak_path')
+        self.pack_fields['unrealpak_path'] = unrealpak
+        unrealpak_row = QHBoxLayout()
+        unrealpak_row.addWidget(unrealpak, 1)
+        browse_unrealpak = QPushButton('浏览…')
+        browse_unrealpak.clicked.connect(lambda: self._browse_file(unrealpak, manual=True))
+        unrealpak_row.addWidget(browse_unrealpak)
+        local_form.addRow('UnrealPak.exe，可选覆盖', unrealpak_row)
+
+        self.pack_mode = QComboBox()
+        self.pack_mode.addItem('IoStore', 'io')
+        self.pack_mode.addItem('经典 Pak', 'pak')
+        self.cook_config = QComboBox()
+        self.cook_config.addItems(['Shipping', 'Development'])
+        self.split_pak_size_mb = QSpinBox()
+        self.split_pak_size_mb.setRange(0, 4095)
+        self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
+        self.io_compression_format = self._edit('io_compression_format')
+        self.pack_fields['io_compression_format'] = self.io_compression_format
+        self.bloat_warn_patch_count = QSpinBox()
+        self.bloat_warn_patch_count.setRange(0, 1000000)
+        self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
+        self.bloat_warn_ratio_pct = QSpinBox()
+        self.bloat_warn_ratio_pct.setRange(0, 100)
+        self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
+        local_form.addRow('打包格式', self.pack_mode)
+        local_form.addRow('分包上限 MB', self.split_pak_size_mb)
+        local_form.addRow('IoStore 压缩格式', self.io_compression_format)
+        local_form.addRow('Cook 配置档', self.cook_config)
+        local_form.addRow('补丁包提醒阈值', self.bloat_warn_patch_count)
+        local_form.addRow('膨胀率提醒阈值 %', self.bloat_warn_ratio_pct)
+        local_layout.addLayout(local_form)
+        self.bloat_status = QLabel('包体健康度：尚未读取 PakManifest.json')
+        self.bloat_status.setWordWrap(True)
+        local_layout.addWidget(self.bloat_status)
+        self.compact_button = QPushButton('切换为瘦身合包 (COMPACT)')
+        self.compact_button.clicked.connect(lambda: self.pack_strategy.setCurrentIndex(self.pack_strategy.findData('compact')))
+        self.compact_button.setVisible(False)
+        local_layout.addWidget(self.compact_button)
+        self.allow_shadowed_deletes = QCheckBox('允许覆盖删除（仅本次）')
+        self.allow_shadowed_deletes.setToolTip('不写入预设，仅对当前打包任务生效')
+        local_layout.addWidget(self.allow_shadowed_deletes)
+
+        publish_tab = QWidget()
+        publish_tab.setObjectName('moduleCard')
+        form = QFormLayout(publish_tab)
+        for key, label in [('preset_name', '预设名称'), ('project_name', '工程名'), ('version', '版本号'), ('release_notes', '发布说明')]:
+            edit = self._edit(key)
+            form.addRow(label, edit)
+        self.fields['preset_name'].setPlaceholderText('默认使用工程名')
+        self.fields['version'].setPlaceholderText('留空则自动读取 PakManifest.json')
+        self.channel = QComboBox()
+        self.channel.setEditable(True)
+        self.channel.addItems(['stable', 'beta', 'canary'])
+        self.concurrency = QSpinBox()
+        self.concurrency.setRange(1, 64)
+        self.concurrency.setValue(4)
+        row = QHBoxLayout()
+        row.addWidget(self.channel, 1)
+        row.addWidget(QLabel('并发数'))
+        row.addWidget(self.concurrency)
+        form.addRow('渠道', row)
+        self.skip_latest = QCheckBox('仅预发（不更新 latest.json）')
+        self.force = QCheckBox('强制覆盖同版本')
+        self.force.toggled.connect(self._confirm_force)
+        row = QHBoxLayout()
+        row.addWidget(self.skip_latest)
+        row.addWidget(self.force)
+        form.addRow(row)
+
+        storage_tab = QWidget()
+        storage_tab.setObjectName('moduleCard')
+        storage_form = QGridLayout(storage_tab)
+        self.local_mode = QCheckBox('本地测试存储（FSStore，无需阿里云凭证）')
+        storage_form.addWidget(self.local_mode, 0, 0, 1, 4)
+        storage_fields = [('endpoint', 'OSS Endpoint'), ('region', 'Region'), ('bucket', 'Bucket'), ('prefix', '工程 Prefix'), ('cdn_base_url', 'CDN 下载地址'), ('local_store_dir', '本地存储目录'), ('latest_cache_control', '入口缓存策略')]
+        for index, (key, label) in enumerate(storage_fields):
+            row, column = 1 + index // 2, (index % 2) * 2
+            storage_form.addWidget(QLabel(label), row, column)
+            storage_form.addWidget(self._edit(key), row, column + 1)
+        configured = all(os.environ.get(key) for key in SECRET_NAMES[:2])
+        hint = QLabel('凭证来源：已检测到环境变量' if configured else '凭证来源：未检测到完整环境变量；可输入仅本次有效的凭证')
+        hint.setWordWrap(True)
+        storage_form.addWidget(hint, 5, 0, 1, 4)
+        for index, (key, label) in enumerate(zip(SECRET_NAMES, ('临时 Key ID', '临时 Secret', '临时 Token'))):
+            edit = QLineEdit()
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+            self.credential_fields[key] = edit
+            row, column = 6 + index // 2, (index % 2) * 2
+            storage_form.addWidget(QLabel(label), row, column)
+            storage_form.addWidget(edit, row, column + 1)
+        storage_form.setColumnStretch(1, 1)
+        storage_form.setColumnStretch(3, 1)
+
+        self.tabs.addTab(local_tab, '本地打包')
+        self.tabs.addTab(publish_tab, '发布参数')
+        self.tabs.addTab(storage_tab, '存储与凭证')
+        self.tabs.setCurrentIndex(0)
+
+        strategy_bar = QHBoxLayout()
+        strategy_bar.addWidget(QLabel('打包模式'))
+        self.pack_strategy = QComboBox()
+        self.pack_strategy.addItem('PATCH（增量补丁 · +0.01）', 'patch')
+        self.pack_strategy.addItem('COMPACT（瘦身合包 · +0.1）', 'compact')
+        self.pack_strategy.addItem('FULL（全量重排 · +1.0）', 'full')
+        strategy_bar.addWidget(self.pack_strategy)
+        self.version_preview_label = QLabel()
+        self.version_preview_label.setWordWrap(True)
+        strategy_bar.addWidget(self.version_preview_label, 1)
+        layout.addLayout(strategy_bar)
+
+        self.table = QTableWidget()
+        configure_table(self.table, ['分包/分组 ID', '类型/模式', '文件数', '体积', '状态/说明'], [220, 110, 80, 110, 240])
+        self.table.setMinimumHeight(150)
+        self.table.cellDoubleClicked.connect(self._show_group)
+        layout.addWidget(self.table)
+
+        operations = QGridLayout()
+        self.actions = {}
+        operation_buttons = [
+            ('cook', 'Cook 工程'), ('pack_dry_run', '打包预览 (Dry-Run)'), ('pack', '仅本地打包'), ('pack_and_publish', '打包并发布'),
+            ('scan', '预检扫描'), ('diff', '双版本 Diff'), ('dry_run', '试运行 (Dry-Run)'), ('publish', '开始发布'),
+            ('verify', '远端校验 (Verify)'),
+        ]
+        for index, (key, text) in enumerate(operation_buttons):
+            button = QPushButton(text)
+            button.clicked.connect(lambda checked=False, op=key: self.run_operation(op))
+            self.actions[key] = button
+            operations.addWidget(button, index // 4, index % 4)
+        self.cancel_button = QPushButton('取消任务')
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.job.cancel)
+        operations.addWidget(self.cancel_button, 2, 3)
+        layout.addLayout(operations)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        layout.addWidget(self.progress)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(10000)
+        self.log.setMinimumHeight(120)
+        layout.addWidget(self.log)
+        open_logs = QPushButton('打开日志目录')
+        open_logs.clicked.connect(self.open_logs)
+        layout.addWidget(open_logs)
+
+        self.fields['latest_cache_control'].setText('public, max-age=30, must-revalidate')
+        self.local_mode.toggled.connect(self._storage_mode)
+        self.fields['project_root'].textChanged.connect(self._project_root_changed)
+        self.fields['release_dir'].textChanged.connect(self._release_dir_changed)
+        self.pack_strategy.currentIndexChanged.connect(lambda _index: self.refresh_version_preview())
+        self._refresh_presets()
+        self._storage_mode()
+        self._local_pack_mode()
+        self._refresh_engines()
+        self.refresh_bloat_status()
+        if self.config.storage_error:
+            self.notice.setText('配置文件损坏，原文件已保留。请修复或移走后重新打开页面；当前仍可手动填写并操作。')
+
+    def _project_name_from_root(self, root: str) -> str:
+        path = Path(root).expanduser()
+        projects = sorted(path.glob('*.uproject'), key=lambda item: item.name.casefold()) if path.is_dir() else []
+        return projects[0].stem if projects else (path.name if str(root).strip() else '')
+
+    def _project_root_changed(self, text):
+        root = text.strip()
+        project_name = self._project_name_from_root(root)
+        current_project = self.fields['project_name'].text().strip()
+        if project_name and (not current_project or current_project == self._auto_project_name):
+            self.fields['project_name'].setText(project_name)
+            self._auto_project_name = project_name
+        preset_name = self.fields['preset_name'].text().strip()
+        old_defaults = {'新工程预设', '未命名预设', '默认使用工程名'}
+        if project_name and (not preset_name or preset_name in old_defaults or preset_name == self._auto_preset_name):
+            self.fields['preset_name'].setText(project_name)
+            self._auto_preset_name = project_name
+        if root:
+            auto_release = str(Path(root).expanduser() / 'Release')
+            current_release = self.fields['release_dir'].text().strip()
+            if not current_release or current_release == self._auto_release_dir:
+                self._auto_release_dir = auto_release
+                self.fields['release_dir'].setText(auto_release)
+        self._match_project_engine()
+        self.refresh_bloat_status()
+        self.refresh_version_preview()
+
+    def _release_dir_changed(self, text):
+        value = text.strip()
+        if value and value != self._auto_release_dir:
+            self._auto_release_dir = ''
+        self.refresh_bloat_status()
+        self.refresh_version_preview()
+
+    def _reset_release_dir(self):
+        root = self.fields['project_root'].text().strip()
+        if root:
+            self._auto_release_dir = str(Path(root).expanduser() / 'Release')
+            self.fields['release_dir'].setText(self._auto_release_dir)
+        else:
+            self.fields['release_dir'].clear()
+            self._auto_release_dir = ''
+
+    def _match_project_engine(self):
+        root = self.fields['project_root'].text().strip()
+        if not root:
+            return
+        current = self.fields['engine_dir'].text().strip()
+        if current and current != self._auto_engine_dir:
+            return
+        try:
+            from .engine_resolver import match_engine_for_project
+            result = match_engine_for_project(root, getattr(self, '_engine_rows', []))
+        except (OSError, ValueError) as exc:
+            self.engine_status.setText(f'引擎匹配失败：{exc}')
+            return
+        if result.engine:
+            path = result.engine.get('path', '')
+            self._auto_engine_dir = path
+            self.fields['engine_dir'].setText(path)
+            self.engine_status.setText(f'已从「引擎管理」自动匹配：{result.message}')
+        else:
+            self.engine_status.setText(f'{result.message}；可从下拉列表选择或点击「浏览…」手动设置。')
+
+    def _set_engine_rows(self, rows):
+        self._engine_rows = [row for row in rows if isinstance(row, dict) and row.get('path')]
+        current = self.fields['engine_dir'].text().strip()
+        self.fields['engine_dir'].blockSignals(True)
+        self.fields['engine_dir'].clear()
+        for row in self._engine_rows:
+            self.fields['engine_dir'].addItem(f"UE {row.get('version', '未知')} — {row.get('path', '')}", row.get('path', ''))
+        self.fields['engine_dir'].setEditText(current)
+        self.fields['engine_dir'].blockSignals(False)
+        self._match_project_engine()
+
+    def _refresh_engines(self):
+        if self._closing:
+            return
+        from .engine_resolver import load_uul_manual_engines
+        self._set_engine_rows(load_uul_manual_engines())
+        self.engine_status.setText('正在后台扫描「引擎管理」已注册引擎…')
+        self._engine_timer.stop()
+        if self._engine_process is not None and self._engine_process.state() != QProcess.ProcessState.NotRunning:
+            self._engine_process.kill()
+            self._engine_process.waitForFinished(500)
+        self._engine_buffer = b''
+        self._engine_process = QProcess(self)
+        self._engine_process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        self._engine_process.readyReadStandardOutput.connect(self._engine_buffer_update)
+        self._engine_process.finished.connect(self._engine_discovery_finished)
+        self._engine_process.start(sys.executable, [str(Path(__file__).with_name('engine_resolver.py')), 'discover'])
+        self._engine_timer.start(15000)
+
+    def _engine_buffer_update(self):
+        if self._engine_process is not None:
+            self._engine_buffer += bytes(self._engine_process.readAllStandardOutput())
+
+    def _engine_discovery_timeout(self):
+        if self._closing:
+            return
+        if self._engine_process is not None and self._engine_process.state() != QProcess.ProcessState.NotRunning:
+            self._engine_process.kill()
+            self.engine_status.setText('引擎自动发现超时，可点击「刷新引擎」重试或手动设置路径。')
+
+    def _engine_discovery_finished(self, _code, _status):
+        self._engine_timer.stop()
+        if self._closing:
+            return
+        self._engine_buffer_update()
+        try:
+            data = json.loads(self._engine_buffer.decode('utf-8'))
+            rows = data.get('engines', []) if isinstance(data, dict) else []
+            merged = {str(row.get('path')).casefold(): row for row in getattr(self, '_engine_rows', [])}
+            for row in rows:
+                if isinstance(row, dict) and row.get('path'):
+                    merged[str(row['path']).casefold()] = row
+            self._set_engine_rows(list(merged.values()))
+            errors = data.get('errors', []) if isinstance(data, dict) else []
+            if errors:
+                self.engine_status.setText('；'.join(str(item) for item in errors))
+            elif self._engine_rows:
+                self.engine_status.setText(f'已从「引擎管理」加载 {len(self._engine_rows)} 个引擎。')
+            else:
+                self.engine_status.setText('未在「引擎管理」中发现引擎，可点击「浏览…」手动设置。')
+        except (UnicodeError, ValueError, TypeError, AttributeError):
+            self.engine_status.setText('无法读取「引擎管理」扫描结果，请手动设置引擎目录。')
+        self._match_project_engine()
+
+    def refresh_version_preview(self):
+        strategy = self.pack_strategy.currentData() if hasattr(self, 'pack_strategy') else 'patch'
+        current = None
+        release = self.fields.get('release_dir')
+        if release and release.text().strip():
+            try:
+                raw = json.loads((Path(release.text().strip()) / 'PakManifest.json').read_text(encoding='utf-8'))
+                current = raw.get('version') or None
+            except (OSError, UnicodeError, ValueError, TypeError):
+                current = None
+        from .packer.versioning import compute_version
+        expected = compute_version(current, strategy=strategy)
+        current_label = current or '首次'
+        cook = '全量 Cook' if strategy == 'full' else '增量 Cook (-iterate)'
+        self.version_preview_label.setText(f'当前版本: {current_label} → 预计版本: {expected} | Cook: {cook}')
+
+    def _edit(self, name):
+        edit = QLineEdit()
+        self.fields[name] = edit
+        return edit
+
+    def _browse(self, edit, manual=False):
+        directory = QFileDialog.getExistingDirectory(self, '选择目录', edit.text())
+        if directory:
+            edit.setText(directory)
+            if manual and edit is self.fields.get('release_dir'):
+                self._auto_release_dir = ''
+            if manual and edit is self.fields.get('engine_dir'):
+                self._auto_engine_dir = ''
+
+    def _browse_file(self, edit, manual=False):
+        filename, _ = QFileDialog.getOpenFileName(self, '选择 UnrealPak.exe', edit.text(), 'Executable (*.exe);;All files (*)')
+        if filename:
+            edit.setText(filename)
+
+    def _local_pack_mode(self, *_):
+        enabled = True
+        for key in ('project_root', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak_path', 'io_compression_format'):
+            self.fields[key].setEnabled(enabled)
+        for widget in (self.pack_mode, self.split_pak_size_mb,
+                       self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
+                       self.allow_shadowed_deletes):
+            widget.setEnabled(enabled)
+        self.compact_button.setEnabled(self.compact_button.isVisible())
+
+    def _storage_mode(self, *_):
+        local = self.local_mode.isChecked()
+        for key in ('endpoint', 'region', 'bucket'):
+            self.fields[key].setEnabled(not local)
+        for edit in self.credential_fields.values():
+            edit.setEnabled(not local)
+        self.fields['local_store_dir'].setEnabled(local)
+
+    def _confirm_force(self, checked):
+        if checked and QMessageBox.question(self, '确认覆盖', '覆盖同版本会改变已发布清单。确定启用？', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            self.force.setChecked(False)
+
+    def credentials(self):
+        return {key: edit.text() for key, edit in self.credential_fields.items() if edit.text()}
+
+    def params(self):
+        values = {key: edit.text().strip() for key, edit in self.fields.items()}
+        params = {key: values[key] for key in ('release_dir', 'project_name', 'version', 'release_notes', 'endpoint', 'region', 'bucket', 'prefix', 'latest_cache_control')}
+        if not params['prefix']:
+            params['prefix'] = params['project_name']
+        if not params['project_name']:
+            params.pop('project_name')
+        params.update(channel=self.channel.currentText().strip(), concurrency=self.concurrency.value(),
+                      workers=self.concurrency.value(), skip_latest=self.skip_latest.isChecked(), force=self.force.isChecked())
+        if self.local_mode.isChecked():
+            if not values['local_store_dir']:
+                raise ValueError('请选择本地存储目录')
+            params['local_store'] = values['local_store_dir']
+        if values.get('project_root'):
+            if not params['release_dir']:
+                params['release_dir'] = str(Path(values['project_root']).expanduser() / 'Release')
+            params.update({
+                'project_root': values['project_root'],
+                'build_dir': values['build_dir'] or None,
+                'cooked_dir': values['cooked_dir'] or None,
+                'engine_dir': values['engine_dir'] or None,
+                'unrealpak': values['unrealpak_path'] or None,
+                'pack_mode': self.pack_mode.currentData(),
+                'strategy': self.pack_strategy.currentData(),
+                'split_size_mb': self.split_pak_size_mb.value(),
+                'io_compression_format': values['io_compression_format'] or 'Zlib',
+                'bloat_warn_patch_count': self.bloat_warn_patch_count.value(),
+                'bloat_warn_ratio': self.bloat_warn_ratio_pct.value() / 100,
+                'allow_shadowed_deletes': self.allow_shadowed_deletes.isChecked(),
+                'cook_config': self.cook_config.currentText(),
+            })
+        return params
+
+    def run_operation(self, operation):
+        if self.job.busy or self._closing:
+            return
+        if operation == 'diff':
+            from .diff_dialog import DiffDialog
+            dialog = DiffDialog(self)
+            self.dialogs.append(dialog)
+            dialog.finished.connect(lambda _result: self._forget_dialog(dialog))
+            dialog.show()
+            return dialog
+        try:
+            params = self.params()
+            if operation in ('scan', 'dry_run', 'publish', 'pack_and_publish') and not params.get('release_dir'):
+                raise ValueError('请填写 Release 目录')
+            if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'cook') and not params.get('project_root'):
+                raise ValueError('请填写 UE 工程根目录')
+            if operation == 'pack_and_publish':
+                if self.local_mode.isChecked():
+                    if not params.get('local_store'):
+                        raise ValueError('请填写本地存储目录')
+                elif not all(params.get(key) for key in ('endpoint', 'region', 'bucket')):
+                    raise ValueError('打包并发布需要完整的目标存储参数')
+            if operation == 'verify':
+                params.pop('version', None)
+                if self.skip_latest.isChecked():
+                    params.pop('channel', None)
+                    params['version'] = self.fields['version'].text().strip()
+            worker_operation = operation
+            if operation == 'dry_run':
+                params['dry_run'] = True
+                worker_operation = 'publish'
+            elif operation == 'pack_dry_run':
+                params['dry_run'] = True
+                worker_operation = 'pack'
+            elif operation in ('pack', 'pack_and_publish'):
+                params['dry_run'] = False
+            self.job.start(worker_operation, params, self.context.project_root, self.credentials())
+        except (ValueError, OSError, RuntimeError) as exc:
+            self._event({'event': 'error', 'message': str(exc), 'code': 'ERR_INVALID_ARGS'})
+
+    def _forget_dialog(self, dialog):
+        if dialog in self.dialogs:
+            self.dialogs.remove(dialog)
+        dialog.deleteLater()
+
+    def _busy(self, busy):
+        for button in self.actions.values():
+            button.setEnabled(not busy)
+        for button in self.preset_buttons:
+            button.setEnabled(not busy)
+        self.presets.setEnabled(not busy)
+        self.tabs.setEnabled(not busy)
+        self.pack_strategy.setEnabled(not busy)
+        self.cancel_button.setEnabled(busy)
+        if busy:
+            self._last_error = ''
+            self.progress.setValue(0)
+            self.notice.setText('任务运行中，可取消；取消后可重试。')
+
+    def _event(self, event):
+        secrets = [os.environ.get(key, '') for key in SECRET_NAMES] + list(self.credentials().values())
+        safe = redact_text(json.dumps(event, ensure_ascii=False), secrets)
+        kind = event.get('event')
+        if kind == 'progress':
+            total = event.get('bytes_total') or event.get('total', 0)
+            done = event.get('bytes_done') if event.get('bytes_total') else event.get('completed', 0)
+            if total:
+                self.progress.setValue(min(100, int((done or 0) * 100 / total)))
+            self.context.show_status(redact_text(str(event.get('current_item', event.get('phase', ''))), secrets))
+            return
+        self.log.appendPlainText(safe)
+        if kind == 'phase':
+            self.context.show_status(redact_text(event.get('message', event.get('phase', '')), secrets))
+        elif kind == 'error':
+            message = redact_text(event.get('message', '任务失败'), secrets)
+            if event.get('code') == 'ERR_PAK_MANIFEST_MISSING':
+                message = 'Release 目录缺少 PakManifest.json。若是首次打包，请先点击“打包预览 (Dry-Run)”或“仅本地打包”。'
+            if event.get('code') == 'ERR_SHADOWED_SENSITIVE_DELETE':
+                paths = event.get('details') or []
+                listed = '\n'.join(f'• {path}' for path in paths)
+                message = f'{message}\n请切换为 compact 瘦身合包。'
+                if listed:
+                    message += f'\n敏感删除路径：\n{listed}'
+            self._last_error = message
+            self.notice.setText(message)
+            self.context.show_status(message)
+        elif kind == 'result':
+            data = event.get('data', {})
+            operation = event.get('operation')
+            if operation == 'scan':
+                self.manifest = data
+                self.render_manifest(data)
+            if operation in ('pack', 'pack_and_publish'):
+                packed = data.get('pack', data) if isinstance(data, dict) else {}
+                version = packed.get('version', '')
+                if packed.get('dry_run'):
+                    ver_text = f'（预计版本 {version}）' if version else ''
+                    self.notice.setText(f'打包预览完成（未写盘）{ver_text}')
+                    self.refresh_bloat_status()
+                    return
+                strategy = packed.get('effective_strategy', packed.get('requested_strategy', ''))
+                rebuilt = len(packed.get('rebuilt_ids', []) or [])
+                ver_text = f'，版本 {version}' if version else ''
+                summary = (
+                    f'打包完成：生效策略 {strategy or "未知"}{ver_text}，重建分包 {rebuilt} 个，'
+                    f'新增 {packed.get("added_count", 0)} / 修改 {packed.get("modified_count", 0)} / 删除 {packed.get("deleted_count", 0)}'
+                )
+                self.notice.setText(summary)
+                self.refresh_bloat_status()
+            if operation == 'cook':
+                config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
+                iterate = bool(data.get('iterate')) if isinstance(data, dict) else False
+                duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
+                self.notice.setText(f'Cook 完成：{config}，{"增量 (-iterate)" if iterate else "全量"}，耗时 {duration:.3f}s')
+
+    def _completed(self, ok):
+        if not ok:
+            self.notice.setText(self._last_error or '任务已停止或失败，详情见日志，可修正后重试。')
+        elif not self.job.last_result or self.job.last_result.get('operation') not in ('pack', 'pack_and_publish', 'cook'):
+            self.notice.setText('任务完成')
+        if ok:
+            self.progress.setValue(100)
+            if self.job.last_result and self.job.last_result.get('operation') in ('pack', 'pack_and_publish'):
+                self.refresh_bloat_status()
+        self.context.show_status(self.notice.text())
+
+    @staticmethod
+    def _format_bytes(value):
+        value = max(0, int(value or 0))
+        units = ('B', 'KiB', 'MiB', 'GiB', 'TiB')
+        amount = float(value)
+        for unit in units:
+            if amount < 1024 or unit == units[-1]:
+                return f'{amount:.1f} {unit}' if unit != 'B' else f'{int(amount)} B'
+            amount /= 1024
+        return f'{value} B'
+
+    def refresh_bloat_status(self):
+        release = self.fields.get('release_dir')
+        target = Path(release.text().strip()) / 'PakManifest.json' if release and release.text().strip() else None
+        self.compact_button.setVisible(False)
+        self.compact_button.setEnabled(False)
+        if target is None:
+            self.bloat_status.setText('包体健康度：请先填写 Release 目录')
+            self.bloat_status.setStyleSheet('')
+            self.bloat_status.setToolTip('')
+            self.refresh_version_preview()
+            return
+        if not target.exists():
+            self.bloat_status.setText('包体健康度：当前目录尚无 PakManifest.json（首次打包将执行 FULL，版本 1.00）')
+            self.bloat_status.setStyleSheet('')
+            self.bloat_status.setToolTip('')
+            self.refresh_version_preview()
+            return
+        try:
+            raw = json.loads(target.read_text(encoding='utf-8'))
+            if not isinstance(raw, dict):
+                raise ValueError('PakManifest.json 根节点不是对象')
+            stats = raw.get('bloat_stats')
+            if not isinstance(stats, dict):
+                paks = raw.get('paks') or []
+                base = [p for p in paks if isinstance(p, dict) and p.get('role', 'base') == 'base']
+                patches = [p for p in paks if isinstance(p, dict) and p.get('role') == 'patch']
+                effective_map = {}
+                physical_sum = 0
+                for pak in paks:
+                    for rel, rec in (pak.get('files') or {}).items():
+                        size = int(rec.get('size', 0) or 0) if isinstance(rec, dict) else 0
+                        physical_sum += size
+                        effective_map[rel] = size
+                stats = {
+                    'base_pak_count': len(base), 'patch_pak_count': len(patches),
+                    'effective_cooked_bytes': sum(effective_map.values()), 'physical_pak_bytes': physical_sum,
+                    'shadowed_cooked_bytes': max(0, physical_sum - sum(effective_map.values())),
+                    'bloat_ratio': 0.0, 'compact_recommended': False,
+                }
+            base_count = int(stats.get('base_pak_count', 0) or 0)
+            patch_count = int(stats.get('patch_pak_count', 0) or 0)
+            effective = int(stats.get('effective_cooked_bytes', 0) or 0)
+            physical = int(stats.get('physical_pak_bytes', 0) or 0)
+            redundant = int(stats.get('shadowed_cooked_bytes', max(0, physical - effective)) or 0)
+            ratio = float(stats.get('bloat_ratio', redundant / (effective + redundant) if effective + redundant else 0.0) or 0.0)
+            fingerprint = str(raw.get('build_fingerprint') or '')
+            fingerprint_short = fingerprint[:12] if fingerprint else '无'
+            metadata = f"版本 {raw.get('version') or '未设置'} | 构建时间 {raw.get('built_at') or '未设置'} | 指纹 {fingerprint_short}"
+            self.bloat_status.setToolTip(fingerprint if fingerprint else '')
+            text = (
+                f'{metadata}\n基础包 {base_count} 个 | 补丁包 {patch_count} 个 | 有效体积 {self._format_bytes(effective)} | '
+                f'物理占用 {self._format_bytes(physical)} | 冗余 {self._format_bytes(redundant)} ({ratio:.1%})'
+            )
+            threshold = self.bloat_warn_ratio_pct.value() / 100
+            warning = (patch_count >= self.bloat_warn_patch_count.value() or redundant >= 2 * 1024**3 or
+                       ratio >= threshold or bool(stats.get('compact_recommended')))
+            self.bloat_status.setText(text + ('\n⚠ 建议切换为 COMPACT 瘦身合包' if warning else ''))
+            self.bloat_status.setStyleSheet('color: #ffcc66; font-weight: bold;' if warning else '')
+            self.compact_button.setVisible(warning)
+            self.compact_button.setEnabled(warning)
+        except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.bloat_status.setText(f'包体健康度：无法读取 PakManifest.json（{exc}）')
+            self.bloat_status.setStyleSheet('color: #ff8888;')
+            self.bloat_status.setToolTip('')
+        self.refresh_version_preview()
+
+    def render_manifest(self, manifest):
+        groups = list(manifest.get('packaging', {}).get('paks', []))
+        global_files = manifest.get('packaging', {}).get('global_artifacts', [])
+        if global_files:
+            groups.insert(0, {'id': '__global__', 'artifacts': global_files, 'is_container': True})
+        owned = {path for group in groups for path in group['artifacts']}
+        runtime = [f['path'] for f in manifest.get('files', []) if f['path'] not in owned]
+        groups.append({'id': '运行时文件', 'artifacts': runtime, 'is_container': False})
+        sizes = {f['path']: f['size'] for f in manifest.get('files', [])}
+        self._groups = groups
+        self.table.setRowCount(len(groups))
+        for row, group in enumerate(groups):
+            values = [group['id'], 'IoStore' if group['is_container'] else 'pak / 其他', str(len(group['artifacts'])), f"{sum(sizes.get(p, 0) for p in group['artifacts']):,} 字节", '已通过扫描；双击查看文件']
+            for column, value in enumerate(values):
+                self.table.setItem(row, column, QTableWidgetItem(value))
+
+    def _show_group(self, row, _column):
+        if hasattr(self, '_groups') and row < len(self._groups):
+            group = self._groups[row]
+            QMessageBox.information(self, group['id'], '\n'.join(group['artifacts']))
+
+    def _refresh_presets(self, selected=None):
+        self.presets.blockSignals(True)
+        self.presets.clear()
+        self.presets.addItem('未保存预设', '')
+        for preset in self.config.presets:
+            self.presets.addItem(preset.get('preset_name') or preset['id'], preset['id'])
+        index = self.presets.findData(selected or self.config.last_preset_id)
+        self.presets.setCurrentIndex(max(index, 0))
+        self.presets.blockSignals(False)
+        self._select_preset(max(index, 0))
+
+    def _reset_preset_fields(self):
+        for key, edit in self.fields.items():
+            if key in PRESET_FIELDS:
+                default = 'public, max-age=30, must-revalidate' if key == 'latest_cache_control' else LOCAL_PACK_DEFAULTS.get(key, '')
+                edit.setText(str(default))
+        self.channel.setCurrentText('stable')
+        self.concurrency.setValue(4)
+        self.local_mode.setChecked(False)
+        self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
+        self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
+        self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
+        self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
+        self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
+        self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
+        self.allow_shadowed_deletes.setChecked(False)
+
+    def _select_preset(self, index):
+        selected = self.presets.itemData(index)
+        preset = next((p for p in self.config.presets if p['id'] == selected), None)
+        self._reset_preset_fields()
+        if not preset:
+            self._preset_id = ''
+            self.refresh_bloat_status()
+            return
+        for key, edit in self.fields.items():
+            if key in PRESET_FIELDS:
+                default = 'public, max-age=30, must-revalidate' if key == 'latest_cache_control' else LOCAL_PACK_DEFAULTS.get(key, '')
+                edit.setText(str(preset.get(key, default)))
+        self.channel.setCurrentText(preset.get('channel', 'stable'))
+        self.concurrency.setValue(preset.get('concurrency', 4))
+        self.local_mode.setChecked(bool(preset.get('local_store_dir')))
+        self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
+        self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
+        self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+        self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
+        self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
+        self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
+        self._preset_id = preset['id']
+        self.refresh_bloat_status()
+
+    def new_preset(self):
+        self.presets.setCurrentIndex(0)
+        self._preset_id = uuid4().hex
+        project_name = self.fields['project_name'].text().strip()
+        self.fields['preset_name'].setText(project_name)
+        self.fields['preset_name'].setPlaceholderText('默认使用工程名')
+        self._auto_preset_name = project_name
+
+    def _current_preset(self):
+        preset = {key: edit.text().strip() for key, edit in self.fields.items() if key not in ('version', 'release_notes')}
+        preset.update(
+            id=self._preset_id or uuid4().hex,
+            channel=self.channel.currentText(),
+            concurrency=self.concurrency.value(),
+            pack_mode=self.pack_mode.currentData(),
+            pack_strategy=self.pack_strategy.currentData(),
+            cook_config=self.cook_config.currentText(),
+            split_pak_size_mb=self.split_pak_size_mb.value(),
+            bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
+            bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
+        )
+        return preset
+
+    def export_preset(self):
+        project_name = self.fields['project_name'].text().strip() or self.fields['preset_name'].text().strip() or 'oss_preset'
+        root = self.fields['project_root'].text().strip()
+        default_name = str(Path(root) / f'{project_name}.oss_preset.json') if root else f'{project_name}.oss_preset.json'
+        filename, _ = QFileDialog.getSaveFileName(self, '另存为预设', default_name, 'JSON (*.json)')
+        if filename:
+            try:
+                export_preset_file(filename, self._current_preset())
+                self.notice.setText('预设已导出到文件（未改动本地预设列表）。')
+            except (ValueError, OSError) as exc:
+                self.notice.setText(str(exc))
+
+    def import_preset(self):
+        filename, _ = QFileDialog.getOpenFileName(self, '从文件读取预设', '', 'JSON (*.json)')
+        if not filename:
+            return
+        try:
+            preset = import_preset_file(filename)
+            self._reset_preset_fields()
+            for key, value in preset.items():
+                if key in self.fields:
+                    self.fields[key].setText(str(value))
+            self.channel.setCurrentText(preset.get('channel', 'stable'))
+            self.concurrency.setValue(preset.get('concurrency', 4))
+            self.local_mode.setChecked(bool(preset.get('local_store_dir')))
+            self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
+            self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
+            self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+            self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
+            self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
+            self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
+            self._preset_id = ''
+            self._match_project_engine()
+            self.refresh_bloat_status()
+            self.refresh_version_preview()
+            self.notice.setText('预设已读取，如需持久化到本地列表请点击「保存预设」。')
+        except (ValueError, OSError) as exc:
+            self.notice.setText(str(exc))
+
+    def save_preset(self):
+        original_presets = self.config.presets
+        original_id = self.config.last_preset_id
+        try:
+            project_name = self.fields['project_name'].text().strip()
+            if not self.fields['preset_name'].text().strip():
+                self.fields['preset_name'].setText(project_name or '未命名预设')
+            preset = {key: edit.text().strip() for key, edit in self.fields.items() if key not in ('version', 'release_notes')}
+            preset.update(
+                id=self._preset_id or uuid4().hex,
+                channel=self.channel.currentText(),
+                concurrency=self.concurrency.value(),
+                pack_mode=self.pack_mode.currentData(),
+                pack_strategy=self.pack_strategy.currentData(),
+                cook_config=self.cook_config.currentText(),
+                split_pak_size_mb=self.split_pak_size_mb.value(),
+                bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
+                bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
+            )
+            if not preset['prefix']:
+                preset['prefix'] = preset['project_name']
+            if not self.local_mode.isChecked():
+                preset['local_store_dir'] = ''
+            self.config.presets = [p for p in self.config.presets if p['id'] != preset['id']] + [preset]
+            self.config.last_preset_id = preset['id']
+            self.config.save()
+            self._refresh_presets(preset['id'])
+            self.notice.setText('预设已保存，凭证仅在本次会话有效。')
+        except (ValueError, OSError) as exc:
+            self.config.presets = original_presets
+            self.config.last_preset_id = original_id
+            self.notice.setText(str(exc))
+
+    def delete_preset(self):
+        if not self._preset_id:
+            return
+        original_presets = self.config.presets
+        original_id = self.config.last_preset_id
+        try:
+            self.config.presets = [p for p in self.config.presets if p['id'] != self._preset_id]
+            self.config.last_preset_id = ''
+            self.config.save()
+            self._preset_id = ''
+            self._refresh_presets()
+        except (ValueError, OSError) as exc:
+            self.config.presets = original_presets
+            self.config.last_preset_id = original_id
+            self.notice.setText(str(exc))
+
+    def open_logs(self):
+        if self.job.last_log_dir:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.job.last_log_dir)))
+
+    def shutdown(self):
+        self._closing = True
+        self._engine_timer.stop()
+        for dialog in list(self.dialogs):
+            dialog.shutdown()
+            dialog.close()
+        self.dialogs.clear()
+        self.job.shutdown()
+        if self._engine_process is not None and self._engine_process.state() != QProcess.ProcessState.NotRunning:
+            self._engine_process.kill()
+            self._engine_process.waitForFinished(500)
+        self._engine_process = None
+        for edit in self.credential_fields.values():
+            edit.clear()
+
+    def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)
