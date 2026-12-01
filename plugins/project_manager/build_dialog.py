@@ -8,8 +8,9 @@ from uuid import uuid4
 
 from PySide6.QtCore import QProcess, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
+from launcher.log_panel import ColorLogView
 from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
+                               QMessageBox, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout)
 
 
@@ -17,6 +18,7 @@ class ProjectBuildDialog(QDialog):
     def __init__(self, project, log_root, parent=None):
         super().__init__(parent)
         self.project = project
+        self.context = self._find_context(parent)
         self.log_root = Path(log_root)
         self.output = None
         self.cancelled = False
@@ -66,7 +68,7 @@ class ProjectBuildDialog(QDialog):
             self.plugin_table.setColumnWidth(column, width)
         self.plugin_table.setMaximumHeight(170)
         layout.addWidget(self.plugin_table)
-        self.log = QPlainTextEdit()
+        self.log = ColorLogView()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(12000)
         layout.addWidget(self.log, 1)
@@ -111,6 +113,20 @@ class ProjectBuildDialog(QDialog):
         self.engine_input.textChanged.connect(lambda _: self.engine_timer.start())
         close.clicked.connect(self.reject)
         QTimer.singleShot(0, self.refresh_plugins)
+
+    @staticmethod
+    def _find_context(parent):
+        current = parent
+        while current is not None:
+            if hasattr(current, 'context'):
+                return current.context
+            current = current.parentWidget() if hasattr(current, 'parentWidget') else None
+        return None
+
+    def _append_log(self, text, level=None):
+        self.log.append_log(text, level, 'ProjectBuild')
+        if self.context is not None:
+            self.context.append_log(text, level, 'ProjectBuild')
 
     def browse(self):
         path = QFileDialog.getExistingDirectory(self, "选择引擎根目录", self.engine_input.text())
@@ -176,13 +192,13 @@ class ProjectBuildDialog(QDialog):
                 self.confirm_cleanup(data)
             else:
                 text = f"已清空 {len(data['removed'])} 个 Binaries 目录，工程源码和内容保留。"
-                self.log.appendPlainText(text)
+                self._append_log(text)
                 self.state.setText(text)
                 self.refresh_plugins()
         except (OSError, ValueError, KeyError, TypeError) as exc:
             text = f"工程维护失败：{exc}"
             self.plugin_summary.setText(text)
-            self.log.appendPlainText(text)
+            self._append_log(text)
 
     def confirm_cleanup(self, plan):
         targets = plan["targets"]
@@ -241,9 +257,7 @@ class ProjectBuildDialog(QDialog):
     def read_output(self):
         text = self.decoder.decode(bytes(self.process.readAllStandardOutput()))
         if text:
-            self.log.moveCursor(self.log.textCursor().MoveOperation.End)
-            self.log.insertPlainText(text)
-            self.log.ensureCursorVisible()
+            self._append_log(text)
             if self.output:
                 try:
                     with (self.output / "worker.log").open("a", encoding="utf-8") as log:
@@ -277,7 +291,7 @@ class ProjectBuildDialog(QDialog):
             self.process.kill()
 
     def expired(self):
-        self.log.appendPlainText("编译超过 2 小时，正在终止。")
+        self._append_log("\u7f16\u8bd1\u8d85\u8fc7 2 \u5c0f\u65f6\uff0c\u6b63\u5728\u7ec8\u6b62\u3002", "WARNING")
         self.cancel()
 
     def open_logs(self):

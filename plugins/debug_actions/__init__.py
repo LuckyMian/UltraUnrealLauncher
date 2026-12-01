@@ -48,6 +48,7 @@ class DebugActionsPlugin(LauncherPlugin):
             count += 1
             result.setText(f"第 {count} 次发送：{text}")
             context.show_status(f"交互测试：已发送 {count} 条消息")
+            context.log_info("debug action sent", "debug")
 
         def reset_state() -> None:
             nonlocal count
@@ -55,6 +56,7 @@ class DebugActionsPlugin(LauncherPlugin):
             message.clear()
             result.setText("尚未发送测试消息")
             context.show_status("交互测试已重置")
+            context.log_info("debug action reset", "debug")
 
         send.clicked.connect(send_message)
         message.returnPressed.connect(send_message)

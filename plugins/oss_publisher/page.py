@@ -60,7 +60,6 @@ def configure_table(table, labels, widths):
         table.setColumnWidth(index, width)
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     table.setAlternatingRowColors(True)
-    table.setStyleSheet('QTableWidget { background: #202836; alternate-background-color: #263143; color: #e8edf5; gridline-color: #39465b; } QHeaderView::section { background: #2b374b; color: #e8edf5; padding: 5px; border: 1px solid #39465b; }')
 
 
 class PakContentsDialog(QDialog):
@@ -307,7 +306,6 @@ class OssPublisherPage(QWidget):
         self._engine_timer.setSingleShot(True)
         self._engine_timer.timeout.connect(self._engine_discovery_timeout)
         self._engine_buffer = b''
-        self.setStyleSheet('QTabWidget::pane { border: 1px solid #39465b; } QTabBar::tab { background: #202836; color: #a4b2c8; padding: 7px 14px; } QTabBar::tab:selected { background: #2b374b; color: #e8edf5; } QPushButton:disabled { background: #2b374b; color: #7a889e; } QProgressBar { background: #202836; color: #e8edf5; border: 1px solid #39465b; text-align: center; } QProgressBar::chunk { background: #3478db; }')
         self.job = WorkerJob(self)
         self.job.event_received.connect(self._event)
         self.job.busy_changed.connect(self._busy)
@@ -539,11 +537,7 @@ class OssPublisherPage(QWidget):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         layout.addWidget(self.progress)
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(10000)
-        self.log.setMinimumHeight(120)
-        layout.addWidget(self.log)
+        self._log_buffer = []
         open_logs = QPushButton('打开日志目录')
         open_logs.clicked.connect(self.open_logs)
         layout.addWidget(open_logs)
@@ -852,7 +846,11 @@ class OssPublisherPage(QWidget):
                 self.progress.setValue(min(100, int((done or 0) * 100 / total)))
             self.context.show_status(redact_text(str(event.get('current_item', event.get('phase', ''))), secrets))
             return
-        self.log.appendPlainText(safe)
+        self._log_buffer.append(safe)
+        if len(self._log_buffer) > 1000:
+            del self._log_buffer[:-1000]
+        level = 'ERROR' if kind == 'error' else ('WARNING' if event.get('level') in ('WARN', 'WARNING') else event.get('level'))
+        self.context.append_log(safe, level, 'OSS')
         if kind == 'phase':
             self.context.show_status(redact_text(event.get('message', event.get('phase', '')), secrets))
         elif kind == 'error':
@@ -987,12 +985,12 @@ class OssPublisherPage(QWidget):
             warning = (patch_count >= self.bloat_warn_patch_count.value() or redundant >= 2 * 1024**3 or
                        ratio >= threshold or bool(stats.get('compact_recommended')))
             self.bloat_status.setText(text + ('\n⚠ 建议切换为 COMPACT 瘦身合包' if warning else ''))
-            self.bloat_status.setStyleSheet('color: #ffcc66; font-weight: bold;' if warning else '')
+            self.bloat_status.setStyleSheet('color: #d97706; font-weight: bold;' if warning else '')
             self.compact_button.setVisible(warning)
             self.compact_button.setEnabled(warning)
         except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.bloat_status.setText(f'包体健康度：无法读取 PakManifest.json（{exc}）')
-            self.bloat_status.setStyleSheet('color: #ff8888;')
+            self.bloat_status.setStyleSheet('color: #e5484d; font-weight: bold;')
             self.bloat_status.setToolTip('')
         self.refresh_version_preview()
 

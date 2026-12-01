@@ -121,6 +121,7 @@ class ProjectPage(QWidget):
     def message(self, text):
         self.state.setText(text)
         self.context.show_status(text)
+        self.context.append_log(text, source='工程管理')
 
     def load(self):
         try:
