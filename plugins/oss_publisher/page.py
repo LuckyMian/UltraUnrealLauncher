@@ -418,6 +418,17 @@ class OssPublisherPage(QWidget):
         self.cook_config.addItems(['Shipping', 'Development'])
         self.msvc_version = QComboBox()
         self.msvc_version.addItem('自动（按引擎规则推荐）', '')
+        self.shader_sm6 = QCheckBox('SM6 (DX12 现代显卡)')
+        self.shader_sm6.setChecked(True)
+        self.shader_sm5 = QCheckBox('SM5 (DX11/兼容)')
+        self.shader_sm5.setChecked(False)
+        self.shader_sm6.toggled.connect(lambda checked: self._ensure_shader_format(self.shader_sm6, checked))
+        self.shader_sm5.toggled.connect(lambda checked: self._ensure_shader_format(self.shader_sm5, checked))
+        shader_row = QHBoxLayout()
+        shader_row.setContentsMargins(0, 0, 0, 0)
+        shader_row.addWidget(self.shader_sm6)
+        shader_row.addWidget(self.shader_sm5)
+        shader_row.addStretch()
         self.split_pak_size_mb = QSpinBox()
         self.split_pak_size_mb.setRange(0, 4095)
         self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
@@ -433,6 +444,7 @@ class OssPublisherPage(QWidget):
         local_form.addRow('分包上限 MB', self.split_pak_size_mb)
         local_form.addRow('IoStore 压缩格式', self.io_compression_format)
         local_form.addRow('Cook 配置档', self.cook_config)
+        local_form.addRow('着色器格式', shader_row)
         local_form.addRow('MSVC 工具链', self.msvc_version)
         local_form.addRow('补丁包提醒阈值', self.bloat_warn_patch_count)
         local_form.addRow('膨胀率提醒阈值 %', self.bloat_warn_ratio_pct)
@@ -770,12 +782,38 @@ class OssPublisherPage(QWidget):
         if filename:
             edit.setText(filename)
 
+    def _ensure_shader_format(self, checkbox, checked):
+        if not checked and not self.shader_sm6.isChecked() and not self.shader_sm5.isChecked():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(True)
+            checkbox.blockSignals(False)
+            self.notice.setText('着色器格式至少需要保留 SM6 或 SM5 中的一项。')
+
+    def _selected_shader_formats(self):
+        formats = []
+        if self.shader_sm6.isChecked():
+            formats.append('SM6')
+        if self.shader_sm5.isChecked():
+            formats.append('SM5')
+        return formats or ['SM6']
+
+    def _apply_shader_formats(self, formats):
+        normalized = {str(item).strip().upper() for item in (formats or []) if str(item).strip()}
+        if not normalized.intersection({'SM6', 'SM5'}):
+            normalized = {'SM6'}
+        self.shader_sm6.blockSignals(True)
+        self.shader_sm5.blockSignals(True)
+        self.shader_sm6.setChecked('SM6' in normalized)
+        self.shader_sm5.setChecked('SM5' in normalized)
+        self.shader_sm6.blockSignals(False)
+        self.shader_sm5.blockSignals(False)
+
     def _local_pack_mode(self, *_):
         enabled = True
         for key in ('project_root', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak_path', 'io_compression_format'):
             self.fields[key].setEnabled(enabled)
-        for widget in (self.pack_mode, self.cook_config, self.msvc_version, self.split_pak_size_mb,
-                       self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
+        for widget in (self.pack_mode, self.cook_config, self.shader_sm6, self.shader_sm5, self.msvc_version,
+                       self.split_pak_size_mb, self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
                        self.allow_shadowed_deletes):
             widget.setEnabled(enabled)
         self.compact_button.setEnabled(self.compact_button.isVisible())
@@ -825,6 +863,7 @@ class OssPublisherPage(QWidget):
                 'bloat_warn_ratio': self.bloat_warn_ratio_pct.value() / 100,
                 'allow_shadowed_deletes': self.allow_shadowed_deletes.isChecked(),
                 'cook_config': self.cook_config.currentText(),
+                'shader_formats': self._selected_shader_formats(),
                 'msvc_version': str(self.msvc_version.currentData() or '').strip(),
             })
         return params
@@ -965,8 +1004,10 @@ class OssPublisherPage(QWidget):
             if operation == 'cook':
                 config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
                 iterate = bool(data.get('iterate')) if isinstance(data, dict) else False
+                formats = data.get('shader_formats') if isinstance(data, dict) else None
+                fmt_text = f'，着色器 {"/".join(formats)}' if formats else ''
                 duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
-                self.notice.setText(f'Cook 完成：{config}，{"增量 (-iterate)" if iterate else "全量"}，耗时 {duration:.3f}s')
+                self.notice.setText(f'Cook 完成：{config}，{"增量 (-iterate)" if iterate else "全量"}{fmt_text}，耗时 {duration:.3f}s')
             if operation == 'stage':
                 config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
                 staged_dir = data.get('staged_dir', '') if isinstance(data, dict) else ''
@@ -1203,6 +1244,7 @@ class OssPublisherPage(QWidget):
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
         self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
+        self._apply_shader_formats(LOCAL_PACK_DEFAULTS['shader_formats'])
         self._select_msvc_value(LOCAL_PACK_DEFAULTS['msvc_version'])
         self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
         self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
@@ -1227,6 +1269,7 @@ class OssPublisherPage(QWidget):
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
         self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+        self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
         self._select_msvc_value(preset.get('msvc_version', ''))
         self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
         self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
@@ -1251,6 +1294,7 @@ class OssPublisherPage(QWidget):
             pack_mode=self.pack_mode.currentData(),
             pack_strategy=self.pack_strategy.currentData(),
             cook_config=self.cook_config.currentText(),
+            shader_formats=self._selected_shader_formats(),
             msvc_version=str(self.msvc_version.currentData() or '').strip(),
             split_pak_size_mb=self.split_pak_size_mb.value(),
             bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
@@ -1286,6 +1330,7 @@ class OssPublisherPage(QWidget):
             self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
             self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
             self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+            self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
             self._select_msvc_value(preset.get('msvc_version', ''))
             self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
             self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
@@ -1313,6 +1358,7 @@ class OssPublisherPage(QWidget):
                 pack_mode=self.pack_mode.currentData(),
                 pack_strategy=self.pack_strategy.currentData(),
                 cook_config=self.cook_config.currentText(),
+                shader_formats=self._selected_shader_formats(),
                 msvc_version=str(self.msvc_version.currentData() or '').strip(),
                 split_pak_size_mb=self.split_pak_size_mb.value(),
                 bloat_warn_patch_count=self.bloat_warn_patch_count.value(),

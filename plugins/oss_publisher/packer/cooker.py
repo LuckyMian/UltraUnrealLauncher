@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
@@ -14,6 +14,55 @@ import time
 from .config import PackError
 
 _COOK_PROGRESS = re.compile(r"Cooked packages\s+(\d+)\s+Packages Remain\s+(\d+)", re.IGNORECASE)
+VALID_SHADER_FORMATS = ("SM6", "SM5")
+DEFAULT_SHADER_FORMATS = ("SM6",)
+
+
+def normalize_shader_formats(value) -> tuple[str, ...]:
+    """规范化 SM6/SM5 目标着色器格式，默认仅 SM6。"""
+    if value is None:
+        return DEFAULT_SHADER_FORMATS
+    if isinstance(value, str):
+        raw_items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        raise PackError("shader_formats 必须为 SM6/SM5 列表或逗号分隔字符串", "ERR_INVALID_ARGS")
+    normalized = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise PackError("shader_formats 仅支持 SM6 或 SM5", "ERR_INVALID_ARGS")
+        upper = item.strip().upper()
+        if upper not in VALID_SHADER_FORMATS:
+            raise PackError(f"不支持的着色器格式: {item}（仅支持 SM6、SM5）", "ERR_INVALID_ARGS")
+        normalized.add(upper)
+    if not normalized:
+        raise PackError("着色器格式至少选择 SM6 或 SM5 中的一项", "ERR_INVALID_ARGS")
+    return tuple(fmt for fmt in VALID_SHADER_FORMATS if fmt in normalized)
+
+
+def _shader_format_cooker_args(shader_formats: tuple[str, ...], platform: str) -> list[str]:
+    if platform.casefold() not in {"win64", "windows"}:
+        return []
+    section = "[/Script/WindowsTargetPlatform.WindowsTargetSettings]"
+    args = [
+        f"-ini:Engine:{section}:!D3D12TargetedShaderFormats=ClearArray",
+        f"-ini:Engine:{section}:!D3D11TargetedShaderFormats=ClearArray",
+        f"-ini:Engine:{section}:!TargetedRHIs=ClearArray",
+    ]
+    if "SM6" in shader_formats:
+        args.append(f"-ini:Engine:{section}:+D3D12TargetedShaderFormats=PCD3D_SM6")
+        args.append(f"-ini:Engine:{section}:+TargetedRHIs=PCD3D_SM6")
+    if "SM5" in shader_formats:
+        args.append(f"-ini:Engine:{section}:+D3D12TargetedShaderFormats=PCD3D_SM5")
+        args.append(f"-ini:Engine:{section}:+D3D11TargetedShaderFormats=PCD3D_SM5")
+        args.append(f"-ini:Engine:{section}:+TargetedRHIs=PCD3D_SM5")
+    return args
+
+
+def _append_additional_cooker_options(command: list[str], options: list[str]) -> None:
+    if options:
+        command.append(f"-AdditionalCookerOptions={' '.join(options)}")
 
 
 @dataclass
@@ -25,6 +74,7 @@ class CookRequest:
     strategy: str = "patch"
     iterate: bool | None = None
     platform: str = "Win64"
+    shader_formats: tuple[str, ...] | list[str] | str | None = None
     log_file: str | Path | None = None
 
 
@@ -43,6 +93,7 @@ class CookResult:
     cooked_packages: int = 0
     duration_sec: float = 0.0
     log_file: str = ""
+    shader_formats: list[str] = field(default_factory=lambda: list(DEFAULT_SHADER_FORMATS))
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -56,6 +107,7 @@ class StageRequest:
     cook_config: str = "Shipping"
     platform: str = "Win64"
     skip_cook: bool | None = None
+    shader_formats: tuple[str, ...] | list[str] | str | None = None
     log_file: str | Path | None = None
 
 
@@ -76,6 +128,7 @@ class StageResult:
     log_file: str = ""
     non_ufs_manifest: str = ""
     ufs_manifest: str = ""
+    shader_formats: list[str] = field(default_factory=lambda: list(DEFAULT_SHADER_FORMATS))
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -173,6 +226,7 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
     if not run_uat.is_file():
         raise PackError(f"找不到 RunUAT.bat: {run_uat}", "ERR_ENGINE_NOT_FOUND")
     iterate = request.iterate if request.iterate is not None else request.strategy in {"patch", "compact"}
+    shader_formats = normalize_shader_formats(request.shader_formats)
     command = [str(run_uat), "BuildCookRun", f"-project={project}", "-noP4", f"-platform={request.platform}",
                f"-clientconfig={request.cook_config}", "-cook", "-skipstage", "-NoCompileEditor", "-unattended", "-utf8output"]
     if os.name != "nt" and not os.access(run_uat, os.X_OK):
@@ -181,6 +235,10 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         command.append("-iostore")
     if iterate:
         command.append("-iterate")
+    _append_additional_cooker_options(command, _shader_format_cooker_args(shader_formats, request.platform))
+    if emit:
+        emit({"event": "log", "level": "INFO",
+              "message": f"Cook 目标着色器格式：{', '.join(shader_formats)}"})
     log_path = Path(request.log_file) if request.log_file else root / "cook.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
@@ -223,7 +281,7 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         raise PackError(f"Cook 失败，退出码 {code}", "ERR_COOK_FAILED")
     return CookResult(str(root), str(project), str(engine), str(run_uat), request.cook_config,
                       request.pack_mode, request.strategy, iterate, command, code, cooked,
-                      round(time.monotonic() - start, 3), str(log_path))
+                      round(time.monotonic() - start, 3), str(log_path), list(shader_formats))
 
 
 def _resolve_staging_dirs(root: Path, build_dir: str | Path | None, platform: str) -> tuple[Path, Path]:
@@ -261,6 +319,7 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
         raise PackError(f"找不到 RunUAT.bat: {run_uat}", "ERR_ENGINE_NOT_FOUND")
     staging_dir, staged_dir = _resolve_staging_dirs(root, request.build_dir, request.platform)
     skip_cook = request.skip_cook if request.skip_cook is not None else _has_cooked_content(root, request.platform)
+    shader_formats = normalize_shader_formats(request.shader_formats)
     command = [
         str(run_uat),
         "BuildCookRun",
@@ -280,11 +339,13 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
     ]
     if os.name != "nt" and not os.access(run_uat, os.X_OK):
         command.insert(0, "sh")
+    if not skip_cook:
+        _append_additional_cooker_options(command, _shader_format_cooker_args(shader_formats, request.platform))
     if emit:
         emit({
             "event": "phase",
             "phase": "stage",
-            "message": f"正在无头构建运行时 (Build+Stage，{'跳过 Cook' if skip_cook else '含 Cook'})",
+            "message": f"正在无头构建运行时 (Build+Stage，{'跳过 Cook' if skip_cook else '含 Cook · 着色器 ' + ', '.join(shader_formats)})",
         })
     log_path = Path(request.log_file) if request.log_file else root / "stage.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,6 +401,7 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
         log_file=str(log_path),
         non_ufs_manifest=str(non_ufs) if non_ufs.is_file() else "",
         ufs_manifest=str(ufs) if ufs.is_file() else "",
+        shader_formats=list(shader_formats),
     )
 
 

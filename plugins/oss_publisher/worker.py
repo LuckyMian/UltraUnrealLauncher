@@ -101,6 +101,12 @@ def _normal_params(params):
     for name in ('exclude_globs', 'preserved_user_dirs'):
         if name in values and (type(values[name]) is not list or any(type(x) is not str for x in values[name])):
             raise ValueError(f'{name} 必须是字符串数组')
+    if 'shader_formats' in values and values['shader_formats'] is not None:
+        raw_fmts = values['shader_formats']
+        if isinstance(raw_fmts, str):
+            values['shader_formats'] = [part.strip().upper() for part in raw_fmts.split(',') if part.strip()]
+        elif type(raw_fmts) is not list or any(type(x) is not str for x in raw_fmts):
+            raise ValueError('shader_formats 必须是字符串数组或逗号分隔字符串')
     values.setdefault('prefix', os.environ.get('OSS_PREFIX', ''))
     values.setdefault('latest_cache_control', os.environ.get('OSS_LATEST_CACHE_CONTROL', c.CACHE_CONTROL_LATEST_DEFAULT))
     return values
@@ -226,7 +232,9 @@ def execute(operation, params, emit, cancel_event):
             project_root=params['project_root'], engine_dir=params.get('engine_dir', ''),
             cook_config=params.get('cook_config', 'Shipping'), pack_mode=params.get('pack_mode', 'io'),
             strategy=params.get('strategy', 'patch'), iterate=params.get('iterate'),
-            platform=params.get('platform', 'Win64'), log_file=params.get('log_file'),
+            platform=params.get('platform', 'Win64'),
+            shader_formats=params.get('shader_formats'),
+            log_file=params.get('log_file'),
         )
         return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'stage':
@@ -239,6 +247,7 @@ def execute(operation, params, emit, cancel_event):
             cook_config=params.get('cook_config', 'Shipping'),
             platform=params.get('platform', 'Win64'),
             skip_cook=params.get('skip_cook'),
+            shader_formats=params.get('shader_formats'),
             log_file=params.get('log_file'),
         )
         return run_stage(request, emit=emit, cancel_event=cancel_event).to_dict()
