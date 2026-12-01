@@ -14,7 +14,7 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from plugins.oss_publisher.core import contract as c
-from plugins.oss_publisher.core.diff import diff_manifests, format_diff_summary
+from plugins.oss_publisher.core.diff import diff_manifests, format_diff_summary, load_pak_manifest_details
 from plugins.oss_publisher.core.options import ScanOptions
 from plugins.oss_publisher.core.publisher import PublishConfig, publish_release
 from plugins.oss_publisher.core.scanner import scan_dir
@@ -178,15 +178,22 @@ def execute(operation, params, emit, cancel_event):
                     raise PublishError('远端清单 SHA-256 或大小不一致', 'ERR_INTEGRITY')
                 manifest = c.Manifest.from_dict(c.load_json(raw))
                 c.validate_manifest_matches_latest(manifest, latest)
-                return manifest
+                return manifest, {}
             if isinstance(value, dict):
-                return c.Manifest.from_dict(value)
+                return c.Manifest.from_dict(value), {}
             path = Path(value)
             if path.is_dir():
                 options = {**params, 'release_dir': path, 'version': params.get(name + '_version', name)}
-                return _scan(options, emit, cancel_event)
-            return c.Manifest.from_dict(c.load_json(path.read_bytes()))
-        summary = diff_manifests(load('old'), load('new'))
+                return _scan(options, emit, cancel_event), load_pak_manifest_details(path)
+            return c.Manifest.from_dict(c.load_json(path.read_bytes())), {}
+        old_manifest, old_pak_details = load('old')
+        new_manifest, new_pak_details = load('new')
+        summary = diff_manifests(
+            old_manifest,
+            new_manifest,
+            old_pak_details=old_pak_details,
+            new_pak_details=new_pak_details,
+        )
         report = format_diff_summary(summary, params.get('markdown', False))
         if params.get('out'):
             Path(params['out']).write_text(report, encoding='utf-8')
