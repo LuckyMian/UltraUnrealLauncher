@@ -21,7 +21,9 @@ from plugins.oss_publisher.core.scanner import scan_dir
 from plugins.oss_publisher.core.storage import FSStore
 from plugins.oss_publisher.core.verify import verify_remote
 from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
-from plugins.oss_publisher.packer.cooker import CookRequest, StageRequest, run_cook, run_stage
+from plugins.oss_publisher.packer.cooker import (
+    BuildRequest, CookRequest, StageRequest, run_build_editor, run_cook, run_stage,
+)
 
 SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN')
 
@@ -202,6 +204,19 @@ def execute(operation, params, emit, cancel_event):
         allowed = {f.name for f in fields(PublishConfig)}
         config = PublishConfig(**{k: v for k, v in params.items() if k in allowed})
         return publish_release(make_store(params), config, emit, cancel_event).to_dict()
+    if operation == 'build_editor':
+        if not params.get('project_root'):
+            raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
+        request = BuildRequest(
+            project_root=params['project_root'],
+            engine_dir=params.get('engine_dir', ''),
+            platform=params.get('platform', 'Win64'),
+            configuration=params.get('configuration', 'Development'),
+            target=params.get('target', ''),
+            msvc_version=params.get('msvc_version', ''),
+            log_file=params.get('log_file'),
+        )
+        return run_build_editor(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'cook':
         required = ('project_root',)
         for name in required:
@@ -230,7 +245,7 @@ def execute(operation, params, emit, cancel_event):
     if operation == 'verify':
         return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
             prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
-    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、cook 或 stage')
+    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、build_editor、cook 或 stage')
 
 
 def error_event(exc):

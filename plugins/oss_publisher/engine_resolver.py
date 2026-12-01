@@ -9,6 +9,11 @@ from pathlib import Path
 import re
 import sys
 
+if __package__ in (None, ""):
+    _project_root = str(Path(__file__).resolve().parents[2])
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
+
 MAX_STORAGE_BYTES = 1 << 20
 
 
@@ -129,6 +134,7 @@ def _registered_engine(association: str) -> dict | None:
     probes = (
         (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Epic Games\Unreal Engine\Builds", association),
         (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\EpicGames\Unreal Engine\{association}", "InstalledDirectory"),
+        (winreg.HKEY_CURRENT_USER, rf"SOFTWARE\EpicGames\Unreal Engine\{association}", "InstalledDirectory"),
     )
     views = (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0))
     for hive, key, value_name in probes:
@@ -176,12 +182,34 @@ def match_engine_for_project(project_root, engines) -> EngineMatchResult:
     return EngineMatchResult(None, f"UE {association} 匹配到多个引擎，请手动选择", association)
 
 
+def discover_toolchains_safe() -> tuple[list[dict], list[str]]:
+    errors = []
+    try:
+        from plugins.engine_manager.toolchains import discover_toolchains, version_tuple
+        items = discover_toolchains()
+        ordered = sorted(
+            (item for item in items if isinstance(item, dict) and item.get("version")),
+            key=lambda item: (version_tuple(item["version"]), str(item.get("compiler", ""))),
+            reverse=True,
+        )
+        return ordered, errors
+    except (ImportError, ModuleNotFoundError, AttributeError, OSError, ValueError) as exc:
+        if str(exc):
+            errors.append(f"MSVC 探测失败：{exc}")
+        return [], errors
+
+
 def main(argv=None):
     args = list(argv or sys.argv[1:])
     if args and args[0] == "discover":
-        print(json.dumps(discover_engines(args[1] if len(args) > 1 else None).to_dict(), ensure_ascii=False))
+        payload = discover_engines(args[1] if len(args) > 1 else None).to_dict()
+        toolchains, tc_errors = discover_toolchains_safe()
+        payload["toolchains"] = toolchains
+        if tc_errors:
+            payload["toolchain_errors"] = tc_errors
+        print(json.dumps(payload, ensure_ascii=True))
         return 0
-    print(json.dumps({"error": "usage: discover [storage]"}, ensure_ascii=False))
+    print(json.dumps({"error": "usage: discover [storage]"}, ensure_ascii=True))
     return 2
 
 

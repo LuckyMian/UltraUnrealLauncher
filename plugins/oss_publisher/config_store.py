@@ -14,7 +14,7 @@ PRESET_FIELDS = frozenset({
     'prefix', 'cdn_base_url', 'channel', 'concurrency', 'latest_cache_control', 'local_store_dir',
     'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
     'unrealpak_path', 'pack_mode', 'pack_strategy', 'split_pak_size_mb',
-    'io_compression_format', 'cook_config', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
+    'io_compression_format', 'cook_config', 'msvc_version', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
 })
 LEGACY_PRESET_FIELDS = frozenset({'enable_local_pack'})
 MAX_CONFIG_BYTES = 1 << 20
@@ -29,6 +29,7 @@ LOCAL_PACK_DEFAULTS = {
     'split_pak_size_mb': 256,
     'io_compression_format': 'Zlib',
     'cook_config': 'Shipping',
+    'msvc_version': '',
     'bloat_warn_patch_count': 10,
     'bloat_warn_ratio_pct': 20,
 }

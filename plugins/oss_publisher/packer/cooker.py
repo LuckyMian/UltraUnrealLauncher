@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -75,6 +76,39 @@ class StageResult:
     log_file: str = ""
     non_ufs_manifest: str = ""
     ufs_manifest: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class BuildRequest:
+    project_root: str | Path
+    engine_dir: str | Path = ""
+    platform: str = "Win64"
+    configuration: str = "Development"
+    target: str = ""
+    msvc_version: str = ""
+    log_file: str | Path | None = None
+
+
+@dataclass
+class BuildResult:
+    project_root: str
+    uproject: str
+    engine_dir: str
+    engine_version: str
+    target: str
+    platform: str
+    configuration: str
+    compiler: str
+    msvc_version: str
+    selection_source: str
+    command: list[str]
+    exit_code: int
+    duration_sec: float = 0.0
+    log_file: str = ""
+    target_receipt: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -309,4 +343,198 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
     )
 
 
-__all__ = ["CookRequest", "CookResult", "StageRequest", "StageResult", "run_cook", "run_stage"]
+def _editor_target(root: Path, selected: str = "") -> str:
+    source = root / "Source"
+    targets = []
+    if source.is_dir():
+        for file in sorted(source.glob("*.Target.cs"), key=lambda item: item.name.casefold()):
+            try:
+                text = file.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError):
+                continue
+            cleaned = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+            if re.search(r"\bType\s*=\s*TargetType\.Editor\s*;", cleaned):
+                name = file.name.removesuffix(".Target.cs")
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    targets.append(name)
+    if selected:
+        if selected not in targets:
+            raise PackError("指定的 Editor 目标不存在，请检查 Source 下声明 TargetType.Editor 的目标名。", "ERR_INVALID_ARGS")
+        return selected
+    if not targets:
+        raise PackError("未找到 C++ Editor 目标；纯蓝图工程无需编译 Editor，含源码插件的工程需先配置 C++ 工程目标。", "ERR_INVALID_ARGS")
+    if len(targets) > 1:
+        raise PackError("存在多个 Editor 目标，请明确指定：" + "、".join(sorted(targets)), "ERR_INVALID_ARGS")
+    return targets[0]
+
+
+def _engine_version(engine: Path) -> str:
+    version_file = engine / "Engine" / "Build" / "Build.version"
+    try:
+        raw = json.loads(version_file.read_text(encoding="utf-8-sig"))
+        return ".".join(str(int(raw[key])) for key in ("MajorVersion", "MinorVersion", "PatchVersion"))
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        match = re.search(r"UE[_-](\d+\.\d+(?:\.\d+)?)", engine.name, re.IGNORECASE)
+        if match:
+            found = match.group(1)
+            return found if found.count(".") >= 2 else f"{found}.0"
+        raise PackError(f"引擎缺少有效 Build.version: {version_file}", "ERR_ENGINE_NOT_FOUND")
+
+
+def _ubt_command(engine: Path) -> list[str]:
+    base = engine / "Engine" / "Binaries" / "DotNET"
+    legacy = base / "UnrealBuildTool.exe"
+    if legacy.is_file():
+        return [str(legacy)]
+    assembly = base / "UnrealBuildTool" / "UnrealBuildTool.dll"
+    runtimes = sorted((engine / "Engine" / "Binaries" / "ThirdParty" / "DotNet").glob("**/dotnet.exe"), reverse=True)
+    if assembly.is_file() and runtimes:
+        return [str(runtimes[0]), str(assembly)]
+    raise PackError("引擎缺少 UnrealBuildTool 或自带 dotnet，请检查引擎完整性。", "ERR_ENGINE_NOT_FOUND")
+
+
+def _resolve_toolchain(engine: Path, engine_version: str, msvc_version: str = "") -> tuple[dict, str]:
+    from plugins.engine_manager.toolchains import discover_toolchains, select_toolchain, version_tuple
+
+    spec = (msvc_version or "").strip()
+    if not spec:
+        try:
+            selected = select_toolchain(engine, engine_version)
+        except ValueError as exc:
+            raise PackError(str(exc), "ERR_TOOLCHAIN_NOT_FOUND") from exc
+        source = str((selected.get("policy") or {}).get("source") or "引擎规则")
+        return selected, f"自动推荐（{source}）"
+
+    wanted_compiler = ""
+    wanted_ver = spec
+    if "|" in spec:
+        wanted_compiler, wanted_ver = [part.strip() for part in spec.split("|", 1)]
+
+    installed = discover_toolchains()
+    matches = [
+        item for item in installed
+        if (not wanted_compiler or item.get("compiler") == wanted_compiler)
+        and (item.get("version") == wanted_ver or item.get("family") == wanted_ver)
+    ]
+    if not matches:
+        available = "、".join(
+            f"{item['compiler']} {item['version']}" for item in installed
+        ) or "未发现完整的 x64 C++ 工具链"
+        raise PackError(
+            f"未找到指定的 MSVC 工具链：{spec}；本机可用：{available}",
+            "ERR_TOOLCHAIN_NOT_FOUND",
+        )
+    selected = max(matches, key=lambda item: (version_tuple(item["version"]), item.get("compiler", "")))
+    return selected, f"手动指定（{spec}）"
+
+
+def run_build_editor(request: BuildRequest, emit=None, cancel_event=None) -> BuildResult:
+    """无头编译工程 Editor 目标（供 Cook / Stage 使用），支持自动或手动指定 MSVC 版本。"""
+    root = Path(request.project_root).expanduser().resolve()
+    if not root.is_dir():
+        raise PackError("project_root 不存在", "ERR_INVALID_ARGS")
+    if request.configuration not in {"Development", "DebugGame", "Shipping"}:
+        raise PackError("configuration 必须为 Development、DebugGame 或 Shipping", "ERR_INVALID_ARGS")
+    project = _uproject(root)
+    target = _editor_target(root, request.target)
+    engine = _resolve_engine(root, request.engine_dir)
+    engine_ver = _engine_version(engine)
+    toolchain, selection_source = _resolve_toolchain(engine, engine_ver, request.msvc_version)
+    command = _ubt_command(engine) + [
+        target,
+        request.platform,
+        request.configuration,
+        f"-Project={project}",
+        "-WaitMutex",
+        "-NoHotReloadFromIDE",
+        "-UTF8Output",
+        f"-Compiler={toolchain['compiler']}",
+        f"-CompilerVersion={toolchain['version']}",
+    ]
+    if tuple(int(part) for part in engine_ver.split(".")[:2]) >= (5, 4):
+        command.append(f"-ToolchainVersion={toolchain['version']}")
+
+    if emit:
+        emit({
+            "event": "phase",
+            "phase": "build_editor",
+            "message": f"正在编译工程 Editor ({target} {request.platform} {request.configuration} · {toolchain['compiler']} {toolchain['version']})",
+        })
+
+    log_path = Path(request.log_file) if request.log_file else root / "build_editor.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    code = -1
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    popen_kwargs = {
+        "cwd": str(root),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "creationflags": creationflags,
+        "env": dict(os.environ, DOTNET_CLI_UI_LANGUAGE="en", DOTNET_NOLOGO="1"),
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    header_lines = [
+        f"工程：{project}",
+        f"引擎：{engine} (UE {engine_ver})",
+        f"目标：{target} {request.platform} {request.configuration}",
+        f"MSVC：{toolchain['compiler']} / {toolchain['version']}（{selection_source}）",
+        f"执行：{subprocess.list2cmdline(command)}",
+    ]
+
+    with log_path.open("w", encoding="utf-8", newline="\n") as log:
+        for line in header_lines:
+            log.write(line + "\n")
+            if emit:
+                emit({"event": "log", "level": "INFO", "message": line})
+        log.flush()
+        process = subprocess.Popen(command, **popen_kwargs)
+        try:
+            for raw in iter(process.stdout.readline, b""):
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate(process)
+                    raise PackError("操作已取消", "ERR_CANCELLED")
+                line = _decode(raw)
+                log.write(line + "\n")
+                log.flush()
+                if emit:
+                    emit({"event": "log", "level": "INFO", "message": line})
+            code = process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+        except BaseException:
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.poll() is None:
+                _terminate(process)
+            raise
+
+    if code:
+        raise PackError(f"编译工程 Editor 失败，退出码 {code}", "ERR_BUILD_FAILED")
+
+    receipt = root / "Binaries" / request.platform / f"{target}.target"
+    return BuildResult(
+        project_root=str(root),
+        uproject=str(project),
+        engine_dir=str(engine),
+        engine_version=engine_ver,
+        target=target,
+        platform=request.platform,
+        configuration=request.configuration,
+        compiler=str(toolchain["compiler"]),
+        msvc_version=str(toolchain["version"]),
+        selection_source=selection_source,
+        command=command,
+        exit_code=code,
+        duration_sec=round(time.monotonic() - start, 3),
+        log_file=str(log_path),
+        target_receipt=str(receipt) if receipt.is_file() else "",
+    )
+
+
+__all__ = [
+    "BuildRequest", "BuildResult", "CookRequest", "CookResult",
+    "StageRequest", "StageResult", "run_build_editor", "run_cook", "run_stage",
+]

@@ -117,6 +117,22 @@ class ToolchainTests(unittest.TestCase):
             self.assertEqual(found[0]['version'], '14.44.35228')
             self.assertEqual(found[0]['compiler'], 'VisualStudio2022')
 
+    def test_discovery_supports_vs2026_directory_18(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp) / '18/Community/VC/Tools/MSVC'
+            folder = root / '14.52.37025'
+            for name in ('bin/Hostx64/x64/cl.exe', 'bin/Hostx64/x64/link.exe',
+                         'include/vcruntime.h', 'lib/x64/libcmt.lib'):
+                path = folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            with patch('plugins.engine_manager.toolchains.file_version', return_value='14.52.37029'):
+                found = discover_toolchains([root])
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0]['version'], '14.52.37029')
+            self.assertEqual(found[0]['family'], '14.52.37025')
+            self.assertEqual(found[0]['compiler'], 'VisualStudio2026')
+
     @unittest.skipUnless(os.name == 'nt', 'Windows 配置锁')
     def test_config_restores_exact_bytes_after_failure_and_locks_concurrent_builds(self):
         with TemporaryDirectory() as temp:
