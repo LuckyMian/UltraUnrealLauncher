@@ -152,7 +152,7 @@
 
 ---
 
-### 规划中功能 C：「OSS 发布管理」新增「项目瘦身」与一键还原（SVN 优先 / Git 预留）
+### 已完成功能：「OSS 发布管理」新增「项目瘦身」与一键还原（SVN 优先 / Git 预留）
 > 详细技术方案见 [docs/DEV_PLAN_OSS_PROJECT_SLIMMING.md](docs/DEV_PLAN_OSS_PROJECT_SLIMMING.md)，跨主机开发占用说明见 [OSS_DEV_HANDOFF.md](OSS_DEV_HANDOFF.md)。
 
 - **想解决什么问题**：

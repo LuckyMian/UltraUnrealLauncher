@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config_store import ConfigStore, LOCAL_PACK_DEFAULTS, PRESET_FIELDS, export_preset_file, import_preset_file
+from .slimming.tab_widget import SlimmingTab
 
 
 class _PathComboBox(QComboBox):
@@ -537,9 +538,20 @@ class OssPublisherPage(QWidget):
         storage_form.setColumnStretch(3, 1)
         storage_form.setRowStretch(10, 1)
 
+        self.slimming_tab = SlimmingTab(
+            self.context,
+            self._slimming_target_info,
+            lambda parent=None: WorkerJob(parent),
+            parent=self,
+        )
+
         self.tabs.addTab(local_tab, '本地打包')
         self.tabs.addTab(publish_tab, '发布参数')
         self.tabs.addTab(storage_tab, '存储与凭证')
+        self.tabs.addTab(self.slimming_tab, '项目瘦身')
+        self.tabs.currentChanged.connect(
+            lambda idx: self.slimming_tab.sync_context_display() if self.tabs.widget(idx) is self.slimming_tab else None
+        )
         self.tabs.setCurrentIndex(0)
 
         strategy_bar = QHBoxLayout()
@@ -1328,6 +1340,16 @@ class OssPublisherPage(QWidget):
         self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
         self._preset_id = preset['id']
         self.refresh_bloat_status()
+        if hasattr(self, 'slimming_tab'):
+            self.slimming_tab.sync_context_display()
+
+    def _slimming_target_info(self):
+        return {
+            'project_root': self.fields['project_root'].text().strip() if 'project_root' in self.fields else '',
+            'release_dir': self.fields['release_dir'].text().strip() if 'release_dir' in self.fields else '',
+            'project_name': self.fields['project_name'].text().strip() if 'project_name' in self.fields else '',
+            'preset_id': self._preset_id,
+        }
 
     def new_preset(self):
         self.presets.setCurrentIndex(0)
@@ -1447,6 +1469,8 @@ class OssPublisherPage(QWidget):
             dialog.shutdown()
             dialog.close()
         self.dialogs.clear()
+        if hasattr(self, 'slimming_tab'):
+            self.slimming_tab.shutdown()
         self.job.shutdown()
         if self._engine_process is not None and self._engine_process.state() != QProcess.ProcessState.NotRunning:
             self._engine_process.kill()

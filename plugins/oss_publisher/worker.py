@@ -24,6 +24,13 @@ from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeli
 from plugins.oss_publisher.packer.cooker import (
     BuildRequest, CookRequest, StageRequest, run_build_editor, run_cook, run_stage,
 )
+from plugins.oss_publisher.slimming.operations import (
+    run_slim_check_svn,
+    run_slim_cleanup_svn,
+    run_slim_execute,
+    run_slim_restore,
+    run_slim_scan,
+)
 
 SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN',
                 'DOGECLOUD_ACCESS_KEY', 'DOGECLOUD_SECRET_KEY')
@@ -273,7 +280,17 @@ def execute(operation, params, emit, cancel_event):
     if operation == 'verify':
         return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
             prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
-    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、build_editor、cook 或 stage')
+    if operation == 'slim_scan':
+        return run_slim_scan(params, emit, cancel_event)
+    if operation == 'slim_check_svn':
+        return run_slim_check_svn(params, emit, cancel_event)
+    if operation == 'slim_cleanup_svn':
+        return run_slim_cleanup_svn(params, emit, cancel_event)
+    if operation == 'slim_execute':
+        return run_slim_execute(params, emit, cancel_event)
+    if operation == 'slim_restore':
+        return run_slim_restore(params, emit, cancel_event)
+    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、build_editor、cook、stage 或 slim_*')
 
 
 def error_event(exc):
