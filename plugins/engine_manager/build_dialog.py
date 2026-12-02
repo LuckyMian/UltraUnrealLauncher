@@ -9,16 +9,20 @@ from PySide6.QtCore import QProcess, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout
 from .toolchain_config import recover_config
-from .build_install import cleanup_build_install
+from .build_install import cleanup_build_install, cleanup_project_build_install
 from launcher.log_panel import ColorLogView
 
 
 class BuildDialog(QDialog):
     installed = Signal(str)
 
-    def __init__(self, engine_path, build_root, selected='', parent=None, context=None):
+    def __init__(self, engine_path, build_root, selected='', parent=None, context=None,
+                 target_scope='engine', project_path=''):
         super().__init__(parent)
-        self.engine_path = engine_path
+        self.target_scope = target_scope
+        self.is_project = target_scope == 'project'
+        self.engine_path = engine_path or ''
+        self.project_path = project_path or ''
         self.context = context or self._find_context(parent)
         self.build_root = Path(build_root)
         self.cancelled = False
@@ -33,12 +37,31 @@ class BuildDialog(QDialog):
         title = QLabel('编译插件')
         title.setObjectName('title')
         layout.addWidget(title)
-        hint = QLabel('无需 UE 工程，自动创建临时宿主，编译 Editor 及 Win64 游戏模块。\n编译前按引擎版本自动选择本机 MSVC，缺失时提示安装组件；还需完整 C++ 源码和 Windows SDK。\n编译成功后自动覆盖当前引擎中的插件并刷新列表状态。')
+        target_label = '当前工程 Plugins 目录' if self.is_project else '当前引擎'
+        hint = QLabel(
+            '无需 UE 工程，自动创建临时宿主，编译 Editor 及 Win64 游戏模块。\n'
+            '编译前按引擎版本自动选择本机 MSVC，缺失时提示安装组件；还需完整 C++ 源码和 Windows SDK。\n'
+            f'编译成功后自动覆盖{target_label}中的插件并刷新列表状态。'
+        )
         hint.setWordWrap(True)
         layout.addWidget(hint)
-        engine = QLabel('所用引擎：' + engine_path)
-        engine.setWordWrap(True)
-        layout.addWidget(engine)
+        if self.is_project:
+            engine_row = QHBoxLayout()
+            engine_row.addWidget(QLabel('所用引擎：'))
+            self.engine_input = QLineEdit(self.engine_path)
+            self.engine_input.setPlaceholderText('选择用于编译的 UE 引擎根目录（例如 F:\\Program Files\\Epic Games\\UE_5.8）')
+            self.engine_browse = QPushButton('浏览引擎…')
+            engine_row.addWidget(self.engine_input, 1)
+            engine_row.addWidget(self.engine_browse)
+            layout.addLayout(engine_row)
+            self.engine_browse.clicked.connect(self.choose_engine)
+            self.engine_input.editingFinished.connect(self.find_existing_build)
+        else:
+            self.engine_input = None
+            self.engine_browse = None
+            engine = QLabel('所用引擎：' + self.engine_path)
+            engine.setWordWrap(True)
+            layout.addWidget(engine)
         row = QHBoxLayout()
         self.source = QLineEdit(selected)
         self.source.setPlaceholderText('选择包含完整源码的插件文件夹')
@@ -102,19 +125,33 @@ class BuildDialog(QDialog):
         if self.context is not None:
             self.context.append_log(text, level, '引擎编译')
 
+    def current_engine_path(self):
+        if self.engine_input is not None:
+            return self.engine_input.text().strip().strip('"')
+        return self.engine_path
+
+    def choose_engine(self):
+        selected = QFileDialog.getExistingDirectory(self, '选择用于编译的 UE 引擎根目录', self.current_engine_path())
+        if selected and self.engine_input is not None:
+            self.engine_input.setText(selected)
+            self.find_existing_build()
+
     def find_existing_build(self):
         self.package_path = ''
-        if self.source.text().strip():
+        engine_path = self.current_engine_path()
+        if self.source.text().strip() and engine_path:
             source = Path(self.source.text().strip()).resolve()
+            engine_resolved = Path(engine_path).resolve()
             records = sorted(self.build_root.glob('*/*/build.json'), key=lambda p: p.stat().st_mtime, reverse=True)
             for path in records:
                 try:
                     record = json.loads(path.read_text(encoding='utf-8'))
                     if (record.get('status') == 'succeeded' and Path(record['source']).resolve() == source
-                            and Path(record['engine']).resolve() == Path(self.engine_path).resolve()
+                            and Path(record['engine']).resolve() == engine_resolved
                             and Path(record['package']).is_dir()):
                         self.package_path = record['package']
-                        self.state.setText('已有编译成功的结果，可点击“安装编译结果”更新当前引擎。\n' + self.package_path)
+                        target_name = '当前工程' if self.is_project else '当前引擎'
+                        self.state.setText(f'已有编译成功的结果，可点击“安装编译结果”更新{target_name}。\n' + self.package_path)
                         break
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
@@ -130,6 +167,10 @@ class BuildDialog(QDialog):
         self.worker_pid = self.process.processId()
 
     def busy(self, value):
+        if self.engine_input is not None:
+            self.engine_input.setEnabled(not value)
+        if self.engine_browse is not None:
+            self.engine_browse.setEnabled(not value)
         self.source.setEnabled(not value)
         self.browse.setEnabled(not value)
         self.start_button.setEnabled(not value)
@@ -139,6 +180,10 @@ class BuildDialog(QDialog):
     def start(self):
         if (self.process.state() != QProcess.ProcessState.NotRunning
                 or self.install_process.state() != QProcess.ProcessState.NotRunning):
+            return
+        engine_path = self.current_engine_path()
+        if not engine_path:
+            self.state.setText('请先选择用于编译的 UE 引擎根目录。')
             return
         if not self.source.text().strip():
             self.state.setText('请先选择源码插件目录。')
@@ -151,7 +196,7 @@ class BuildDialog(QDialog):
         self.busy(True)
         self.state.setText('正在检查源码和 MSVC 工具链，首次构建可能需要较长时间。')
         self.process.start(sys.executable, ['-u', str(Path(__file__).with_name('compiler.py')),
-                           self.engine_path, self.source.text().strip(), str(self.build_root)])
+                           engine_path, self.source.text().strip(), str(self.build_root)])
         self.timer.start(2 * 60 * 60 * 1000)
 
     def read_output(self):
@@ -176,7 +221,8 @@ class BuildDialog(QDialog):
                         pass
                     break
             self.install_button.setEnabled(bool(self.package_path))
-            self.state.setText('编译成功，正在自动安装到当前引擎…' if self.package_path else '编译成功，但无法读取输出路径，请检查日志。')
+            target_name = '当前工程' if self.is_project else '当前引擎'
+            self.state.setText(f'编译成功，正在自动安装到{target_name}…' if self.package_path else '编译成功，但无法读取输出路径，请检查日志。')
         else:
             error = next((line.split('编译失败：', 1)[1] for line in reversed(self.log.toPlainText().splitlines())
                           if line.startswith('编译失败：')), '请查看日志中的错误；修复依赖或工具链后可重试。')
@@ -195,17 +241,33 @@ class BuildDialog(QDialog):
         if (self.closing or not self.package_path or self.process.state() != QProcess.ProcessState.NotRunning
                 or self.install_process.state() != QProcess.ProcessState.NotRunning):
             return
+        engine_path = self.current_engine_path()
+        if not engine_path:
+            self.state.setText('请先选择用于编译的 UE 引擎根目录。')
+            return
         self.install_token = uuid4().hex
         self.busy(True)
         self.cancel_button.setEnabled(False)
-        self.state.setText('正在校验编译结果并覆盖当前引擎中的插件…')
-        self.install_process.start(sys.executable, [str(Path(__file__).with_name('worker.py')), 'install-build',
-                                   self.engine_path, self.package_path, str(self.build_root), self.install_token])
+        if self.is_project:
+            self.state.setText('正在校验编译结果并覆盖当前工程中的插件…')
+            self.install_process.start(sys.executable, [
+                str(Path(__file__).with_name('worker.py')), 'project-install-build',
+                self.project_path, engine_path, self.package_path, str(self.build_root), self.install_token,
+            ])
+        else:
+            self.state.setText('正在校验编译结果并覆盖当前引擎中的插件…')
+            self.install_process.start(sys.executable, [
+                str(Path(__file__).with_name('worker.py')), 'install-build',
+                engine_path, self.package_path, str(self.build_root), self.install_token,
+            ])
         self.install_timer.start(300000)
 
     def cleanup_install(self):
         if self.install_token:
-            cleanup_build_install(self.engine_path, self.install_token)
+            if self.is_project:
+                cleanup_project_build_install(self.project_path, self.install_token)
+            else:
+                cleanup_build_install(self.current_engine_path(), self.install_token)
             self.install_token = ''
 
     def install_finished(self, code, status):

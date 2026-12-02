@@ -9,9 +9,14 @@ from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from launcher.plugin_api import LauncherPlugin, PluginContext, PluginInfo
-from .discovery import path_key
+from launcher.plugin_api import LauncherPlugin, MenuActionSpec, PluginContext, PluginInfo
+from .binary_status import binary_status, editor_manifest
+from .discovery import inspect_engine, path_key, scan_engines
+from .installed_plugins import read_descriptor, resolve_project_engine
 from .plugin_dialog import EnginePluginsDialog
+from .toolchains import select_toolchain
+
+PROJECT_CONTEXT_MENU_SLOT = "project_manager.project_context_menu"
 
 
 class EnginePage(QWidget):
@@ -26,6 +31,7 @@ class EnginePage(QWidget):
         self.operation = ""
         self.timed_out = False
         self.plugin_dialogs = {}
+        self.project_plugin_dialogs = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(36, 32, 36, 32)
         layout.setSpacing(16)
@@ -104,7 +110,7 @@ class EnginePage(QWidget):
         dialog = self.plugin_dialogs.get(key)
         if dialog is None:
             dialog = EnginePluginsDialog(path_item.text(), self.table.item(row, 0).text(), self,
-                                         project_root=self.context.project_root)
+                                         project_root=self.context.project_root, context=self.context)
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             self.plugin_dialogs[key] = dialog
             dialog.finished.connect(lambda result, engine_key=key: self.release_dialog(engine_key))
@@ -117,6 +123,37 @@ class EnginePage(QWidget):
         dialog = self.plugin_dialogs.pop(key, None)
         if dialog is not None:
             # 关闭后的窗口交由 WA_DeleteOnClose 延迟释放，避免父页面先析构。
+            dialog.setParent(None)
+
+    def open_project_plugins(self, project_path: str, project_name: str = "", parent=None):
+        if self.closing or not project_path:
+            return None
+        key = path_key(project_path)
+        dialog = self.project_plugin_dialogs.get(key)
+        if dialog is None:
+            dialog = EnginePluginsDialog(
+                "",
+                "",
+                parent or self,
+                project_root=self.context.project_root,
+                scope="project",
+                project_path=project_path,
+                project_name=project_name or Path(project_path).stem,
+                context=self.context,
+            )
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self.project_plugin_dialogs[key] = dialog
+            dialog.finished.connect(lambda result, project_key=key: self.release_project_dialog(project_key))
+            dialog.show()
+        else:
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+        return dialog
+
+    def release_project_dialog(self, key):
+        dialog = self.project_plugin_dialogs.pop(key, None)
+        if dialog is not None:
             dialog.setParent(None)
 
     def load_paths(self):
@@ -260,6 +297,8 @@ class EnginePage(QWidget):
         self.closing = True
         for dialog in list(self.plugin_dialogs.values()):
             dialog.close()
+        for dialog in list(self.project_plugin_dialogs.values()):
+            dialog.close()
         self.timeout.stop()
         if self.process.state() != QProcess.ProcessState.NotRunning:
             self.process.kill()
@@ -270,10 +309,63 @@ class EngineManagerPlugin(LauncherPlugin):
     info = PluginInfo("engine.manager", "引擎管理", "扫描本机 Unreal Engine 版本并管理手动路径", order=5)
 
     def create_widget(self, context):
+        self.context = context
         self.page = EnginePage(context)
+        self._register_extensions(context)
         return self.page
 
+    def _register_extensions(self, context: PluginContext) -> None:
+        owner = self.info.id
+        context.register_service(
+            "engine.discovery",
+            {
+                "scan_engines": scan_engines,
+                "inspect_engine": inspect_engine,
+                "path_key": path_key,
+                "resolve_project_engine": resolve_project_engine,
+            },
+            owner_id=owner,
+        )
+        context.register_service(
+            "engine.toolchains",
+            {"select_toolchain": select_toolchain},
+            owner_id=owner,
+        )
+        context.register_service(
+            "engine.binary_status",
+            {
+                "binary_status": binary_status,
+                "editor_manifest": editor_manifest,
+                "read_descriptor": read_descriptor,
+            },
+            owner_id=owner,
+        )
+        context.register_menu_contributor(
+            PROJECT_CONTEXT_MENU_SLOT,
+            self._contribute_project_context_menu,
+            owner_id=owner,
+        )
+
+    def _contribute_project_context_menu(self, payload: dict) -> list[MenuActionSpec]:
+        project_path = str(payload.get("project_path") or "")
+        project_name = str(payload.get("project_name") or "")
+        idle = bool(payload.get("idle", True))
+        parent = payload.get("parent_widget")
+        valid = bool(project_path and Path(project_path).is_file())
+        return [
+            MenuActionSpec(
+                label="管理工程插件…",
+                callback=lambda p=project_path, n=project_name, w=parent: self.page.open_project_plugins(p, n, w),
+                enabled=idle and valid,
+                tooltip="查看、添加、移除、备份、还原和编译当前工程的插件",
+                order=50,
+                separator_before=True,
+            )
+        ]
+
     def shutdown(self):
+        if hasattr(self, "context"):
+            self.context.unregister_owner(self.info.id)
         if hasattr(self, "page"):
             self.page.shutdown()
 

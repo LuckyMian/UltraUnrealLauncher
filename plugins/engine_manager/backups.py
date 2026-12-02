@@ -10,11 +10,14 @@ import shutil
 from uuid import uuid4
 
 try:
-    from .installer import install_plugin, is_link, validate_plugin
-    from .installed_plugins import read_descriptor, scan_installed_plugins
+    from .installer import install_plugin, install_project_plugin, is_link, validate_plugin
+    from .installed_plugins import read_descriptor, resolve_project_engine, scan_installed_plugins, scan_project_plugins
 except ImportError:
-    from installer import install_plugin, is_link, validate_plugin
-    from installed_plugins import read_descriptor, scan_installed_plugins
+    from installer import install_plugin, install_project_plugin, is_link, validate_plugin
+    from installed_plugins import read_descriptor, resolve_project_engine, scan_installed_plugins, scan_project_plugins
+
+
+BACKUP_VERSION_RE = re.compile(r"(?:\d+\.\d+(?:\.\d+)?|project)")
 
 
 def engine_version(engine_path: str | Path) -> str:
@@ -124,7 +127,7 @@ def read_backup(record_path: str | Path, backup_root: str | Path) -> dict:
                 "source_engine_path", "source_plugin_path", "source_plugin_relative_path"):
         if not isinstance(data.get(key), str) or not data[key]:
             raise ValueError(f"备份缺少字段：{key}")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", data["engine_version"]) or not re.fullmatch(r"[0-9a-f]{32}", data["backup_id"]):
+    if not BACKUP_VERSION_RE.fullmatch(data["engine_version"]) or not re.fullmatch(r"[0-9a-f]{32}", data["backup_id"]):
         raise ValueError("备份版本或标识无效。")
     if record_path.parent.name != data["backup_id"] or record_path.parent.parent.name != data["engine_version"]:
         raise ValueError("备份目录与元数据不一致。")
@@ -149,7 +152,7 @@ def scan_backups(engine_path: str | Path, backup_root: str | Path) -> dict:
     errors = []
     if directory.is_dir():
         for version_directory in directory.iterdir():
-            if not version_directory.is_dir() or not re.fullmatch(r"\d+\.\d+\.\d+", version_directory.name):
+            if not version_directory.is_dir() or not BACKUP_VERSION_RE.fullmatch(version_directory.name):
                 continue
             if is_link(version_directory):
                 errors.append(f"{version_directory.name}：备份路径包含链接。")
@@ -180,5 +183,111 @@ def restore_backup(engine_path: str | Path, record_path: str | Path, backup_root
     if plan["id"] != data["plugin_id"] or inventory(payload) != data["files"]:
         raise ValueError("备份文件校验失败，内容已变化或损坏，未执行还原。")
     result = install_plugin(engine_path, payload, token)
+    return {**result, "record_path": str(record_path), "engine_version": version,
+            "backup_engine_version": data["engine_version"]}
+
+
+def _project_backup_version(project_path: str | Path, engine_path: str | Path = "") -> tuple[str, str]:
+    engine, association, _ = resolve_project_engine(project_path, engine_path)
+    if engine is not None:
+        return engine_version(engine["path"]), str(Path(engine["path"]).resolve())
+    if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", association):
+        return association, str(Path(project_path).expanduser().resolve())
+    return "project", str(Path(project_path).expanduser().resolve())
+
+
+def backup_project_plugin(project_path: str | Path, plugin_path: str | Path, plugin_id: str,
+                          backup_root: str | Path, token: str | None = None,
+                          engine_path: str | Path = "") -> dict:
+    uproject = Path(project_path).expanduser().resolve()
+    project_root = uproject.parent.resolve()
+    plugins_root = project_root / "Plugins"
+    source = Path(plugin_path).resolve()
+    if not source.is_relative_to(plugins_root) or source == plugins_root:
+        raise ValueError("只能备份当前工程 Plugins 目录内的独立插件。")
+    result = scan_project_plugins(uproject, engine_path)
+    if not any(row["id"] == plugin_id and Path(row["path"]).resolve() == source for row in result["plugins"]):
+        raise ValueError("所选工程插件已变化或不存在，请刷新列表。")
+    plan = validate_plugin(source)
+    if plan["id"] != plugin_id:
+        raise ValueError("插件描述与所选记录不一致。")
+    base = Path(backup_root).resolve()
+    if base.is_relative_to(source) or source.is_relative_to(base):
+        raise ValueError("备份目录不能与插件来源目录重叠。")
+    version, source_engine_path = _project_backup_version(uproject, engine_path)
+    backup_id = token or uuid4().hex
+    stage = pending_backup(base, backup_id)
+    destination = base / version / backup_id
+    if stage.exists() or destination.exists():
+        raise ValueError("备份任务目录已存在，请重试。")
+    data = read_descriptor(source / f"{plugin_id}.uplugin")
+    try:
+        stage.mkdir(parents=True)
+        payload = stage / "plugin"
+        shutil.copytree(source, payload)
+        validate_plugin(payload)
+        record = {
+            "schema_version": 1,
+            "backup_id": backup_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "engine_version": version,
+            "source_scope": "project",
+            "source_project_path": str(uproject),
+            "source_engine_path": source_engine_path,
+            "source_plugin_path": str(source),
+            "source_plugin_relative_path": source.relative_to(plugins_root).as_posix(),
+            "plugin_id": plugin_id,
+            "plugin_name": str(data.get("FriendlyName") or plugin_id),
+            "plugin_version": str(data.get("VersionName") or data.get("Version") or "未提供"),
+            "payload_directory": "plugin",
+            "files": inventory(payload),
+        }
+        (stage / "backup.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        stage.rename(destination)
+    finally:
+        cleanup_backup(base, backup_id)
+    return {"id": plugin_id, "path": str(destination), "record_path": str(destination / "backup.json"),
+            "engine_version": version}
+
+
+def scan_project_backups(project_path: str | Path, backup_root: str | Path, engine_path: str | Path = "") -> dict:
+    version, _ = _project_backup_version(project_path, engine_path)
+    directory = Path(backup_root).resolve()
+    records = []
+    errors = []
+    if directory.is_dir():
+        for version_directory in directory.iterdir():
+            if not version_directory.is_dir() or not BACKUP_VERSION_RE.fullmatch(version_directory.name):
+                continue
+            if is_link(version_directory):
+                errors.append(f"{version_directory.name}：备份路径包含链接。")
+                continue
+            try:
+                entries = list(version_directory.iterdir())
+            except OSError as exc:
+                errors.append(f"{version_directory.name}：{exc}")
+                continue
+            for entry in entries:
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                try:
+                    data = read_backup(entry / "backup.json", backup_root)
+                    records.append({key: value for key, value in data.items() if key != "files"})
+                except (OSError, ValueError, TypeError) as exc:
+                    errors.append(f"{version_directory.name}/{entry.name}：{exc}")
+    return {"backups": sorted(records, key=lambda row: row["created_at"], reverse=True),
+            "engine_version": version, "errors": errors}
+
+
+def restore_project_backup(project_path: str | Path, record_path: str | Path, backup_root: str | Path,
+                           token: str | None = None, engine_path: str | Path = "") -> dict:
+    data = read_backup(record_path, backup_root)
+    version, _ = _project_backup_version(project_path, engine_path)
+    payload = Path(data["payload_path"])
+    plan = validate_plugin(payload)
+    if plan["id"] != data["plugin_id"] or inventory(payload) != data["files"]:
+        raise ValueError("备份文件校验失败，内容已变化或损坏，未执行还原。")
+    result = install_project_plugin(project_path, payload, token)
     return {**result, "record_path": str(record_path), "engine_version": version,
             "backup_engine_version": data["engine_version"]}

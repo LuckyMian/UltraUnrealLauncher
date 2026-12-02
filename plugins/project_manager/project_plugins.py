@@ -1,13 +1,45 @@
 """工程内插件的编译状态，以及有边界的 Binaries 清理。"""
 
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 
-from plugins.engine_manager.binary_status import binary_status, editor_manifest
-from plugins.engine_manager.installed_plugins import read_descriptor
 from .build import resolve_engine
 from .discovery import inspect_project
+
+
+def read_descriptor(path: Path) -> dict:
+    try:
+        from plugins.engine_manager.installed_plugins import read_descriptor as _read
+        return _read(path)
+    except ImportError:
+        text = path.read_text(encoding="utf-8-sig")
+        text = re.sub(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
+                      lambda match: match[0] if match[0].startswith('"') else " ", text)
+        text = re.sub(r'"(?:\\.|[^"\\])*"|,\s*(?=[}\]])',
+                      lambda match: match[0] if match[0].startswith('"') else "", text)
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError("描述文件必须是 JSON 对象")
+        return data
+
+
+def editor_manifest(engine_root: Path):
+    try:
+        from plugins.engine_manager.binary_status import editor_manifest as _manifest
+        return _manifest(engine_root)
+    except ImportError as exc:
+        raise ValueError("未安装或未启用引擎管理插件，无法读取引擎清单。") from exc
+
+
+def binary_status(plugin_dir: Path, descriptor: dict, engine_info):
+    try:
+        from plugins.engine_manager.binary_status import binary_status as _status
+        return _status(plugin_dir, descriptor, engine_info)
+    except ImportError:
+        return {"status": "版本待核实", "status_detail": "未启用引擎管理插件，无法核验插件二进制状态。"}
 
 
 def is_link(path):

@@ -19,8 +19,11 @@ class PluginTests(unittest.TestCase):
         window.show()
         app.processEvents()
         self.assertFalse(window.manager.errors)
-        self.assertEqual([p.info.id for p in window.manager.loaded], ["hardware.info", "engine.manager", "project.manager", "oss.publisher", "appearance.settings", "debug.info", "debug.actions"])
-        self.assertEqual(window.menu.count(), 7)
+        self.assertEqual(
+            [p.info.id for p in window.manager.loaded],
+            ["hardware.info", "engine.manager", "project.manager", "oss.publisher", "appearance.settings", "vcs.manager", "debug.info", "debug.actions"],
+        )
+        self.assertEqual(window.menu.count(), 8)
         self.assertIs(window.pages.currentWidget(), window.home)
         self.assertEqual(window.menu.currentRow(), -1)
         self.assertTrue(window.grab().save(str(ROOT / "logs" / "home-window.png")))

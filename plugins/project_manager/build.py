@@ -6,9 +6,31 @@ from pathlib import Path
 import re
 import subprocess
 
-from plugins.engine_manager.discovery import inspect_engine, scan_engines
-from plugins.engine_manager.toolchains import select_toolchain
 from .discovery import inspect_project, path_key
+
+
+def inspect_engine(path):
+    try:
+        from plugins.engine_manager.discovery import inspect_engine as _inspect
+    except ImportError as exc:
+        raise ValueError("未安装或未启用引擎管理插件，无法校验 UE 引擎目录。") from exc
+    return _inspect(path)
+
+
+def scan_engines():
+    try:
+        from plugins.engine_manager.discovery import scan_engines as _scan
+    except ImportError as exc:
+        raise ValueError("未安装或未启用引擎管理插件，无法自动扫描 UE 引擎。") from exc
+    return _scan()
+
+
+def select_toolchain(engine, version):
+    try:
+        from plugins.engine_manager.toolchains import select_toolchain as _select
+    except ImportError as exc:
+        raise ValueError("未安装或未启用引擎管理插件，无法探测 MSVC 编译工具链。") from exc
+    return _select(engine, version)
 
 
 def registered_engine(association):

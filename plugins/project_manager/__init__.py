@@ -17,6 +17,7 @@ from .build_dialog import ProjectBuildDialog
 
 
 BEIJING_TIME = timezone(timedelta(hours=8))
+PROJECT_CONTEXT_MENU_SLOT = "project_manager.project_context_menu"
 
 
 def format_recent_time(value):
@@ -265,7 +266,9 @@ class ProjectPage(QWidget):
             return None
         self.table.selectRow(item.row())
         menu = QMenu(self)
-        path = self.project_path()
+        key = self.selected_key()
+        row = self.detected.get(key) or self.manual.get(key) or {}
+        path = Path(row["path"]) if row.get("path") else None
         idle = self.process.state() == QProcess.ProcessState.NotRunning
         for name, callback, enabled in (
             ("直接打开工程", self.open_project, idle and bool(path and path.is_file())),
@@ -276,6 +279,28 @@ class ProjectPage(QWidget):
             action = menu.addAction(name)
             action.setEnabled(enabled)
             action.triggered.connect(callback)
+        if hasattr(self.context, "collect_menu_actions"):
+            payload = {
+                "project_path": str(path) if path else "",
+                "project_dir": str(path.parent) if path else "",
+                "project_name": row.get("name") or (path.stem if path else ""),
+                "project_version": row.get("version", ""),
+                "engine_association": row.get("association", ""),
+                "idle": idle,
+                "parent_widget": self,
+            }
+            extra_actions = self.context.collect_menu_actions(PROJECT_CONTEXT_MENU_SLOT, payload)
+            if extra_actions:
+                added_sep = False
+                for spec in extra_actions:
+                    if spec.separator_before or not added_sep:
+                        menu.addSeparator()
+                        added_sep = True
+                    action = menu.addAction(spec.label)
+                    action.setEnabled(bool(spec.enabled))
+                    if spec.tooltip:
+                        action.setToolTip(spec.tooltip)
+                    action.triggered.connect(lambda checked=False, cb=spec.callback: cb())
         return menu
 
     def context_menu(self, position):

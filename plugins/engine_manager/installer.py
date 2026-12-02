@@ -7,9 +7,9 @@ import shutil
 from uuid import uuid4
 
 try:
-    from .installed_plugins import read_descriptor, scan_installed_plugins
+    from .installed_plugins import read_descriptor, scan_installed_plugins, scan_project_plugins
 except ImportError:  # 后台 worker 以脚本启动。
-    from installed_plugins import read_descriptor, scan_installed_plugins
+    from installed_plugins import read_descriptor, scan_installed_plugins, scan_project_plugins
 
 
 def is_link(path: Path) -> bool:
@@ -198,6 +198,110 @@ def remove_plugin(engine_path: str | Path, plugin_path: str | Path, plugin_id: s
             raise ValueError("目标目录内还包含其他插件，拒绝整体移除。")
     # 再次检查解析路径，避免删除插件目录以外的目标。
     if selected.resolve() != target or not target.is_relative_to(plugins_root.resolve()):
+        raise ValueError("插件路径已发生变化，请刷新后重试。")
+    try:
+        shutil.rmtree(target)
+    except OSError as exc:
+        raise OSError(f"移除失败，可能已删除部分文件。请关闭占用程序并检查目录 {target}：{exc}") from exc
+    return {"id": plugin_id, "path": str(target)}
+
+
+def _project_plugins_root(project_path: str | Path) -> Path:
+    target = Path(project_path).expanduser().resolve()
+    if target.is_dir():
+        matches = sorted(target.glob("*.uproject"), key=lambda p: p.name.casefold())
+        if len(matches) != 1:
+            raise ValueError(f"目录内未找到唯一的 .uproject 文件：{target}")
+        target = matches[0]
+    if not target.is_file() or target.suffix.casefold() != ".uproject":
+        raise ValueError("目标工程无效或已被移除。")
+    plugins_root = target.parent.resolve() / "Plugins"
+    if plugins_root.exists() and (is_link(plugins_root) or not plugins_root.is_dir()):
+        raise ValueError(f"工程 Plugins 路径无效或为链接：{plugins_root}")
+    return plugins_root
+
+
+def project_staging_path(project_path: str | Path, token: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("安装任务标识无效")
+    plugins_root = _project_plugins_root(project_path).resolve()
+    stage = plugins_root / (".uul-install-" + token)
+    if stage.resolve().parent != plugins_root or is_link(stage):
+        raise ValueError("安装暂存目录超出工程 Plugins 目录")
+    return stage
+
+
+def cleanup_project_staging(project_path: str | Path, token: str):
+    stage = project_staging_path(project_path, token)
+    if stage.exists():
+        shutil.rmtree(stage)
+
+
+def install_project_plugin(project_path: str | Path, selected: str | Path, token: str | None = None) -> dict:
+    plugins_root = _project_plugins_root(project_path)
+    plan = validate_plugin(selected)
+    plugin_id = plan["id"]
+    def walk_error(error):
+        raise error
+    if plugins_root.is_dir():
+        for current, directories, files in os.walk(plugins_root, followlinks=False, onerror=walk_error):
+            directories[:] = [
+                name for name in directories
+                if name.casefold() not in {"content", "source", "binaries", "intermediate", "saved", "resources", ".git", ".svn"}
+                and not name.startswith(".uul-install-")
+                and not is_link(Path(current) / name)
+            ]
+            if any(Path(name).stem.casefold() == plugin_id.casefold() and
+                   name.casefold().endswith(".uplugin") for name in files):
+                raise ValueError(f"工程已安装同名插件 {plugin_id}：{current}。请先处理已有版本。")
+    plugins_root.mkdir(parents=True, exist_ok=True)
+    destination = plugins_root / plugin_id
+    if destination.exists() or is_link(destination):
+        raise ValueError(f"目标目录已存在，未覆盖：{destination}")
+    stage_token = token or uuid4().hex
+    stage = project_staging_path(project_path, stage_token)
+    if stage.exists():
+        raise ValueError("安装暂存目录已存在，请重试。")
+    try:
+        shutil.copytree(plan["source"], stage)
+        validate_plugin(stage)
+        if destination.exists() or is_link(destination):
+            raise ValueError(f"目标目录已存在，未覆盖：{destination}")
+        stage.rename(destination)
+    finally:
+        cleanup_project_staging(project_path, stage_token)
+    return {**plan, "path": str(destination)}
+
+
+def remove_project_plugin(project_path: str | Path, plugin_path: str | Path, plugin_id: str) -> dict:
+    plugins_root = _project_plugins_root(project_path).resolve()
+    project_root = plugins_root.parent
+    selected = Path(plugin_path).absolute()
+    target = selected.resolve()
+    if target == plugins_root or not target.is_relative_to(plugins_root):
+        raise ValueError("移除目标必须是当前工程 Plugins 内的独立插件目录。")
+    cursor = selected
+    while cursor != project_root and cursor != cursor.parent:
+        if is_link(cursor):
+            raise ValueError("插件路径包含符号链接或目录联接，不能直接移除。")
+        cursor = cursor.parent
+    if not target.is_dir():
+        raise ValueError("插件目录已不存在，请刷新列表。")
+    descriptors = list(target.glob("*.uplugin"))
+    if len(descriptors) != 1 or descriptors[0].stem != plugin_id:
+        raise ValueError("插件描述文件与所选记录不一致，请刷新后重试。")
+    result = scan_project_plugins(project_path)
+    if not any(row["id"] == plugin_id and Path(row["path"]).resolve() == target for row in result["plugins"]):
+        raise ValueError("无法确认所选插件属于当前工程，请刷新后重试。")
+    def walk_error(error):
+        raise error
+    for current, directories, files in os.walk(target, followlinks=False, onerror=walk_error):
+        for name in directories + files:
+            if is_link(Path(current) / name):
+                raise ValueError("插件内部包含链接，无法安全移除。")
+        if Path(current) != target and any(name.casefold().endswith(".uplugin") for name in files):
+            raise ValueError("目标目录内还包含其他插件，拒绝整体移除。")
+    if selected.resolve() != target or not target.is_relative_to(plugins_root):
         raise ValueError("插件路径已发生变化，请刷新后重试。")
     try:
         shutil.rmtree(target)

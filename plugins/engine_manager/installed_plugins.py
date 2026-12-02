@@ -10,8 +10,10 @@ import zlib
 
 if __package__:
     from .binary_status import binary_status, editor_manifest
+    from .discovery import inspect_engine, path_key, scan_engines
 else:
     from binary_status import binary_status, editor_manifest
+    from discovery import inspect_engine, path_key, scan_engines
 
 
 def read_descriptor(path: Path) -> dict:
@@ -158,3 +160,193 @@ def scan_installed_plugins(engine_path: str | Path) -> dict:
             errors.append(f"{folder}：{exc}")
     return {"plugins": sorted(plugins, key=lambda row: (row["name"].casefold(), row["path"])),
             "mode": mode, "errors": errors}
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        return path.is_symlink() or path.is_junction() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+    except FileNotFoundError:
+        return False
+
+
+def _resolve_uproject(project_path: str | Path) -> Path:
+    target = Path(project_path).expanduser().resolve()
+    if target.is_dir():
+        matches = sorted(target.glob("*.uproject"), key=lambda p: p.name.casefold())
+        if len(matches) != 1:
+            raise ValueError(f"目录内未找到唯一的 .uproject 文件：{target}")
+        target = matches[0]
+    if not target.is_file() or target.suffix.casefold() != ".uproject":
+        raise ValueError(f"不是有效的 UE 工程文件：{project_path}")
+    return target
+
+
+def _registered_engine(association: str) -> dict | None:
+    if os.name != "nt" or not association:
+        return None
+    import winreg
+    for hive, key, value in (
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Epic Games\Unreal Engine\Builds", association),
+        (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\EpicGames\Unreal Engine\{association}", "InstalledDirectory"),
+    ):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as handle:
+                    path, _ = winreg.QueryValueEx(handle, value)
+                    return inspect_engine(path)
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def resolve_project_engine(project_path: str | Path, engine_path: str | Path = "", storage=None) -> tuple[dict | None, str, str]:
+    uproject = _resolve_uproject(project_path)
+    try:
+        project_data = read_descriptor(uproject)
+    except (OSError, ValueError):
+        project_data = {}
+    association = str(project_data.get("EngineAssociation") or "").strip()
+    if engine_path:
+        return inspect_engine(engine_path), association, ""
+    if association:
+        registered = _registered_engine(association)
+        if registered:
+            return registered, association, ""
+    else:
+        for parent in uproject.parents:
+            if (parent / "Engine/Build/Build.version").is_file():
+                try:
+                    return inspect_engine(parent), association, ""
+                except (OSError, ValueError):
+                    break
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", association):
+        return None, association, "工程未匹配到本机已注册引擎（编译时可手动选择引擎）。"
+    candidates = {path_key(row["path"]): row for row in scan_engines()["engines"]}
+    storage_path = Path(storage) if storage else Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData/Local")) / "UltraUnrealLauncher/engines.json"
+    if storage_path.is_file():
+        try:
+            saved = json.loads(storage_path.read_text(encoding="utf-8-sig"))
+            for row in saved.get("manual_engines", []):
+                if isinstance(row, dict) and isinstance(row.get("path"), str):
+                    try:
+                        engine = inspect_engine(row["path"])
+                        candidates[path_key(engine["path"])] = engine
+                    except (OSError, ValueError):
+                        continue
+        except (OSError, ValueError, TypeError):
+            pass
+    matches = [row for row in candidates.values()
+               if row["version"] == association or row["version"].startswith(association + ".")]
+    if len(matches) == 1:
+        return matches[0], association, ""
+    return None, association, f"UE {association} 匹配到 {len(matches)} 个本机引擎（编译时可手动选择引擎）。"
+
+
+def _fallback_project_plugin_status(plugin_dir: Path, descriptor: dict, note: str) -> dict:
+    modules = descriptor.get("Modules", [])
+    if not isinstance(modules, list) or not modules:
+        if descriptor.get("CanContainContent"):
+            return {"status": "纯Content", "status_detail": "纯内容插件，无 C++ 模块，无需编译。"}
+        return {"status": "正常", "status_detail": "无 C++ 模块插件，无需编译。"}
+    binaries = plugin_dir / "Binaries/Win64"
+    missing = []
+    for module in modules:
+        if not isinstance(module, dict) or not isinstance(module.get("Name"), str):
+            continue
+        name = module["Name"]
+        found = binaries.is_dir() and any(
+            p.is_file() and p.suffix.casefold() == ".dll" and p.stem.casefold().endswith("-" + name.casefold())
+            for p in binaries.iterdir()
+        )
+        if not found:
+            missing.append(name)
+    if missing:
+        return {"status": "没有编译", "status_detail": f"缺少 Win64 模块二进制：{', '.join(missing)}。{note}"}
+    return {"status": "版本待核实", "status_detail": f"已检测到 Win64 二进制，但{note}"}
+
+
+def scan_project_plugins(project_path: str | Path, engine_path: str | Path = "", storage=None) -> dict:
+    uproject = _resolve_uproject(project_path)
+    project_root = uproject.parent.resolve()
+    directory = project_root / "Plugins"
+    errors = []
+    engine, association, engine_note = resolve_project_engine(uproject, engine_path, storage=storage)
+    engine_info = None
+    if engine is not None:
+        engine_info = editor_manifest(Path(engine["path"]))
+        if engine_info[2]:
+            errors.append(engine_info[2])
+    plugins = []
+    if directory.exists():
+        if _is_link(directory):
+            raise ValueError(f"工程插件目录是链接，无法安全扫描：{directory}")
+        if not directory.is_dir():
+            raise ValueError(f"工程 Plugins 路径不是目录：{directory}")
+        seen = set()
+        skipped = {"binaries", "intermediate", "content", "source", "resources", "saved", ".git", ".svn"}
+        pending = [directory]
+        while pending:
+            folder = pending.pop()
+            try:
+                if _is_link(folder):
+                    errors.append(f"{folder}：包含链接目录，已跳过")
+                    continue
+                key = os.path.normcase(str(folder.resolve()))
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries = list(folder.iterdir())
+                descriptors = [p for p in entries if p.suffix.casefold() == ".uplugin" and p.is_file() and not _is_link(p)]
+                if not descriptors:
+                    pending.extend(
+                        p for p in entries
+                        if p.name.casefold() not in skipped
+                        and not p.name.startswith(".uul-install-")
+                        and p.is_dir()
+                    )
+                    continue
+                for descriptor in descriptors:
+                    try:
+                        data = read_descriptor(descriptor)
+                        author = str(data.get("CreatedBy") or "")
+                        if engine_info is not None:
+                            status_info = binary_status(descriptor.parent, data, engine_info)
+                        else:
+                            status_info = _fallback_project_plugin_status(descriptor.parent, data, engine_note)
+                        plugins.append({
+                            "name": str(data.get("FriendlyName") or descriptor.stem),
+                            "id": descriptor.stem,
+                            "version": str(data.get("VersionName") or data.get("Version") or "未提供"),
+                            "author": author or "未提供",
+                            "category": str(data.get("Category") or "未分类"),
+                            "description": str(data.get("Description") or ""),
+                            "path": str(descriptor.parent),
+                            "warning": "",
+                            **status_info,
+                        })
+                    except (OSError, ValueError) as exc:
+                        errors.append(f"{descriptor}：{exc}")
+                        plugins.append({
+                            "name": descriptor.stem,
+                            "id": descriptor.stem,
+                            "version": "未知",
+                            "author": "未知",
+                            "category": "未知",
+                            "description": "",
+                            "path": str(descriptor.parent),
+                            "warning": "描述文件读取失败",
+                            "status": "没有编译",
+                            "status_detail": f"描述文件读取失败：{exc}",
+                        })
+            except OSError as exc:
+                errors.append(f"{folder}：{exc}")
+    return {
+        "plugins": sorted(plugins, key=lambda row: (row["name"].casefold(), row["path"])),
+        "mode": "工程 Plugins 目录",
+        "errors": errors,
+        "project_path": str(uproject),
+        "project_name": uproject.stem,
+        "engine": engine,
+        "engine_association": association,
+        "engine_note": engine_note,
+    }

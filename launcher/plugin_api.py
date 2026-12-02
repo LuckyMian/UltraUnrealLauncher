@@ -2,11 +2,15 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QWidget
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -16,6 +20,17 @@ class PluginInfo:
     description: str = ""
     version: str = "0.1.0"
     order: int = 100
+
+
+@dataclass
+class MenuActionSpec:
+    label: str
+    callback: Callable[[], Any]
+    enabled: bool = True
+    tooltip: str = ""
+    order: int = 100
+    group: str = ""
+    separator_before: bool = False
 
 
 class PluginContext(QObject):
@@ -30,6 +45,78 @@ class PluginContext(QObject):
         self.project_root = project_root
         self._theme_manager = theme_manager
         self.recent_logs: list[tuple[str, str, str]] = []
+        self._services: dict[str, tuple[Any, str]] = {}
+        self._menu_contributors: dict[str, list[tuple[str, str, Callable[[dict[str, Any]], list[MenuActionSpec]]]]] = {}
+
+    def register_service(self, service_id: str, service: Any, owner_id: str = "") -> None:
+        if not isinstance(service_id, str) or not service_id.strip():
+            raise ValueError("service_id 不能为空")
+        self._services[service_id] = (service, owner_id)
+
+    def unregister_service(self, service_id: str) -> None:
+        self._services.pop(service_id, None)
+
+    def get_service(self, service_id: str) -> Any | None:
+        entry = self._services.get(service_id)
+        return entry[0] if entry is not None else None
+
+    def has_service(self, service_id: str) -> bool:
+        return service_id in self._services
+
+    def register_menu_contributor(
+        self,
+        slot_id: str,
+        contributor: Callable[[dict[str, Any]], list[MenuActionSpec]],
+        owner_id: str = "",
+    ) -> str:
+        if not isinstance(slot_id, str) or not slot_id.strip():
+            raise ValueError("slot_id 不能为空")
+        if not callable(contributor):
+            raise TypeError("contributor 必须可调用")
+        token = uuid4().hex
+        self._menu_contributors.setdefault(slot_id, []).append((token, owner_id, contributor))
+        return token
+
+    def unregister_menu_contributor(self, token: str) -> None:
+        for slot_id in list(self._menu_contributors):
+            remaining = [item for item in self._menu_contributors[slot_id] if item[0] != token]
+            if remaining:
+                self._menu_contributors[slot_id] = remaining
+            else:
+                del self._menu_contributors[slot_id]
+
+    def unregister_owner(self, owner_id: str) -> None:
+        if not owner_id:
+            return
+        for service_id in [sid for sid, (_, owner) in self._services.items() if owner == owner_id]:
+            del self._services[service_id]
+        for slot_id in list(self._menu_contributors):
+            remaining = [item for item in self._menu_contributors[slot_id] if item[1] != owner_id]
+            if remaining:
+                self._menu_contributors[slot_id] = remaining
+            else:
+                del self._menu_contributors[slot_id]
+
+    def collect_menu_actions(self, slot_id: str, payload: dict[str, Any] | None = None) -> list[MenuActionSpec]:
+        contributors = list(self._menu_contributors.get(slot_id, ()))
+        if not contributors:
+            return []
+        data = dict(payload) if payload is not None else {}
+        collected: list[tuple[int, int, MenuActionSpec]] = []
+        seq = 0
+        for _, owner_id, contributor in contributors:
+            try:
+                items = contributor(dict(data)) or []
+            except Exception as exc:
+                logger.exception("菜单扩展点 %s 的贡献者（%s）执行失败", slot_id, owner_id or "unknown")
+                self.log_warning(f"菜单扩展点 {slot_id} 扩展加载失败：{exc}", source="插件系统")
+                continue
+            for item in items:
+                if isinstance(item, MenuActionSpec) and item.label and callable(item.callback):
+                    collected.append((item.order, seq, item))
+                    seq += 1
+        collected.sort(key=lambda pair: (pair[0], pair[1]))
+        return [item for _, _, item in collected]
 
     def configure_services(self, theme_manager: Any = None) -> None:
         if theme_manager is not None:

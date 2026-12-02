@@ -40,6 +40,7 @@ class PluginManager:
             if not folder.is_dir() or folder.name.startswith(('.', '_')) or not entry.is_file():
                 continue
             instance = None
+            info = None
             widget = None
             try:
                 # 独立包名支持插件内部相对导入。
@@ -66,6 +67,8 @@ class PluginManager:
             except Exception as exc:
                 self.errors.append(f"{folder.name}：{exc}")
                 logger.exception("插件加载失败：%s", folder.name)
+                if isinstance(info, PluginInfo) and info.id.strip():
+                    self.context.unregister_owner(info.id)
                 if isinstance(widget, QWidget):
                     widget.deleteLater()
                 if isinstance(instance, LauncherPlugin):
@@ -81,5 +84,6 @@ class PluginManager:
 
     def shutdown(self) -> None:
         for plugin in reversed(self.loaded):
+            self.context.unregister_owner(plugin.info.id)
             self._shutdown(plugin.instance)
         self.loaded.clear()

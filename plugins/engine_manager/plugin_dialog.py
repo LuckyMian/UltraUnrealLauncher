@@ -10,16 +10,31 @@ from PySide6.QtWidgets import (
     QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
-from .installer import cleanup_staging
+from .installer import cleanup_project_staging, cleanup_staging
 from .backups import cleanup_backup
 from .restore_dialog import RestoreDialog
 from .build_dialog import BuildDialog
 
 
 class EnginePluginsDialog(QDialog):
-    def __init__(self, engine_path: str, version: str, parent=None, project_root=None):
+    def __init__(
+        self,
+        engine_path: str,
+        version: str,
+        parent=None,
+        project_root=None,
+        scope: str = "engine",
+        project_path: str = "",
+        project_name: str = "",
+        context=None,
+    ):
         super().__init__(parent)
-        self.engine_path = engine_path
+        self.scope = scope
+        self.is_project = scope == "project"
+        self.engine_path = engine_path or ""
+        self.project_path = project_path or ""
+        self.project_name = project_name or (Path(project_path).stem if project_path else "")
+        self.context = context
         self.closing = False
         self.timed_out = False
         self.plugins = []
@@ -31,18 +46,19 @@ class EnginePluginsDialog(QDialog):
         self.restore_dialog = None
         self.build_dialog = None
         self.build_root = Path(project_root or Path(__file__).resolve().parents[2]) / "plugin_builds"
-        self.setWindowTitle(f"UE {version} · 已安装插件")
+        title_text = f"{self.project_name} · 已安装插件" if self.is_project else f"UE {version} · 已安装插件"
+        self.setWindowTitle(title_text)
         self.resize(1060, 640)
         self.setMinimumSize(720, 440)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
-        title = QLabel(f"UE {version} · 已安装插件")
+        title = QLabel(title_text)
         title.setObjectName("title")
         layout.addWidget(title)
-        path = QLabel(engine_path)
-        path.setObjectName("description")
-        path.setWordWrap(True)
-        layout.addWidget(path)
+        self.path_label = QLabel(self.project_path if self.is_project else self.engine_path)
+        self.path_label.setObjectName("description")
+        self.path_label.setWordWrap(True)
+        layout.addWidget(self.path_label)
         self.table = QTableWidget(0, 6)
         self.table.setWordWrap(False)
         self.table.setHorizontalHeaderLabels(["插件名称", "版本", "作者", "分类", "安装路径", "状态"])
@@ -76,6 +92,11 @@ class EnginePluginsDialog(QDialog):
         self.restore_button = QPushButton("还原插件…")
         self.build_button = QPushButton("编译插件…")
         self.build_button.setToolTip("独立生成 Win64 二进制")
+        self.vcs_check_button = None
+        if self.context is not None and hasattr(self.context, "has_service") and self.context.has_service("vcs.checker"):
+            self.vcs_check_button = QPushButton("检查插件状态…")
+            self.vcs_check_button.setToolTip("批量检查已安装插件的 SVN / Git 仓库状态、清理、更新、冲突解决与过滤规则")
+            self.vcs_check_button.setEnabled(False)
         self.close_button = QPushButton("关闭")
         buttons.addWidget(self.refresh_button)
         buttons.addWidget(self.add_button)
@@ -83,10 +104,14 @@ class EnginePluginsDialog(QDialog):
         buttons.addWidget(self.backup_button)
         buttons.addWidget(self.restore_button)
         buttons.addWidget(self.build_button)
+        if self.vcs_check_button is not None:
+            buttons.addWidget(self.vcs_check_button)
         buttons.addStretch()
         buttons.addWidget(self.close_button)
         layout.addLayout(buttons)
         self.build_button.clicked.connect(self.open_build)
+        if self.vcs_check_button is not None:
+            self.vcs_check_button.clicked.connect(self.open_vcs_check)
         self.process = QProcess(self)
         self.process.finished.connect(self.process_finished)
         self.process.errorOccurred.connect(self.process_error)
@@ -105,9 +130,11 @@ class EnginePluginsDialog(QDialog):
 
     def show_details(self):
         row = self.table.currentRow()
-        self.remove_button.setEnabled(not self.closing and self.process.state() == QProcess.ProcessState.NotRunning
-                                      and 0 <= row < len(self.plugins))
+        idle = not self.closing and self.process.state() == QProcess.ProcessState.NotRunning
+        self.remove_button.setEnabled(idle and 0 <= row < len(self.plugins))
         self.backup_button.setEnabled(self.remove_button.isEnabled())
+        if self.vcs_check_button is not None:
+            self.vcs_check_button.setEnabled(idle and bool(self.plugins))
         if 0 <= row < len(self.plugins):
             plugin = self.plugins[row]
             self.details.setPlainText(f"{plugin['name']}（{plugin['id']}）\n{plugin['description']}\n{plugin['path']}"
@@ -125,11 +152,20 @@ class EnginePluginsDialog(QDialog):
         self.remove_button.setEnabled(False)
         self.backup_button.setEnabled(False)
         self.restore_button.setEnabled(False)
+        if self.vcs_check_button is not None:
+            self.vcs_check_button.setEnabled(False)
         self.plugins = []
         self.table.setRowCount(0)
         self.details.clear()
-        self.state.setText("正在读取当前引擎的额外插件…")
-        self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "plugins", self.engine_path])
+        if self.is_project:
+            self.state.setText("正在读取当前工程的插件…")
+            args = [str(Path(__file__).with_name("worker.py")), "project-plugins", self.project_path]
+            if self.engine_path:
+                args.append(self.engine_path)
+            self.process.start(sys.executable, args)
+        else:
+            self.state.setText("正在读取当前引擎的额外插件…")
+            self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "plugins", self.engine_path])
         self.timeout.start(30000)
 
     def choose_plugin(self):
@@ -149,9 +185,14 @@ class EnginePluginsDialog(QDialog):
         self.remove_button.setEnabled(False)
         self.backup_button.setEnabled(False)
         self.restore_button.setEnabled(False)
-        self.state.setText("正在校验插件结构并复制到 Marketplace，请稍候…")
-        self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "install",
-                                          self.engine_path, selected, self.install_token])
+        if self.is_project:
+            self.state.setText("正在校验插件结构并复制到工程 Plugins 目录，请稍候…")
+            self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "project-install",
+                                              self.project_path, selected, self.install_token])
+        else:
+            self.state.setText("正在校验插件结构并复制到 Marketplace，请稍候…")
+            self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "install",
+                                              self.engine_path, selected, self.install_token])
         self.timeout.start(300000)
 
     def remove_selected(self):
@@ -159,9 +200,10 @@ class EnginePluginsDialog(QDialog):
         if self.closing or self.process.state() != QProcess.ProcessState.NotRunning or not 0 <= row < len(self.plugins):
             return
         plugin = dict(self.plugins[row])
+        scope_label = "工程" if self.is_project else "引擎"
         answer = QMessageBox.question(
             self, "确认移除插件",
-            f"确定从当前引擎移除插件“{plugin['name']}”吗？\n\n{plugin['path']}\n\n"
+            f"确定从当前{scope_label}移除插件“{plugin['name']}”吗？\n\n{plugin['path']}\n\n"
             "将删除此插件目录及其中所有文件，原始添加来源目录不受影响。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
@@ -176,8 +218,12 @@ class EnginePluginsDialog(QDialog):
         self.backup_button.setEnabled(False)
         self.restore_button.setEnabled(False)
         self.state.setText(f"正在移除插件 {plugin['name']}…")
-        self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "remove",
-                                          self.engine_path, plugin["path"], plugin["id"]])
+        if self.is_project:
+            self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "project-remove",
+                                              self.project_path, plugin["path"], plugin["id"]])
+        else:
+            self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "remove",
+                                              self.engine_path, plugin["path"], plugin["id"]])
         self.timeout.start(300000)
 
     def backup_selected(self):
@@ -192,15 +238,28 @@ class EnginePluginsDialog(QDialog):
         for button in (self.refresh_button, self.add_button, self.remove_button, self.backup_button, self.restore_button):
             button.setEnabled(False)
         self.state.setText(f"正在备份插件 {plugin['name']} 到项目备份目录…")
-        self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "backup", self.engine_path,
-                                          plugin["path"], plugin["id"], str(self.backup_root), self.backup_token])
+        if self.is_project:
+            args = [str(Path(__file__).with_name("worker.py")), "project-backup", self.project_path,
+                    plugin["path"], plugin["id"], str(self.backup_root), self.backup_token]
+            if self.engine_path:
+                args.append(self.engine_path)
+            self.process.start(sys.executable, args)
+        else:
+            self.process.start(sys.executable, [str(Path(__file__).with_name("worker.py")), "backup", self.engine_path,
+                                              plugin["path"], plugin["id"], str(self.backup_root), self.backup_token])
         self.timeout.start(300000)
 
     def open_restore(self):
         if self.closing or self.process.state() != QProcess.ProcessState.NotRunning:
             return
         if self.restore_dialog is None:
-            dialog = RestoreDialog(self.engine_path, self.backup_root, self)
+            dialog = RestoreDialog(
+                self.engine_path,
+                self.backup_root,
+                self,
+                target_scope=self.scope,
+                project_path=self.project_path,
+            )
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             dialog.setWindowModality(Qt.WindowModality.WindowModal)
             self.restore_dialog = dialog
@@ -223,7 +282,15 @@ class EnginePluginsDialog(QDialog):
         if self.build_dialog is None:
             row = self.table.currentRow()
             selected = self.plugins[row]['path'] if 0 <= row < len(self.plugins) else ''
-            dialog = BuildDialog(self.engine_path, self.build_root, selected, self)
+            dialog = BuildDialog(
+                self.engine_path,
+                self.build_root,
+                selected,
+                self,
+                context=self.context,
+                target_scope=self.scope,
+                project_path=self.project_path,
+            )
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             dialog.setWindowModality(Qt.WindowModality.WindowModal)
             self.build_dialog = dialog
@@ -239,6 +306,16 @@ class EnginePluginsDialog(QDialog):
         self.build_dialog = None
         if dialog is not None:
             dialog.setParent(None)
+
+    def open_vcs_check(self):
+        if self.closing or self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        if self.context is None or not hasattr(self.context, "get_service"):
+            return
+        service = self.context.get_service("vcs.checker")
+        if service is None:
+            return
+        service.open_batch_plugin_checker(self.plugins, self.windowTitle(), parent=self)
 
     def after_restore(self, message):
         if not self.closing:
@@ -260,7 +337,10 @@ class EnginePluginsDialog(QDialog):
         if not self.install_token:
             return ""
         try:
-            cleanup_staging(self.engine_path, self.install_token)
+            if self.is_project:
+                cleanup_project_staging(self.project_path, self.install_token)
+            else:
+                cleanup_staging(self.engine_path, self.install_token)
         except (OSError, ValueError) as exc:
             return f"暂存目录清理失败：{exc}"
         finally:
@@ -339,9 +419,22 @@ class EnginePluginsDialog(QDialog):
                     item = QTableWidgetItem(value)
                     item.setToolTip(plugin["status_detail"] if column == 5 else value)
                     self.table.setItem(row, column, item)
-            text = f"共 {len(self.plugins)} 个额外插件，已排除引擎自带项。识别方式：{data['mode']}。"
-            if data["mode"] != "安装清单":
-                text += " 缺少引擎安装清单，手动放入内置分类且未标记的插件可能无法识别。"
+            self.show_details()
+            if self.is_project:
+                engine = data.get("engine")
+                if isinstance(engine, dict) and engine.get("path"):
+                    self.engine_path = engine["path"]
+                    self.path_label.setText(
+                        f"{self.project_path}\n关联引擎：UE {engine.get('version', '未知')}（{engine['path']}）"
+                    )
+                else:
+                    note = data.get("engine_note") or "未匹配到本机引擎（编译时可手动选择引擎）。"
+                    self.path_label.setText(f"{self.project_path}\n关联引擎：{note}")
+                text = f"共 {len(self.plugins)} 个工程插件（{data['mode']}）。"
+            else:
+                text = f"共 {len(self.plugins)} 个额外插件，已排除引擎自带项。识别方式：{data['mode']}。"
+                if data["mode"] != "安装清单":
+                    text += " 缺少引擎安装清单，手动放入内置分类且未标记的插件可能无法识别。"
             if data["errors"]:
                 text += f" 有 {len(data['errors'])} 项读取异常（悬停查看详情）。"
             self.state.setText(text)
