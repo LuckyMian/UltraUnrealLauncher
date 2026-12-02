@@ -3,14 +3,54 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import ipaddress
 import json
+import re
+import ssl
 import threading
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import contract as c
 from .storage import ObjectMeta, ObjectStore, check_read_size, metadata_read_limit, read_bounded
+
+_COS_REGION_RE = re.compile(r'^cos\.([a-z0-9-]+)\.myqcloud\.com$')
+_OSS_REGION_RE = re.compile(r'^oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$')
+_S3_REGION_RE = re.compile(r'^s3[.-]([a-z0-9-]+)\.')
+
+
+def _client_options_for_endpoint(endpoint: str) -> tuple[str, str]:
+    """根据 S3 Endpoint 推导寻址模式与签名 Region。
+
+    多吉云底层（如腾讯云 COS）强制要求 virtual-hosted-style 域名，
+    否则会返回 403 PathStyleDomainForbidden；本地 IP/localhost 回环测试则使用 path 模式。
+    """
+    host = (urlsplit(endpoint).hostname or '').lower()
+    is_ip_or_local = host in ('', 'localhost')
+    if not is_ip_or_local:
+        try:
+            ipaddress.ip_address(host)
+            is_ip_or_local = True
+        except ValueError:
+            is_ip_or_local = False
+    addressing_style = 'path' if is_ip_or_local else 'virtual'
+    for pattern in (_COS_REGION_RE, _OSS_REGION_RE, _S3_REGION_RE):
+        match = pattern.match(host)
+        if match:
+            return addressing_style, match.group(1)
+    return addressing_style, 'automatic'
+
+
+def _ssl_context_for_url(url: str):
+    if not url.lower().startswith('https://'):
+        return None
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return None
 
 
 @dataclass
@@ -53,16 +93,12 @@ class DogeCloudStore(ObjectStore):
         self._expired_at = 0
         self._client_error = ClientError
         self._upload_error = S3UploadFailedError
+        self._config_cls = Config
         self._make_client = boto3.session.Session().client
         # Older botocore versions lack the optional S3 checksum settings.
-        checksum_options = {key: 'when_required' for key in
-                            ('request_checksum_calculation', 'response_checksum_validation')
-                            if key in Config.OPTION_DEFAULTS}
-        self._client_config = Config(
-            connect_timeout=config.connect_timeout, read_timeout=config.read_timeout,
-            retries={'max_attempts': 1}, s3={'addressing_style': 'auto'},
-            signature_version='s3v4', **checksum_options,
-        )
+        self._checksum_options = {key: 'when_required' for key in
+                                  ('request_checksum_calculation', 'response_checksum_validation')
+                                  if key in Config.OPTION_DEFAULTS}
         self._transfer_config = TransferConfig(
             multipart_threshold=config.multipart_threshold, multipart_chunksize=config.part_size,
             max_concurrency=2, use_threads=True, preferred_transfer_client='classic',
@@ -70,14 +106,15 @@ class DogeCloudStore(ObjectStore):
 
     def _fetch_token(self):
         api_path = '/auth/tmp_token.json'
+        url = self.config.api_base.rstrip('/') + api_path
         body = json.dumps({'channel': 'OSS_FULL', 'scopes': ['*']}, separators=(',', ':')).encode('utf-8')
         signature = hmac.new(self.config.secret_key.encode('utf-8'),
                              api_path.encode('utf-8') + b'\n' + body, hashlib.sha1).hexdigest()
-        request = Request(self.config.api_base.rstrip('/') + api_path, data=body, method='POST',
+        request = Request(url, data=body, method='POST',
                           headers={'Content-Type': 'application/json'})
         request.add_unredirected_header('Authorization', f'TOKEN {self.config.access_key}:{signature}')
         try:
-            response = urlopen(request, timeout=self.config.connect_timeout)
+            response = urlopen(request, timeout=self.config.connect_timeout, context=_ssl_context_for_url(url))
         except HTTPError as exc:
             response = exc
         with response:
@@ -135,10 +172,16 @@ class DogeCloudStore(ObjectStore):
                 credentials, expired_at, buckets = self._call(self._fetch_token)
                 bucket, endpoint = self._call(self._target, buckets)
                 access_key, secret_key, token = credentials
+                style, region = _client_options_for_endpoint(endpoint)
+                client_config = self._config_cls(
+                    connect_timeout=self.config.connect_timeout, read_timeout=self.config.read_timeout,
+                    retries={'max_attempts': 1}, s3={'addressing_style': style},
+                    signature_version='s3v4', **self._checksum_options,
+                )
                 self._client = self._call(
-                    self._make_client, 's3', endpoint_url=endpoint, region_name='automatic',
+                    self._make_client, 's3', endpoint_url=endpoint, region_name=region,
                     aws_access_key_id=access_key, aws_secret_access_key=secret_key,
-                    aws_session_token=token, config=self._client_config,
+                    aws_session_token=token, config=client_config,
                 )
                 self._bucket, self._expired_at = bucket, expired_at
             return self._client, self._bucket
