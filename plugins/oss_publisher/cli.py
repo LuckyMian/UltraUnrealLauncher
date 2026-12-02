@@ -38,12 +38,18 @@ def parser():
     selection = verify.add_mutually_exclusive_group()
     selection.add_argument('--channel')
     selection.add_argument('--version')
-    for command in (publish, verify):
+    def add_storage_arguments(command):
+        command.add_argument('--provider', dest='storage_provider', choices=('aliyun_oss', 'dogecloud'),
+                             default=argparse.SUPPRESS,
+                             help='存储服务商（默认 aliyun_oss，也可通过环境变量 STORAGE_PROVIDER 指定）')
         command.add_argument('--local-store')
         command.add_argument('--prefix', default=argparse.SUPPRESS)
         command.add_argument('--concurrency', type=int, default=4)
         for name in ('endpoint', 'region', 'bucket'):
             command.add_argument('--' + name, default=argparse.SUPPRESS)
+
+    for command in (publish, verify):
+        add_storage_arguments(command)
     publish.add_argument('--notes', dest='release_notes', default='')
     publish.add_argument('--latest-cache-control', default=argparse.SUPPRESS)
     for flag in ('dry-run', 'skip-latest', 'force'):
@@ -72,11 +78,7 @@ def parser():
     add_pack_arguments(combined)
     combined.add_argument('--version', default='')
     combined.add_argument('--channel', default='stable')
-    combined.add_argument('--local-store')
-    combined.add_argument('--prefix', default=argparse.SUPPRESS)
-    combined.add_argument('--concurrency', type=int, default=4)
-    for name in ('endpoint', 'region', 'bucket'):
-        combined.add_argument('--' + name, default=argparse.SUPPRESS)
+    add_storage_arguments(combined)
     combined.add_argument('--notes', dest='release_notes', default='')
     combined.add_argument('--latest-cache-control', default=argparse.SUPPRESS)
     combined.add_argument('--include-readme', action='store_true')

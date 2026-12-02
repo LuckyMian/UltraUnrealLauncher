@@ -1,0 +1,237 @@
+"""多吉云标准型存储的临时凭证与 S3 适配器。"""
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import json
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from . import contract as c
+from .storage import ObjectMeta, ObjectStore, check_read_size, metadata_read_limit, read_bounded
+
+
+@dataclass
+class DogeCloudConfig:
+    bucket: str = ''
+    prefix: str = ''
+    access_key: str = field(default='', repr=False)
+    secret_key: str = field(default='', repr=False)
+    api_base: str = 'https://api.dogecloud.com'
+    token_ttl_margin: int = 300
+    multipart_threshold: int = 16 * 1024 * 1024
+    part_size: int = 8 * 1024 * 1024
+    connect_timeout: float = 10
+    read_timeout: float = 60
+    s3_endpoint: str = ''
+    s3_bucket: str = ''
+
+
+class DogeCloudStore(ObjectStore):
+    def __init__(self, config: DogeCloudConfig):
+        if not all((config.bucket, config.access_key, config.secret_key)):
+            raise ValueError('多吉云标准型空间名称和凭证不能为空')
+        if config.multipart_threshold < 1 or config.part_size < 5 * 1024 * 1024:
+            raise ValueError('多吉云分片阈值必须大于 0，分片大小至少为 5 MiB')
+        c.join_prefix(config.prefix, 'probe')
+        try:
+            import boto3
+            from boto3.exceptions import S3UploadFailedError
+            from boto3.s3.transfer import TransferConfig
+            from botocore.config import Config
+            from botocore.exceptions import ClientError
+        except ImportError:
+            raise ImportError('未安装 boto3，请安装多吉云 S3 依赖') from None
+
+        self.config = config
+        self._lock = threading.RLock()
+        self._secrets = {config.access_key, config.secret_key}
+        self._client = None
+        self._bucket = ''
+        self._expired_at = 0
+        self._client_error = ClientError
+        self._upload_error = S3UploadFailedError
+        self._make_client = boto3.session.Session().client
+        # Older botocore versions lack the optional S3 checksum settings.
+        checksum_options = {key: 'when_required' for key in
+                            ('request_checksum_calculation', 'response_checksum_validation')
+                            if key in Config.OPTION_DEFAULTS}
+        self._client_config = Config(
+            connect_timeout=config.connect_timeout, read_timeout=config.read_timeout,
+            retries={'max_attempts': 1}, s3={'addressing_style': 'auto'},
+            signature_version='s3v4', **checksum_options,
+        )
+        self._transfer_config = TransferConfig(
+            multipart_threshold=config.multipart_threshold, multipart_chunksize=config.part_size,
+            max_concurrency=2, use_threads=True, preferred_transfer_client='classic',
+        )
+
+    def _fetch_token(self):
+        api_path = '/auth/tmp_token.json'
+        body = json.dumps({'channel': 'OSS_FULL', 'scopes': ['*']}, separators=(',', ':')).encode('utf-8')
+        signature = hmac.new(self.config.secret_key.encode('utf-8'),
+                             api_path.encode('utf-8') + b'\n' + body, hashlib.sha1).hexdigest()
+        request = Request(self.config.api_base.rstrip('/') + api_path, data=body, method='POST',
+                          headers={'Content-Type': 'application/json'})
+        request.add_unredirected_header('Authorization', f'TOKEN {self.config.access_key}:{signature}')
+        try:
+            response = urlopen(request, timeout=self.config.connect_timeout)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            limit = 1 << 20
+            raw = response.read(limit + 1)
+            status = response.code
+        if len(raw) > limit:
+            raise OSError('多吉云临时凭证响应超过 1 MiB')
+        try:
+            result = json.loads(raw)
+        except ValueError:
+            raise OSError(f'多吉云临时凭证接口返回无效 JSON（HTTP {status}）') from None
+        if not isinstance(result, dict):
+            raise OSError(f'多吉云临时凭证接口返回无效对象（HTTP {status}）')
+        data = result.get('data')
+        credentials = data.get('Credentials') if isinstance(data, dict) else None
+        credential_keys = ('accessKeyId', 'secretAccessKey', 'sessionToken')
+        values = tuple(credentials.get(key) for key in credential_keys) if isinstance(credentials, dict) else ()
+        self._secrets.update(value for value in values if isinstance(value, str) and value)
+        if status != 200 or result.get('code') != 200:
+            error = OSError(f"多吉云临时凭证请求失败（HTTP {status}，API {result.get('code')}）"
+                            f"：{result.get('msg') or '请检查凭证与多吉云服务状态'}")
+            api_code = result.get('code')
+            error.status_code = api_code if status == 200 and type(api_code) is int else status
+            raise error
+        if not values or not all(isinstance(value, str) and value for value in values):
+            raise OSError('多吉云临时凭证响应缺少有效凭证')
+        expired_at = data.get('ExpiredAt', int(time.time()) + 3600)
+        if type(expired_at) is not int:
+            raise OSError('多吉云临时凭证响应的 ExpiredAt 无效')
+        return values, expired_at, data.get('Buckets', [])
+
+    def _target(self, buckets):
+        if not isinstance(buckets, list) or any(not isinstance(item, dict) for item in buckets):
+            raise OSError('多吉云临时凭证响应的 Buckets 无效')
+        match = next((item for item in buckets if self.config.bucket in
+                      (item.get('name'), item.get('s3Bucket'))), None)
+        if buckets and match is None:
+            names = '、'.join(str(item.get('name') or item.get('s3Bucket') or '未知') for item in buckets)
+            raise OSError(f'找不到多吉云空间 {self.config.bucket}。可用空间：{names}。请确认已在多吉云控制台创建「标准型」空间（基础型不支持 API/SDK）')
+        match = match or {}
+        bucket = self.config.s3_bucket or match.get('s3Bucket')
+        endpoint = self.config.s3_endpoint or match.get('s3Endpoint')
+        if not all(isinstance(value, str) and value for value in (bucket, endpoint)):
+            raise OSError('未获得多吉云 S3 Bucket 或 Endpoint，请确认已创建「标准型」空间并核对凭证权限')
+        if not endpoint.startswith(('http://', 'https://')):
+            endpoint = 'https://' + endpoint
+        return bucket, endpoint
+
+    def _connection(self, stale_client=None):
+        with self._lock:
+            if stale_client is not None and self._client is stale_client:
+                self._client = None
+            if self._client is None or time.time() >= self._expired_at - self.config.token_ttl_margin:
+                credentials, expired_at, buckets = self._call(self._fetch_token)
+                bucket, endpoint = self._call(self._target, buckets)
+                access_key, secret_key, token = credentials
+                self._client = self._call(
+                    self._make_client, 's3', endpoint_url=endpoint, region_name='automatic',
+                    aws_access_key_id=access_key, aws_secret_access_key=secret_key,
+                    aws_session_token=token, config=self._client_config,
+                )
+                self._bucket, self._expired_at = bucket, expired_at
+            return self._client, self._bucket
+
+    def _call(self, fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            # boto3's upload_file wraps the underlying ClientError in __cause__ or __context__.
+            if isinstance(exc, self._upload_error):
+                detail = exc.__cause__ or exc.__context__ or exc
+            else:
+                detail = exc
+            if isinstance(detail, self._client_error):
+                status = detail.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+                code = detail.response.get('Error', {}).get('Code')
+            else:
+                status = getattr(detail, 'status_code', None)
+                code = getattr(detail, 'code', None)
+            message = str(detail or exc)
+            if not code:
+                for token_code in ('ExpiredToken', 'InvalidAccessKeyId'):
+                    if token_code in message:
+                        code = token_code
+                        break
+            code = str(code or 'ERR_STORAGE')
+            with self._lock:
+                for secret in sorted(self._secrets, key=len, reverse=True):
+                    message = message.replace(secret, '[REDACTED]')
+                    code = code.replace(secret, '[REDACTED]')
+            error = OSError(message)
+            error.status_code = status
+            error.code = code
+        raise error
+
+    def _s3_call(self, method, **kwargs):
+        client, bucket = self._connection()
+        try:
+            return self._call(getattr(client, method), Bucket=bucket, **kwargs)
+        except OSError as exc:
+            if exc.status_code not in (401, 403) and exc.code not in ('ExpiredToken', 'InvalidAccessKeyId'):
+                raise
+        client, bucket = self._connection(stale_client=client)
+        return self._call(getattr(client, method), Bucket=bucket, **kwargs)
+
+    def head(self, key):
+        c.validate_relative_path(key)
+        try:
+            result = self._s3_call('head_object', Key=key)
+        except OSError as exc:
+            if exc.status_code == 404 or exc.code in ('404', 'NoSuchKey', 'NotFound'):
+                return None
+            raise
+        return ObjectMeta(size=int(result.get('ContentLength', 0)), content_type=result.get('ContentType') or '',
+                          cache_control=result.get('CacheControl') or '', etag=(result.get('ETag') or '').strip('"'))
+
+    @staticmethod
+    def _upload_metadata(key, opts):
+        c.validate_relative_path(key)
+        if not opts.content_type or not opts.cache_control:
+            raise ValueError('必须指定 Content-Type 和 Cache-Control')
+        return {'ContentType': opts.content_type, 'CacheControl': opts.cache_control}
+
+    def put_file(self, key, local_path, opts, on_bytes=None):
+        metadata = self._upload_metadata(key, opts)
+        self._s3_call('upload_file', Key=key, Filename=str(local_path), ExtraArgs=metadata,
+                      Config=self._transfer_config, Callback=on_bytes)
+
+    def put_bytes(self, key, data, opts):
+        self._s3_call('put_object', Key=key, Body=data, **self._upload_metadata(key, opts))
+
+    def get_bytes(self, key):
+        c.validate_relative_path(key)
+        result = self._s3_call('get_object', Key=key)
+        body = result['Body']
+        try:
+            limit = metadata_read_limit(key)
+            length = result.get('ContentLength')
+            if isinstance(length, int):
+                check_read_size(length, limit)
+            return read_bounded(_RedactedBody(self, body), limit)
+        finally:
+            try:
+                body.close()
+            except Exception:
+                pass
+
+
+class _RedactedBody:
+    def __init__(self, store, body):
+        self.store, self.body = store, body
+
+    def read(self, *args):
+        return self.store._call(self.body.read, *args)

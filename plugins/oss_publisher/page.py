@@ -42,13 +42,27 @@ class _PathComboBox(QComboBox):
     def setText(self, value):
         self.setEditText(str(value))
 
-SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN')
+CREDENTIAL_NAMES = {
+    'aliyun_oss': ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN'),
+    'dogecloud': ('DOGECLOUD_ACCESS_KEY', 'DOGECLOUD_SECRET_KEY'),
+}
+SECRET_NAMES = CREDENTIAL_NAMES['aliyun_oss'] + CREDENTIAL_NAMES['dogecloud']
 
 
 def redact_text(text, secrets):
     for value in sorted((s for s in secrets if s), key=len, reverse=True):
         text = text.replace(value, '[REDACTED]')
     return text
+
+
+def redact_event(value, secrets):
+    if isinstance(value, str):
+        return redact_text(value, secrets)
+    if isinstance(value, dict):
+        return {redact_text(key, secrets): redact_event(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_event(item, secrets) for item in value]
+    return value
 
 
 def configure_table(table, labels, widths):
@@ -105,10 +119,11 @@ class WorkerJob(QObject):
         self._decoder.reset()
         self._failed = self._cancelled = False
         env = QProcessEnvironment.systemEnvironment()
+        self._secrets = [env.value(key) for key in SECRET_NAMES if env.value(key)]
         for key, value in (credentials or {}).items():
             if key in SECRET_NAMES and value:
                 env.insert(key, value)
-        self._secrets = [env.value(key) for key in SECRET_NAMES if env.value(key)]
+                self._secrets.append(value)
         env.insert('PYTHONUTF8', '1')
         task_id = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid4().hex[:8]
         self.last_log_dir = Path(project_root) / 'logs/oss_publisher' / task_id
@@ -145,7 +160,7 @@ class WorkerJob(QObject):
             line, self._buffer = self._buffer.split(b'\n', 1)
             if line.strip():
                 try:
-                    event = json.loads(redact_text(line.decode('utf-8'), self._secrets))
+                    event = redact_event(json.loads(line.decode('utf-8')), self._secrets)
                     if not isinstance(event, dict) or 'event' not in event:
                         raise ValueError('事件格式无效')
                     if event['event'] == 'result':
@@ -241,6 +256,7 @@ class OssPublisherPage(QWidget):
         self.manifest = None
         self.fields = {}
         self.credential_fields = {}
+        self.credential_labels = {}
         self.pack_fields = {}
         self._preset_id = ''
         self._closing = False
@@ -272,7 +288,7 @@ class OssPublisherPage(QWidget):
         title = QLabel('OSS 发布管理')
         title.setObjectName('title')
         layout.addWidget(title)
-        description = QLabel('面向 UE Windows 打包产物：无头 Cook、三档分包（FULL / PATCH / COMPACT）、自动版本与阿里云 OSS/CDN 原子发布。')
+        description = QLabel('面向 UE Windows 打包产物，支持无头 Cook、三档分包（FULL / PATCH / COMPACT）、自动版本及阿里云 OSS / 多吉云（DogeCloud）存储与 CDN 原子发布。')
         description.setObjectName('description')
         description.setWordWrap(True)
         layout.addWidget(description)
@@ -422,26 +438,36 @@ class OssPublisherPage(QWidget):
         storage_tab = QWidget()
         storage_tab.setObjectName('moduleCard')
         storage_form = QGridLayout(storage_tab)
-        self.local_mode = QCheckBox('本地测试存储（FSStore，无需阿里云凭证）')
+        self.local_mode = QCheckBox('本地测试存储（FSStore，无需云端凭证）')
         storage_form.addWidget(self.local_mode, 0, 0, 1, 4)
+        self.storage_provider = QComboBox()
+        self.storage_provider.addItem('阿里云 OSS', 'aliyun_oss')
+        self.storage_provider.addItem('多吉云 (DogeCloud)', 'dogecloud')
+        storage_form.addWidget(QLabel('存储服务商'), 1, 0)
+        storage_form.addWidget(self.storage_provider, 1, 1, 1, 3)
         storage_fields = [('endpoint', 'OSS Endpoint'), ('region', 'Region'), ('bucket', 'Bucket'), ('prefix', '工程 Prefix'), ('cdn_base_url', 'CDN 下载地址'), ('local_store_dir', '本地存储目录'), ('latest_cache_control', '入口缓存策略')]
         for index, (key, label) in enumerate(storage_fields):
-            row, column = 1 + index // 2, (index % 2) * 2
+            row, column = 2 + index // 2, (index % 2) * 2
             storage_form.addWidget(QLabel(label), row, column)
             storage_form.addWidget(self._edit(key), row, column + 1)
-        configured = all(os.environ.get(key) for key in SECRET_NAMES[:2])
-        hint = QLabel('凭证来源：已检测到环境变量' if configured else '凭证来源：未检测到完整环境变量；可输入仅本次有效的凭证')
-        hint.setWordWrap(True)
-        storage_form.addWidget(hint, 5, 0, 1, 4)
-        for index, (key, label) in enumerate(zip(SECRET_NAMES, ('临时 Key ID', '临时 Secret', '临时 Token'))):
-            edit = QLineEdit()
-            edit.setEchoMode(QLineEdit.EchoMode.Password)
-            self.credential_fields[key] = edit
-            row, column = 6 + index // 2, (index % 2) * 2
-            storage_form.addWidget(QLabel(label), row, column)
-            storage_form.addWidget(edit, row, column + 1)
+        self.credential_hint = QLabel()
+        self.credential_hint.setWordWrap(True)
+        storage_form.addWidget(self.credential_hint, 6, 0, 1, 4)
+        labels = {'aliyun_oss': ('临时 Key ID', '临时 Secret', '临时 Token'),
+                  'dogecloud': ('临时 Access Key', '临时 Secret Key')}
+        base_rows = {'aliyun_oss': 7, 'dogecloud': 9}
+        for provider, names in CREDENTIAL_NAMES.items():
+            for index, (key, label) in enumerate(zip(names, labels[provider])):
+                edit = QLineEdit()
+                edit.setEchoMode(QLineEdit.EchoMode.Password)
+                self.credential_fields[key] = edit
+                self.credential_labels[key] = QLabel(label)
+                row, column = base_rows[provider] + index // 2, (index % 2) * 2
+                storage_form.addWidget(self.credential_labels[key], row, column)
+                storage_form.addWidget(edit, row, column + 1)
         storage_form.setColumnStretch(1, 1)
         storage_form.setColumnStretch(3, 1)
+        storage_form.setRowStretch(10, 1)
 
         self.tabs.addTab(local_tab, '本地打包')
         self.tabs.addTab(publish_tab, '发布参数')
@@ -497,6 +523,7 @@ class OssPublisherPage(QWidget):
 
         self.fields['latest_cache_control'].setText('public, max-age=30, must-revalidate')
         self.local_mode.toggled.connect(self._storage_mode)
+        self.storage_provider.currentIndexChanged.connect(self._storage_mode)
         self.fields['project_root'].textChanged.connect(self._project_root_changed)
         self.fields['release_dir'].textChanged.connect(self._release_dir_changed)
         self.pack_strategy.currentIndexChanged.connect(lambda _index: self.refresh_version_preview())
@@ -683,18 +710,38 @@ class OssPublisherPage(QWidget):
 
     def _storage_mode(self, *_):
         local = self.local_mode.isChecked()
-        for key in ('endpoint', 'region', 'bucket'):
-            self.fields[key].setEnabled(not local)
-        for edit in self.credential_fields.values():
-            edit.setEnabled(not local)
+        provider = self.storage_provider.currentData() or 'aliyun_oss'
+        dogecloud = provider == 'dogecloud'
+        names = CREDENTIAL_NAMES[provider]
+        self.storage_provider.setEnabled(not local)
+        for key in ('endpoint', 'region'):
+            self.fields[key].setEnabled(not local and not dogecloud)
+            self.fields[key].setPlaceholderText('多吉云自动获取，无需填写' if dogecloud else '')
+        self.fields['bucket'].setEnabled(not local)
+        self.fields['bucket'].setPlaceholderText('多吉云标准型空间名称' if dogecloud else '')
         self.fields['local_store_dir'].setEnabled(local)
+        for key, edit in self.credential_fields.items():
+            active = key in names
+            edit.setEnabled(not local and active)
+            edit.setVisible(active)
+            self.credential_labels[key].setVisible(active)
+        label = self.storage_provider.currentText()
+        if local:
+            hint = '本地测试存储无需云端凭证'
+        elif all(os.environ.get(key) for key in names[:2]):
+            hint = f'{label} 凭证来源：已检测到环境变量'
+        else:
+            hint = f'{label} 凭证来源：未检测到完整环境变量，可输入仅本次有效的凭证'
+        self.credential_hint.setText(hint)
 
     def _confirm_force(self, checked):
         if checked and QMessageBox.question(self, '确认覆盖', '覆盖同版本会改变已发布清单。确定启用？', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             self.force.setChecked(False)
 
     def credentials(self):
-        return {key: edit.text() for key, edit in self.credential_fields.items() if edit.text()}
+        names = CREDENTIAL_NAMES[self.storage_provider.currentData() or 'aliyun_oss']
+        values = {key: self.credential_fields[key].text() for key in names}
+        return {key: value for key, value in values.items() if value}
 
     def params(self):
         values = {key: edit.text().strip() for key, edit in self.fields.items()}
@@ -704,7 +751,8 @@ class OssPublisherPage(QWidget):
         if not params['project_name']:
             params.pop('project_name')
         params.update(channel=self.channel.currentText().strip(), concurrency=self.concurrency.value(),
-                      workers=self.concurrency.value(), skip_latest=self.skip_latest.isChecked(), force=self.force.isChecked())
+                      workers=self.concurrency.value(), skip_latest=self.skip_latest.isChecked(), force=self.force.isChecked(),
+                      storage_provider=self.storage_provider.currentData() or 'aliyun_oss')
         if self.local_mode.isChecked():
             if not values['local_store_dir']:
                 raise ValueError('请选择本地存储目录')
@@ -745,10 +793,10 @@ class OssPublisherPage(QWidget):
                 raise ValueError('请填写 Release 目录')
             if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'cook') and not params.get('project_root'):
                 raise ValueError('请填写 UE 工程根目录')
-            if operation == 'pack_and_publish':
-                if self.local_mode.isChecked():
-                    if not params.get('local_store'):
-                        raise ValueError('请填写本地存储目录')
+            if operation == 'pack_and_publish' and not self.local_mode.isChecked():
+                if params['storage_provider'] == 'dogecloud':
+                    if not params['bucket']:
+                        raise ValueError('请填写多吉云标准型空间名称')
                 elif not all(params.get(key) for key in ('endpoint', 'region', 'bucket')):
                     raise ValueError('打包并发布需要完整的目标存储参数')
             if operation == 'verify':
@@ -789,8 +837,10 @@ class OssPublisherPage(QWidget):
             self.notice.setText('任务运行中，可取消；取消后可重试。')
 
     def _event(self, event):
-        secrets = [os.environ.get(key, '') for key in SECRET_NAMES] + list(self.credentials().values())
-        safe = redact_text(json.dumps(event, ensure_ascii=False), secrets)
+        secrets = [os.environ.get(key, '') for key in SECRET_NAMES]
+        secrets.extend(edit.text() for edit in self.credential_fields.values())
+        event = redact_event(event, secrets)
+        safe = json.dumps(event, ensure_ascii=False)
         kind = event.get('event')
         if kind == 'progress':
             total = event.get('bytes_total') or event.get('total', 0)
@@ -972,6 +1022,7 @@ class OssPublisherPage(QWidget):
         self.channel.setCurrentText('stable')
         self.concurrency.setValue(4)
         self.local_mode.setChecked(False)
+        self.storage_provider.setCurrentIndex(self.storage_provider.findData('aliyun_oss'))
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
         self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
@@ -995,6 +1046,7 @@ class OssPublisherPage(QWidget):
         self.channel.setCurrentText(preset.get('channel', 'stable'))
         self.concurrency.setValue(preset.get('concurrency', 4))
         self.local_mode.setChecked(bool(preset.get('local_store_dir')))
+        self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'aliyun_oss'))
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
         self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
@@ -1006,6 +1058,7 @@ class OssPublisherPage(QWidget):
 
     def new_preset(self):
         self.presets.setCurrentIndex(0)
+        self.storage_provider.setCurrentIndex(self.storage_provider.findData('aliyun_oss'))
         self._preset_id = uuid4().hex
         project_name = self.fields['project_name'].text().strip()
         self.fields['preset_name'].setText(project_name)
@@ -1018,6 +1071,7 @@ class OssPublisherPage(QWidget):
             id=self._preset_id or uuid4().hex,
             channel=self.channel.currentText(),
             concurrency=self.concurrency.value(),
+            storage_provider=self.storage_provider.currentData() or 'aliyun_oss',
             pack_mode=self.pack_mode.currentData(),
             pack_strategy=self.pack_strategy.currentData(),
             cook_config=self.cook_config.currentText(),
@@ -1025,6 +1079,8 @@ class OssPublisherPage(QWidget):
             bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
             bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
         )
+        if not self.local_mode.isChecked():
+            preset['local_store_dir'] = ''
         return preset
 
     def export_preset(self):
@@ -1052,6 +1108,7 @@ class OssPublisherPage(QWidget):
             self.channel.setCurrentText(preset.get('channel', 'stable'))
             self.concurrency.setValue(preset.get('concurrency', 4))
             self.local_mode.setChecked(bool(preset.get('local_store_dir')))
+            self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'aliyun_oss'))
             self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
             self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
             self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
@@ -1073,22 +1130,9 @@ class OssPublisherPage(QWidget):
             project_name = self.fields['project_name'].text().strip()
             if not self.fields['preset_name'].text().strip():
                 self.fields['preset_name'].setText(project_name or '未命名预设')
-            preset = {key: edit.text().strip() for key, edit in self.fields.items() if key not in ('version', 'release_notes')}
-            preset.update(
-                id=self._preset_id or uuid4().hex,
-                channel=self.channel.currentText(),
-                concurrency=self.concurrency.value(),
-                pack_mode=self.pack_mode.currentData(),
-                pack_strategy=self.pack_strategy.currentData(),
-                cook_config=self.cook_config.currentText(),
-                split_pak_size_mb=self.split_pak_size_mb.value(),
-                bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
-                bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
-            )
+            preset = self._current_preset()
             if not preset['prefix']:
                 preset['prefix'] = preset['project_name']
-            if not self.local_mode.isChecked():
-                preset['local_store_dir'] = ''
             self.config.presets = [p for p in self.config.presets if p['id'] != preset['id']] + [preset]
             self.config.last_preset_id = preset['id']
             self.config.save()

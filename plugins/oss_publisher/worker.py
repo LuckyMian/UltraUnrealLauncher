@@ -23,13 +23,17 @@ from plugins.oss_publisher.core.verify import verify_remote
 from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
 from plugins.oss_publisher.packer.cooker import CookRequest, run_cook
 
-SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN')
+SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN',
+                'DOGECLOUD_ACCESS_KEY', 'DOGECLOUD_SECRET_KEY')
 
 
 def secret_values(params):
     values = [os.environ.get(name, '') for name in SECRET_NAMES]
     if isinstance(params, dict):
-        values.extend(params.get(name, '') for name in ('access_key_id', 'access_key_secret', 'security_token'))
+        values.extend(params.get(name, '') for name in (
+            'access_key_id', 'access_key_secret', 'security_token', 'dogecloud_access_key',
+            'dogecloud_secret_key', 'access_key', 'secret_key',
+        ))
     return sorted({s for s in values if isinstance(s, str) and s}, key=len, reverse=True)
 
 
@@ -72,6 +76,21 @@ class EventWriter:
 def make_store(params):
     if params.get('local_store'):
         return FSStore(params['local_store'])
+    provider = params.get('storage_provider') or os.environ.get('STORAGE_PROVIDER') or 'aliyun_oss'
+    if not isinstance(provider, str):
+        raise ValueError('存储服务商必须为字符串')
+    provider = provider.strip().lower()
+    if provider == 'dogecloud':
+        from plugins.oss_publisher.core.dogecloud_store import DogeCloudConfig, DogeCloudStore
+        return DogeCloudStore(DogeCloudConfig(
+            bucket=params.get('bucket') or os.environ.get('DOGECLOUD_BUCKET') or os.environ.get('OSS_BUCKET', ''),
+            prefix=params.get('prefix', ''),
+            access_key=os.environ.get('DOGECLOUD_ACCESS_KEY') or params.get('dogecloud_access_key', ''),
+            secret_key=os.environ.get('DOGECLOUD_SECRET_KEY') or params.get('dogecloud_secret_key', ''),
+            api_base=params.get('dogecloud_api_base') or os.environ.get('DOGECLOUD_API_BASE') or 'https://api.dogecloud.com',
+        ))
+    if provider != 'aliyun_oss':
+        raise ValueError(f'不支持的存储服务商: {provider}')
     from plugins.oss_publisher.core.oss_store import OSSConfig, OSSStore
     config = OSSConfig(**{name: params.get(name, os.environ.get(env, '')) for name, env in
         (('endpoint', 'OSS_ENDPOINT'), ('region', 'OSS_REGION'), ('bucket', 'OSS_BUCKET'))},

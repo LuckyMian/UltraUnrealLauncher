@@ -10,7 +10,7 @@ from PySide6.QtCore import QStandardPaths
 from .core.contract import load_json
 
 PRESET_FIELDS = frozenset({
-    'id', 'preset_name', 'project_name', 'release_dir', 'endpoint', 'region', 'bucket',
+    'id', 'preset_name', 'project_name', 'release_dir', 'storage_provider', 'endpoint', 'region', 'bucket',
     'prefix', 'cdn_base_url', 'channel', 'concurrency', 'latest_cache_control', 'local_store_dir',
     'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
     'unrealpak_path', 'pack_mode', 'pack_strategy', 'split_pak_size_mb',
@@ -55,6 +55,10 @@ class ConfigStore:
             if not isinstance(item.get('id'), str) or not item['id'] or item['id'] in ids:
                 raise ValueError('预设 ID 缺失或重复')
             ids.add(item['id'])
+            provider = item.get('storage_provider', '')
+            if not isinstance(provider, str) or provider not in ('', 'aliyun_oss', 'dogecloud'):
+                raise ValueError('storage_provider 必须为 aliyun_oss 或 dogecloud')
+            item['storage_provider'] = provider or 'aliyun_oss'
             for key, value in item.items():
                 if key == 'concurrency':
                     if type(value) is not int or not 1 <= value <= 64:
