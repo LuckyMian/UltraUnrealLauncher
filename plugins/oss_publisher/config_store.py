@@ -14,7 +14,7 @@ PRESET_FIELDS = frozenset({
     'prefix', 'cdn_base_url', 'channel', 'concurrency', 'latest_cache_control', 'local_store_dir',
     'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
     'unrealpak_path', 'pack_mode', 'pack_strategy', 'split_pak_size_mb',
-    'io_compression_format', 'cook_config', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
+    'io_compression_format', 'cook_config', 'shader_formats', 'msvc_version', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
 })
 LEGACY_PRESET_FIELDS = frozenset({'enable_local_pack'})
 MAX_CONFIG_BYTES = 1 << 20
@@ -29,6 +29,8 @@ LOCAL_PACK_DEFAULTS = {
     'split_pak_size_mb': 256,
     'io_compression_format': 'Zlib',
     'cook_config': 'Shipping',
+    'shader_formats': ['SM6'],
+    'msvc_version': '',
     'bloat_warn_patch_count': 10,
     'bloat_warn_ratio_pct': 20,
 }
@@ -84,6 +86,13 @@ class ConfigStore:
                 elif key == 'cook_config':
                     if type(value) is not str or value not in {'Shipping', 'Development'}:
                         raise ValueError('cook_config 必须为 Shipping 或 Development')
+                elif key == 'shader_formats':
+                    if type(value) is not list or not value or any(type(x) is not str for x in value):
+                        raise ValueError('shader_formats 必须为非空字符串数组（SM6 / SM5）')
+                    normalized = {x.strip().upper() for x in value}
+                    if not normalized.issubset({'SM6', 'SM5'}):
+                        raise ValueError('shader_formats 仅支持 SM6 和 SM5')
+                    item[key] = [fmt for fmt in ('SM6', 'SM5') if fmt in normalized]
                 elif not isinstance(value, str):
                     raise ValueError('预设字段类型无效')
             item.pop('enable_local_pack', None)

@@ -14,14 +14,16 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from plugins.oss_publisher.core import contract as c
-from plugins.oss_publisher.core.diff import diff_manifests, format_diff_summary
+from plugins.oss_publisher.core.diff import diff_manifests, format_diff_summary, load_pak_manifest_details
 from plugins.oss_publisher.core.options import ScanOptions
 from plugins.oss_publisher.core.publisher import PublishConfig, publish_release
 from plugins.oss_publisher.core.scanner import scan_dir
 from plugins.oss_publisher.core.storage import FSStore
 from plugins.oss_publisher.core.verify import verify_remote
 from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
-from plugins.oss_publisher.packer.cooker import CookRequest, run_cook
+from plugins.oss_publisher.packer.cooker import (
+    BuildRequest, CookRequest, StageRequest, run_build_editor, run_cook, run_stage,
+)
 
 SECRET_NAMES = ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_SECURITY_TOKEN',
                 'DOGECLOUD_ACCESS_KEY', 'DOGECLOUD_SECRET_KEY')
@@ -118,6 +120,12 @@ def _normal_params(params):
     for name in ('exclude_globs', 'preserved_user_dirs'):
         if name in values and (type(values[name]) is not list or any(type(x) is not str for x in values[name])):
             raise ValueError(f'{name} 必须是字符串数组')
+    if 'shader_formats' in values and values['shader_formats'] is not None:
+        raw_fmts = values['shader_formats']
+        if isinstance(raw_fmts, str):
+            values['shader_formats'] = [part.strip().upper() for part in raw_fmts.split(',') if part.strip()]
+        elif type(raw_fmts) is not list or any(type(x) is not str for x in raw_fmts):
+            raise ValueError('shader_formats 必须是字符串数组或逗号分隔字符串')
     values.setdefault('prefix', os.environ.get('OSS_PREFIX', ''))
     values.setdefault('latest_cache_control', os.environ.get('OSS_LATEST_CACHE_CONTROL', c.CACHE_CONTROL_LATEST_DEFAULT))
     return values
@@ -197,15 +205,22 @@ def execute(operation, params, emit, cancel_event):
                     raise PublishError('远端清单 SHA-256 或大小不一致', 'ERR_INTEGRITY')
                 manifest = c.Manifest.from_dict(c.load_json(raw))
                 c.validate_manifest_matches_latest(manifest, latest)
-                return manifest
+                return manifest, {}
             if isinstance(value, dict):
-                return c.Manifest.from_dict(value)
+                return c.Manifest.from_dict(value), {}
             path = Path(value)
             if path.is_dir():
                 options = {**params, 'release_dir': path, 'version': params.get(name + '_version', name)}
-                return _scan(options, emit, cancel_event)
-            return c.Manifest.from_dict(c.load_json(path.read_bytes()))
-        summary = diff_manifests(load('old'), load('new'))
+                return _scan(options, emit, cancel_event), load_pak_manifest_details(path)
+            return c.Manifest.from_dict(c.load_json(path.read_bytes())), {}
+        old_manifest, old_pak_details = load('old')
+        new_manifest, new_pak_details = load('new')
+        summary = diff_manifests(
+            old_manifest,
+            new_manifest,
+            old_pak_details=old_pak_details,
+            new_pak_details=new_pak_details,
+        )
         report = format_diff_summary(summary, params.get('markdown', False))
         if params.get('out'):
             Path(params['out']).write_text(report, encoding='utf-8')
@@ -214,6 +229,19 @@ def execute(operation, params, emit, cancel_event):
         allowed = {f.name for f in fields(PublishConfig)}
         config = PublishConfig(**{k: v for k, v in params.items() if k in allowed})
         return publish_release(make_store(params), config, emit, cancel_event).to_dict()
+    if operation == 'build_editor':
+        if not params.get('project_root'):
+            raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
+        request = BuildRequest(
+            project_root=params['project_root'],
+            engine_dir=params.get('engine_dir', ''),
+            platform=params.get('platform', 'Win64'),
+            configuration=params.get('configuration', 'Development'),
+            target=params.get('target', ''),
+            msvc_version=params.get('msvc_version', ''),
+            log_file=params.get('log_file'),
+        )
+        return run_build_editor(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'cook':
         required = ('project_root',)
         for name in required:
@@ -223,13 +251,29 @@ def execute(operation, params, emit, cancel_event):
             project_root=params['project_root'], engine_dir=params.get('engine_dir', ''),
             cook_config=params.get('cook_config', 'Shipping'), pack_mode=params.get('pack_mode', 'io'),
             strategy=params.get('strategy', 'patch'), iterate=params.get('iterate'),
-            platform=params.get('platform', 'Win64'), log_file=params.get('log_file'),
+            platform=params.get('platform', 'Win64'),
+            shader_formats=params.get('shader_formats'),
+            log_file=params.get('log_file'),
         )
         return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
+    if operation == 'stage':
+        if not params.get('project_root'):
+            raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
+        request = StageRequest(
+            project_root=params['project_root'],
+            engine_dir=params.get('engine_dir', ''),
+            build_dir=params.get('build_dir') or None,
+            cook_config=params.get('cook_config', 'Shipping'),
+            platform=params.get('platform', 'Win64'),
+            skip_cook=params.get('skip_cook'),
+            shader_formats=params.get('shader_formats'),
+            log_file=params.get('log_file'),
+        )
+        return run_stage(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'verify':
         return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
             prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
-    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish 或 cook')
+    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、build_editor、cook 或 stage')
 
 
 def error_event(exc):

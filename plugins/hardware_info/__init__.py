@@ -106,6 +106,7 @@ class HardwarePage(QWidget):
             message += "（继续显示上次采集结果）"
         self.state.setText(message)
         self.context.show_status(message)
+        self.context.append_log(message, 'ERROR' if '\u5931\u8d25' in message or '\u65e0\u6cd5' in message else 'LOG', '\u786c\u4ef6\u4fe1\u606f')
 
     def process_error(self, error: QProcess.ProcessError) -> None:
         if not self.closing and error == QProcess.ProcessError.FailedToStart:
@@ -141,12 +142,14 @@ class HardwarePage(QWidget):
             except OSError as exc:
                 self.state.setText(f"读取完成，但本机缓存保存失败：{exc}")
             self.context.show_status(self.state.text())
+            self.context.append_log(self.state.text(), 'WARNING' if data.get('errors') else 'LOG', '硬件信息')
 
     def copy_report(self) -> None:
         if self.report:
             QApplication.clipboard().setText(self.report)
             self.state.setText("已复制全部硬件信息到剪贴板")
             self.context.show_status(self.state.text())
+            self.context.append_log(self.state.text(), 'LOG', '硬件信息')
 
     def shutdown(self) -> None:
         self.closing = True

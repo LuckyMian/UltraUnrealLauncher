@@ -46,14 +46,22 @@ def msvc_roots():
         if result.returncode == 0:
             roots.extend(Path(row['installationPath']) / 'VC/Tools/MSVC'
                          for row in json.loads(result.stdout.decode('utf-8-sig')))
-    # 包含用户指定的 VS2022 Community 路径，也覆盖其它 edition 及 VS2019。
+    # 包含用户指定的 VS2022 Community 路径，也覆盖其它 edition、VS2019 及 VS2026 (18)。
     for variable, default in (('ProgramFiles', 'C:/Program Files'),
                               ('ProgramFiles(x86)', 'C:/Program Files (x86)')):
         base = Path(os.environ.get(variable, default)) / 'Microsoft Visual Studio'
-        for year in ('2019', '2022'):
+        for year in ('2019', '2022', '18', '2026'):
             if (base / year).is_dir():
                 roots.extend(path / 'VC/Tools/MSVC' for path in (base / year).iterdir() if path.is_dir())
     return list(dict.fromkeys(path.resolve() for path in roots))
+
+
+_COMPILER_YEAR_MAP = {
+    '2019': 'VisualStudio2019',
+    '2022': 'VisualStudio2022',
+    '18': 'VisualStudio2026',
+    '2026': 'VisualStudio2026',
+}
 
 
 def discover_toolchains(roots=None):
@@ -62,9 +70,10 @@ def discover_toolchains(roots=None):
         root = Path(root)
         if not root.is_dir():
             continue
-        # 安装宿主版本与 toolset 版本分别记录，v142 可安装在 VS2022 内。
+        # 安装宿主版本与 toolset 版本分别记录，v142 可安装在 VS2022 内；VS2026 默认安装目录名为 18。
         year = root.parents[3].name
-        if year not in ('2019', '2022'):
+        compiler_name = _COMPILER_YEAR_MAP.get(year)
+        if not compiler_name:
             continue
         for folder in root.iterdir():
             if not folder.is_dir() or not re.fullmatch(r'14\.\d+\.\d+', folder.name):
@@ -77,7 +86,7 @@ def discover_toolchains(roots=None):
             actual = file_version(compiler)
             version_tuple(actual)
             result.append({'path': str(folder.resolve()), 'family': folder.name,
-                           'version': actual, 'compiler': 'VisualStudio' + year})
+                           'version': actual, 'compiler': compiler_name})
     return result
 
 

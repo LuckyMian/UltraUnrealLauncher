@@ -7,17 +7,19 @@ import sys
 from uuid import uuid4
 from PySide6.QtCore import QProcess, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout
 from .toolchain_config import recover_config
 from .build_install import cleanup_build_install
+from launcher.log_panel import ColorLogView
 
 
 class BuildDialog(QDialog):
     installed = Signal(str)
 
-    def __init__(self, engine_path, build_root, selected='', parent=None):
+    def __init__(self, engine_path, build_root, selected='', parent=None, context=None):
         super().__init__(parent)
         self.engine_path = engine_path
+        self.context = context or self._find_context(parent)
         self.build_root = Path(build_root)
         self.cancelled = False
         self.worker_pid = None
@@ -44,7 +46,7 @@ class BuildDialog(QDialog):
         row.addWidget(self.source, 1)
         row.addWidget(self.browse)
         layout.addLayout(row)
-        self.log = QPlainTextEdit()
+        self.log = ColorLogView()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(12000)
         layout.addWidget(self.log, 1)
@@ -85,6 +87,20 @@ class BuildDialog(QDialog):
         self.open_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.build_root))))
         close.clicked.connect(self.reject)
         self.find_existing_build()
+
+    @staticmethod
+    def _find_context(parent):
+        current = parent
+        while current is not None:
+            if hasattr(current, 'context'):
+                return current.context
+            current = current.parentWidget() if hasattr(current, 'parentWidget') else None
+        return None
+
+    def _append_log(self, text, level=None):
+        self.log.append_log(text, level, '引擎编译')
+        if self.context is not None:
+            self.context.append_log(text, level, '引擎编译')
 
     def find_existing_build(self):
         self.package_path = ''
@@ -141,11 +157,7 @@ class BuildDialog(QDialog):
     def read_output(self):
         text = self.decoder.decode(bytes(self.process.readAllStandardOutput()))
         if text:
-            cursor = self.log.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            cursor.insertText(text)
-            self.log.setTextCursor(cursor)
-            self.log.ensureCursorVisible()
+            self._append_log(text)
             if '执行：' in text and not self.cancelled:
                 self.state.setText('正在编译，所选 MSVC 和输出目录见日志。')
 
@@ -173,7 +185,7 @@ class BuildDialog(QDialog):
             try:
                 recover_config(expected_pid=self.worker_pid)
             except Exception as exc:
-                self.log.appendPlainText('工具链配置恢复失败：' + str(exc))
+                self._append_log('\u5de5\u5177\u94fe\u914d\u7f6e\u6062\u590d\u5931\u8d25\uff1a' + str(exc), 'ERROR')
                 self.state.setText('工具链配置恢复失败，请查看日志并处理后再编译。')
                 return
         if self.package_path and not self.closing:
@@ -209,7 +221,7 @@ class BuildDialog(QDialog):
                 raise ValueError(f"退出码 {code}：{data.get('error') or stderr or '安装进程异常退出'}")
             message = f"编译结果已安装：{data['id']}\n{data['path']}"
             self.state.setText(message)
-            self.log.appendPlainText(message)
+            self._append_log(message)
             self.installed.emit(message)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.state.setText('编译成功，但安装失败：' + str(exc))
@@ -255,5 +267,5 @@ class BuildDialog(QDialog):
         try:
             self.cleanup_install()
         except (OSError, ValueError) as exc:
-            self.log.appendPlainText('安装恢复失败，暂存目录已保留：' + str(exc))
+            self._append_log('\u5b89\u88c5\u6062\u590d\u5931\u8d25\uff0c\u6682\u5b58\u76ee\u5f55\u5df2\u4fdd\u7559\uff1a' + str(exc), 'ERROR')
         super().done(result)

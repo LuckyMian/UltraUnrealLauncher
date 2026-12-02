@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
+from launcher.input_guards import install_spinbox_wheel_guard
 from launcher.window import LauncherWindow
 
 
@@ -27,8 +28,9 @@ def main() -> int:
     app = QApplication([sys.argv[0]])
     app.setApplicationName("Ultra Unreal Launcher")
     app.setOrganizationName("UltraUnrealLauncher")
-    window = LauncherWindow(project_root)
-    window.show()
+    install_spinbox_wheel_guard(app)
+    window = LauncherWindow(project_root, persist_layout=not args.smoke_test)
+    window.show_with_saved_state()
     if args.smoke_test:
         def verify() -> None:
             passed = window.isVisible() and bool(window.manager.loaded) and not window.manager.errors

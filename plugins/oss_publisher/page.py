@@ -7,10 +7,10 @@ from pathlib import Path
 import sys
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
@@ -74,7 +74,59 @@ def configure_table(table, labels, widths):
         table.setColumnWidth(index, width)
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     table.setAlternatingRowColors(True)
-    table.setStyleSheet('QTableWidget { background: #202836; alternate-background-color: #263143; color: #e8edf5; gridline-color: #39465b; } QHeaderView::section { background: #2b374b; color: #e8edf5; padding: 5px; border: 1px solid #39465b; }')
+
+
+class PakContentsDialog(QDialog):
+    """查看单个分包或分组内包含的文件列表，支持搜索与拖动列宽。"""
+
+    def __init__(self, title, summary, entries, format_bytes, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f'包内文件清单 · {title}')
+        self.resize(860, 560)
+        self._entries = list(entries)
+        self._format_bytes = format_bytes
+        layout = QVBoxLayout(self)
+        info = QLabel(summary)
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        search_bar = QHBoxLayout()
+        search_bar.addWidget(QLabel('筛选路径：'))
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('输入路径或文件名关键词过滤…')
+        self.search.textChanged.connect(self._render)
+        search_bar.addWidget(self.search, 1)
+        self.count_label = QLabel()
+        search_bar.addWidget(self.count_label)
+        layout.addLayout(search_bar)
+        self.table = QTableWidget()
+        configure_table(self.table, ['包内文件路径', '大小'], [640, 140])
+        layout.addWidget(self.table, 1)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        close_button = QPushButton('关闭')
+        close_button.clicked.connect(self.accept)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+        self._render()
+
+    def _render(self):
+        query = self.search.text().strip().casefold()
+        filtered = [
+            item for item in self._entries
+            if not query or query in str(item.get('path', '')).casefold()
+        ]
+        self.table.setRowCount(len(filtered))
+        for row, item in enumerate(filtered):
+            path_text = str(item.get('path', ''))
+            size_val = item.get('size')
+            size_text = self._format_bytes(size_val) if isinstance(size_val, int) else '—'
+            path_item = QTableWidgetItem(path_text)
+            path_item.setToolTip(path_text)
+            size_item = QTableWidgetItem(size_text)
+            self.table.setItem(row, 0, path_item)
+            self.table.setItem(row, 1, size_item)
+        total = len(self._entries)
+        self.count_label.setText(f'显示 {len(filtered)} / {total} 项')
 
 
 class WorkerJob(QObject):
@@ -135,7 +187,7 @@ class WorkerJob(QObject):
         self._request = json.dumps(request, ensure_ascii=False).encode('utf-8')
         self.busy = True
         self.busy_changed.emit(True)
-        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'cook')
+        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage')
         self.timeout.start(timeout_ms if timeout_ms is not None else (7_200_000 if long_operation else 300_000))
         self.process.start(sys.executable, [str(self.worker_path)])
 
@@ -265,12 +317,13 @@ class OssPublisherPage(QWidget):
         self._auto_project_name = ''
         self._auto_preset_name = ''
         self._auto_engine_dir = ''
+        self._toolchain_rows = []
+        self._missing_editor_target_seen = False
         self._engine_process = None
         self._engine_timer = QTimer(self)
         self._engine_timer.setSingleShot(True)
         self._engine_timer.timeout.connect(self._engine_discovery_timeout)
         self._engine_buffer = b''
-        self.setStyleSheet('QTabWidget::pane { border: 1px solid #39465b; } QTabBar::tab { background: #202836; color: #a4b2c8; padding: 7px 14px; } QTabBar::tab:selected { background: #2b374b; color: #e8edf5; } QPushButton:disabled { background: #2b374b; color: #7a889e; } QProgressBar { background: #202836; color: #e8edf5; border: 1px solid #39465b; text-align: center; } QProgressBar::chunk { background: #3478db; }')
         self.job = WorkerJob(self)
         self.job.event_received.connect(self._event)
         self.job.busy_changed.connect(self._busy)
@@ -379,6 +432,19 @@ class OssPublisherPage(QWidget):
         self.pack_mode.addItem('经典 Pak', 'pak')
         self.cook_config = QComboBox()
         self.cook_config.addItems(['Shipping', 'Development'])
+        self.msvc_version = QComboBox()
+        self.msvc_version.addItem('自动（按引擎规则推荐）', '')
+        self.shader_sm6 = QCheckBox('SM6 (DX12 现代显卡)')
+        self.shader_sm6.setChecked(True)
+        self.shader_sm5 = QCheckBox('SM5 (DX11/兼容)')
+        self.shader_sm5.setChecked(False)
+        self.shader_sm6.toggled.connect(lambda checked: self._ensure_shader_format(self.shader_sm6, checked))
+        self.shader_sm5.toggled.connect(lambda checked: self._ensure_shader_format(self.shader_sm5, checked))
+        shader_row = QHBoxLayout()
+        shader_row.setContentsMargins(0, 0, 0, 0)
+        shader_row.addWidget(self.shader_sm6)
+        shader_row.addWidget(self.shader_sm5)
+        shader_row.addStretch()
         self.split_pak_size_mb = QSpinBox()
         self.split_pak_size_mb.setRange(0, 4095)
         self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
@@ -394,6 +460,8 @@ class OssPublisherPage(QWidget):
         local_form.addRow('分包上限 MB', self.split_pak_size_mb)
         local_form.addRow('IoStore 压缩格式', self.io_compression_format)
         local_form.addRow('Cook 配置档', self.cook_config)
+        local_form.addRow('着色器格式', shader_row)
+        local_form.addRow('MSVC 工具链', self.msvc_version)
         local_form.addRow('补丁包提醒阈值', self.bloat_warn_patch_count)
         local_form.addRow('膨胀率提醒阈值 %', self.bloat_warn_ratio_pct)
         local_layout.addLayout(local_form)
@@ -495,9 +563,9 @@ class OssPublisherPage(QWidget):
         operations = QGridLayout()
         self.actions = {}
         operation_buttons = [
-            ('cook', 'Cook 工程'), ('pack_dry_run', '打包预览 (Dry-Run)'), ('pack', '仅本地打包'), ('pack_and_publish', '打包并发布'),
-            ('scan', '预检扫描'), ('diff', '双版本 Diff'), ('dry_run', '试运行 (Dry-Run)'), ('publish', '开始发布'),
-            ('verify', '远端校验 (Verify)'),
+            ('build_editor', '编译工程 (Editor)'), ('cook', 'Cook 工程'), ('stage', '构建运行时 (Build+Stage)'), ('pack_dry_run', '打包预览 (Dry-Run)'),
+            ('pack', '仅本地打包'), ('pack_and_publish', '打包并发布'), ('scan', '预检扫描'), ('diff', '双版本 Diff'),
+            ('dry_run', '试运行 (Dry-Run)'), ('publish', '开始发布'), ('verify', '远端校验 (Verify)'),
         ]
         for index, (key, text) in enumerate(operation_buttons):
             button = QPushButton(text)
@@ -512,11 +580,7 @@ class OssPublisherPage(QWidget):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         layout.addWidget(self.progress)
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(10000)
-        self.log.setMinimumHeight(120)
-        layout.addWidget(self.log)
+        self._log_buffer = []
         open_logs = QPushButton('打开日志目录')
         open_logs.clicked.connect(self.open_logs)
         layout.addWidget(open_logs)
@@ -599,7 +663,36 @@ class OssPublisherPage(QWidget):
         else:
             self.engine_status.setText(f'{result.message}；可从下拉列表选择或点击「浏览…」手动设置。')
 
-    def _set_engine_rows(self, rows):
+    def _select_msvc_value(self, value):
+        target = str(value or '').strip()
+        index = self.msvc_version.findData(target)
+        if index < 0 and target:
+            self.msvc_version.addItem(f'{target}（当前未检测到）', target)
+            index = self.msvc_version.count() - 1
+        self.msvc_version.setCurrentIndex(max(index, 0))
+
+    def _set_toolchain_rows(self, rows):
+        self._toolchain_rows = [row for row in rows if isinstance(row, dict) and row.get('version')]
+        current = str(self.msvc_version.currentData() or '').strip()
+        self.msvc_version.blockSignals(True)
+        self.msvc_version.clear()
+        self.msvc_version.addItem('自动（按引擎规则推荐）', '')
+        seen = set()
+        for row in self._toolchain_rows:
+            compiler = str(row.get('compiler') or '')
+            version = str(row.get('version') or '')
+            family = str(row.get('family') or '')
+            value = f'{compiler}|{version}' if compiler else version
+            if value in seen:
+                continue
+            seen.add(value)
+            suffix = f' (目录 {family})' if family and family != version else ''
+            label = f'{compiler} · MSVC {version}{suffix}' if compiler else f'MSVC {version}{suffix}'
+            self.msvc_version.addItem(label, value)
+        self._select_msvc_value(current)
+        self.msvc_version.blockSignals(False)
+
+    def _set_engine_rows(self, rows, auto_match=True):
         self._engine_rows = [row for row in rows if isinstance(row, dict) and row.get('path')]
         current = self.fields['engine_dir'].text().strip()
         self.fields['engine_dir'].blockSignals(True)
@@ -608,7 +701,8 @@ class OssPublisherPage(QWidget):
             self.fields['engine_dir'].addItem(f"UE {row.get('version', '未知')} — {row.get('path', '')}", row.get('path', ''))
         self.fields['engine_dir'].setEditText(current)
         self.fields['engine_dir'].blockSignals(False)
-        self._match_project_engine()
+        if auto_match:
+            self._match_project_engine()
 
     def _refresh_engines(self):
         if self._closing:
@@ -622,6 +716,12 @@ class OssPublisherPage(QWidget):
             self._engine_process.waitForFinished(500)
         self._engine_buffer = b''
         self._engine_process = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert('PYTHONUTF8', '1')
+        self._engine_process.setProcessEnvironment(env)
+        project_root = getattr(self.context, 'project_root', None)
+        if project_root:
+            self._engine_process.setWorkingDirectory(str(project_root))
         self._engine_process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self._engine_process.readyReadStandardOutput.connect(self._engine_buffer_update)
         self._engine_process.finished.connect(self._engine_discovery_finished)
@@ -651,17 +751,28 @@ class OssPublisherPage(QWidget):
             for row in rows:
                 if isinstance(row, dict) and row.get('path'):
                     merged[str(row['path']).casefold()] = row
-            self._set_engine_rows(list(merged.values()))
+            self._set_engine_rows(list(merged.values()), auto_match=False)
+            toolchains = data.get('toolchains', []) if isinstance(data, dict) else []
+            if isinstance(toolchains, list):
+                self._set_toolchain_rows(toolchains)
+            tc_errors = data.get('toolchain_errors', []) if isinstance(data, dict) else []
+            if tc_errors:
+                self.context.append_log('；'.join(str(item) for item in tc_errors), 'WARNING', 'OSS')
             errors = data.get('errors', []) if isinstance(data, dict) else []
             if errors:
-                self.engine_status.setText('；'.join(str(item) for item in errors))
-            elif self._engine_rows:
+                error_text = '；'.join(str(item) for item in errors)
+                self.context.append_log(f'引擎发现出现警告/错误：{error_text}', 'WARNING', 'OSS')
+            if self._engine_rows:
                 self.engine_status.setText(f'已从「引擎管理」加载 {len(self._engine_rows)} 个引擎。')
+                self._match_project_engine()
+            elif errors:
+                self.engine_status.setText('引擎扫描失败：' + '；'.join(str(item) for item in errors))
             else:
                 self.engine_status.setText('未在「引擎管理」中发现引擎，可点击「浏览…」手动设置。')
-        except (UnicodeError, ValueError, TypeError, AttributeError):
+                self._match_project_engine()
+        except (UnicodeError, ValueError, TypeError, AttributeError) as exc:
+            self.context.append_log(f'无法读取「引擎管理」扫描结果：{exc}', 'ERROR', 'OSS')
             self.engine_status.setText('无法读取「引擎管理」扫描结果，请手动设置引擎目录。')
-        self._match_project_engine()
 
     def refresh_version_preview(self):
         strategy = self.pack_strategy.currentData() if hasattr(self, 'pack_strategy') else 'patch'
@@ -698,12 +809,38 @@ class OssPublisherPage(QWidget):
         if filename:
             edit.setText(filename)
 
+    def _ensure_shader_format(self, checkbox, checked):
+        if not checked and not self.shader_sm6.isChecked() and not self.shader_sm5.isChecked():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(True)
+            checkbox.blockSignals(False)
+            self.notice.setText('着色器格式至少需要保留 SM6 或 SM5 中的一项。')
+
+    def _selected_shader_formats(self):
+        formats = []
+        if self.shader_sm6.isChecked():
+            formats.append('SM6')
+        if self.shader_sm5.isChecked():
+            formats.append('SM5')
+        return formats or ['SM6']
+
+    def _apply_shader_formats(self, formats):
+        normalized = {str(item).strip().upper() for item in (formats or []) if str(item).strip()}
+        if not normalized.intersection({'SM6', 'SM5'}):
+            normalized = {'SM6'}
+        self.shader_sm6.blockSignals(True)
+        self.shader_sm5.blockSignals(True)
+        self.shader_sm6.setChecked('SM6' in normalized)
+        self.shader_sm5.setChecked('SM5' in normalized)
+        self.shader_sm6.blockSignals(False)
+        self.shader_sm5.blockSignals(False)
+
     def _local_pack_mode(self, *_):
         enabled = True
         for key in ('project_root', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak_path', 'io_compression_format'):
             self.fields[key].setEnabled(enabled)
-        for widget in (self.pack_mode, self.split_pak_size_mb,
-                       self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
+        for widget in (self.pack_mode, self.cook_config, self.shader_sm6, self.shader_sm5, self.msvc_version,
+                       self.split_pak_size_mb, self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
                        self.allow_shadowed_deletes):
             widget.setEnabled(enabled)
         self.compact_button.setEnabled(self.compact_button.isVisible())
@@ -774,6 +911,8 @@ class OssPublisherPage(QWidget):
                 'bloat_warn_ratio': self.bloat_warn_ratio_pct.value() / 100,
                 'allow_shadowed_deletes': self.allow_shadowed_deletes.isChecked(),
                 'cook_config': self.cook_config.currentText(),
+                'shader_formats': self._selected_shader_formats(),
+                'msvc_version': str(self.msvc_version.currentData() or '').strip(),
             })
         return params
 
@@ -791,7 +930,7 @@ class OssPublisherPage(QWidget):
             params = self.params()
             if operation in ('scan', 'dry_run', 'publish', 'pack_and_publish') and not params.get('release_dir'):
                 raise ValueError('请填写 Release 目录')
-            if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'cook') and not params.get('project_root'):
+            if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'build_editor', 'cook', 'stage') and not params.get('project_root'):
                 raise ValueError('请填写 UE 工程根目录')
             if operation == 'pack_and_publish' and not self.local_mode.isChecked():
                 if params['storage_provider'] == 'dogecloud':
@@ -833,6 +972,7 @@ class OssPublisherPage(QWidget):
         self.cancel_button.setEnabled(busy)
         if busy:
             self._last_error = ''
+            self._missing_editor_target_seen = False
             self.progress.setValue(0)
             self.notice.setText('任务运行中，可取消；取消后可重试。')
 
@@ -849,11 +989,21 @@ class OssPublisherPage(QWidget):
                 self.progress.setValue(min(100, int((done or 0) * 100 / total)))
             self.context.show_status(redact_text(str(event.get('current_item', event.get('phase', ''))), secrets))
             return
-        self.log.appendPlainText(safe)
+        self._log_buffer.append(safe)
+        if len(self._log_buffer) > 1000:
+            del self._log_buffer[:-1000]
+        level = 'ERROR' if kind == 'error' else ('WARNING' if event.get('level') in ('WARN', 'WARNING') else event.get('level'))
+        self.context.append_log(safe, level, 'OSS')
+        if kind == 'log':
+            raw_msg = str(event.get('message', ''))
+            if 'Editor.target' in raw_msg and ('Could not find file' in raw_msg or 'FileNotFoundException' in raw_msg):
+                self._missing_editor_target_seen = True
         if kind == 'phase':
             self.context.show_status(redact_text(event.get('message', event.get('phase', '')), secrets))
         elif kind == 'error':
             message = redact_text(event.get('message', '任务失败'), secrets)
+            if event.get('code') in ('ERR_COOK_FAILED', 'ERR_STAGE_FAILED') and self._missing_editor_target_seen:
+                message = f'{message}；检测到缺少 Editor.target，请先点击“编译工程 (Editor)”后再重试。'
             if event.get('code') == 'ERR_PAK_MANIFEST_MISSING':
                 message = 'Release 目录缺少 PakManifest.json。若是首次打包，请先点击“打包预览 (Dry-Run)”或“仅本地打包”。'
             if event.get('code') == 'ERR_SHADOWED_SENSITIVE_DELETE':
@@ -874,9 +1024,12 @@ class OssPublisherPage(QWidget):
             if operation in ('pack', 'pack_and_publish'):
                 packed = data.get('pack', data) if isinstance(data, dict) else {}
                 version = packed.get('version', '')
+                self.render_pack_result(packed)
                 if packed.get('dry_run'):
                     ver_text = f'（预计版本 {version}）' if version else ''
-                    self.notice.setText(f'打包预览完成（未写盘）{ver_text}')
+                    strategy = packed.get('effective_strategy', packed.get('requested_strategy', ''))
+                    pak_count = int(packed.get('pak_count', 0) or 0)
+                    self.notice.setText(f'打包预览完成（未写盘）{ver_text}：策略 {strategy or "未知"}，共 {pak_count} 个分包；双击表格行可查看包内文件')
                     self.refresh_bloat_status()
                     return
                 strategy = packed.get('effective_strategy', packed.get('requested_strategy', ''))
@@ -886,18 +1039,35 @@ class OssPublisherPage(QWidget):
                     f'打包完成：生效策略 {strategy or "未知"}{ver_text}，重建分包 {rebuilt} 个，'
                     f'新增 {packed.get("added_count", 0)} / 修改 {packed.get("modified_count", 0)} / 删除 {packed.get("deleted_count", 0)}'
                 )
+                warnings = packed.get('warnings') or []
+                if warnings:
+                    summary += f'；提示：{warnings[0]}'
                 self.notice.setText(summary)
                 self.refresh_bloat_status()
+            if operation == 'build_editor':
+                target_name = data.get('target', 'Editor') if isinstance(data, dict) else 'Editor'
+                compiler = data.get('compiler', '') if isinstance(data, dict) else ''
+                msvc = data.get('msvc_version', '') if isinstance(data, dict) else ''
+                duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
+                toolchain_text = f' · {compiler} {msvc}'.strip() if (compiler or msvc) else ''
+                self.notice.setText(f'工程编译完成：{target_name} (Win64 Development{toolchain_text})，耗时 {duration:.3f}s')
             if operation == 'cook':
                 config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
                 iterate = bool(data.get('iterate')) if isinstance(data, dict) else False
+                formats = data.get('shader_formats') if isinstance(data, dict) else None
+                fmt_text = f'，着色器 {"/".join(formats)}' if formats else ''
                 duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
-                self.notice.setText(f'Cook 完成：{config}，{"增量 (-iterate)" if iterate else "全量"}，耗时 {duration:.3f}s')
+                self.notice.setText(f'Cook 完成：{config}，{"增量 (-iterate)" if iterate else "全量"}{fmt_text}，耗时 {duration:.3f}s')
+            if operation == 'stage':
+                config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
+                staged_dir = data.get('staged_dir', '') if isinstance(data, dict) else ''
+                duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
+                self.notice.setText(f'运行时构建完成：{config}，输出 {staged_dir}，耗时 {duration:.3f}s')
 
     def _completed(self, ok):
         if not ok:
             self.notice.setText(self._last_error or '任务已停止或失败，详情见日志，可修正后重试。')
-        elif not self.job.last_result or self.job.last_result.get('operation') not in ('pack', 'pack_and_publish', 'cook'):
+        elif not self.job.last_result or self.job.last_result.get('operation') not in ('pack', 'pack_and_publish', 'build_editor', 'cook', 'stage'):
             self.notice.setText('任务完成')
         if ok:
             self.progress.setValue(100)
@@ -973,14 +1143,70 @@ class OssPublisherPage(QWidget):
             warning = (patch_count >= self.bloat_warn_patch_count.value() or redundant >= 2 * 1024**3 or
                        ratio >= threshold or bool(stats.get('compact_recommended')))
             self.bloat_status.setText(text + ('\n⚠ 建议切换为 COMPACT 瘦身合包' if warning else ''))
-            self.bloat_status.setStyleSheet('color: #ffcc66; font-weight: bold;' if warning else '')
+            self.bloat_status.setStyleSheet('color: #d97706; font-weight: bold;' if warning else '')
             self.compact_button.setVisible(warning)
             self.compact_button.setEnabled(warning)
         except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
             self.bloat_status.setText(f'包体健康度：无法读取 PakManifest.json（{exc}）')
-            self.bloat_status.setStyleSheet('color: #ff8888;')
+            self.bloat_status.setStyleSheet('color: #e5484d; font-weight: bold;')
             self.bloat_status.setToolTip('')
         self.refresh_version_preview()
+
+    def render_pack_result(self, packed):
+        paks = list(packed.get('paks') or [])
+        if not paks:
+            return
+        dry_run = bool(packed.get('dry_run'))
+        self._groups = []
+        self.table.setRowCount(len(paks))
+        for row, pak in enumerate(paks):
+            pak_id = str(pak.get('id') or '')
+            role = str(pak.get('role') or 'base')
+            kind = f"{'IoStore' if pak.get('is_container') else 'Pak'} · {role}"
+            files = list(pak.get('files') or [])
+            file_count = int(pak.get('file_count', len(files)) or 0)
+            total_bytes = int(pak.get('total_bytes', sum(int(f.get('size', 0) or 0) for f in files)) or 0)
+            rebuilt = bool(pak.get('rebuilt'))
+            if dry_run:
+                status = '预览 · 将重建；双击查看包内文件' if rebuilt else '预览 · 沿用历史包；双击查看包内文件'
+            else:
+                status = '已重建；双击查看包内文件' if rebuilt else '沿用历史包；双击查看包内文件'
+            self._groups.append({
+                'id': pak_id,
+                'kind': kind,
+                'artifacts': list(pak.get('artifacts') or []),
+                'files': files,
+                'total_bytes': total_bytes,
+                'status': status,
+            })
+            values = [pak_id, kind, str(file_count), self._format_bytes(total_bytes), status]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.table.setItem(row, column, item)
+
+    def _load_pak_manifest_files(self):
+        release = self.fields.get('release_dir')
+        if not release or not release.text().strip():
+            return {}
+        target = Path(release.text().strip()) / 'PakManifest.json'
+        if not target.is_file():
+            return {}
+        try:
+            raw = json.loads(target.read_text(encoding='utf-8'))
+            result = {}
+            for pak in raw.get('paks') or []:
+                if not isinstance(pak, dict) or not pak.get('id'):
+                    continue
+                files_map = pak.get('files') or {}
+                if isinstance(files_map, dict):
+                    result[str(pak['id'])] = [
+                        {'path': rel, 'size': int(rec.get('size', 0) or 0) if isinstance(rec, dict) else 0}
+                        for rel, rec in sorted(files_map.items(), key=lambda pair: pair[0].lower())
+                    ]
+            return result
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return {}
 
     def render_manifest(self, manifest):
         groups = list(manifest.get('packaging', {}).get('paks', []))
@@ -991,17 +1217,60 @@ class OssPublisherPage(QWidget):
         runtime = [f['path'] for f in manifest.get('files', []) if f['path'] not in owned]
         groups.append({'id': '运行时文件', 'artifacts': runtime, 'is_container': False})
         sizes = {f['path']: f['size'] for f in manifest.get('files', [])}
-        self._groups = groups
+        pak_contents = self._load_pak_manifest_files()
+        self._groups = []
         self.table.setRowCount(len(groups))
         for row, group in enumerate(groups):
-            values = [group['id'], 'IoStore' if group['is_container'] else 'pak / 其他', str(len(group['artifacts'])), f"{sum(sizes.get(p, 0) for p in group['artifacts']):,} 字节", '已通过扫描；双击查看文件']
+            group_id = str(group['id'])
+            artifacts = list(group['artifacts'])
+            inner_files = pak_contents.get(group_id)
+            kind = 'IoStore' if group['is_container'] else 'pak / 其他'
+            artifact_bytes = sum(sizes.get(p, 0) for p in artifacts)
+            if inner_files is not None:
+                entries = inner_files
+                count_text = f'{len(inner_files)} ({len(artifacts)}产物)'
+                status = '已通过扫描；双击查看包内文件'
+            else:
+                entries = [{'path': p, 'size': sizes.get(p, 0)} for p in sorted(artifacts, key=str.lower)]
+                count_text = str(len(artifacts))
+                status = '已通过扫描；双击查看文件'
+            self._groups.append({
+                'id': group_id,
+                'kind': kind,
+                'artifacts': artifacts,
+                'files': entries,
+                'total_bytes': artifact_bytes,
+                'status': status,
+            })
+            values = [group_id, kind, count_text, self._format_bytes(artifact_bytes), status]
             for column, value in enumerate(values):
-                self.table.setItem(row, column, QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.table.setItem(row, column, item)
 
     def _show_group(self, row, _column):
-        if hasattr(self, '_groups') and row < len(self._groups):
-            group = self._groups[row]
-            QMessageBox.information(self, group['id'], '\n'.join(group['artifacts']))
+        if not hasattr(self, '_groups') or row >= len(self._groups):
+            return
+        group = self._groups[row]
+        entries = group.get('files')
+        if entries is None:
+            entries = [{'path': p, 'size': None} for p in group.get('artifacts') or []]
+        artifacts = group.get('artifacts') or []
+        summary_parts = [f"分组：{group['id']}"]
+        if group.get('kind'):
+            summary_parts.append(f"类型：{group['kind']}")
+        summary_parts.append(f"包内文件：{len(entries)} 个")
+        if group.get('total_bytes') is not None:
+            summary_parts.append(f"体积：{self._format_bytes(group['total_bytes'])}")
+        summary = ' | '.join(summary_parts)
+        if artifacts:
+            summary += '\n产物文件：' + '、'.join(artifacts[:6]) + (f' 等 {len(artifacts)} 个' if len(artifacts) > 6 else '')
+        dialog = PakContentsDialog(group['id'], summary, entries, self._format_bytes, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.dialogs.append(dialog)
+        dialog.finished.connect(lambda _result, d=dialog: self._forget_dialog(d))
+        dialog.show()
+        return dialog
 
     def _refresh_presets(self, selected=None):
         self.presets.blockSignals(True)
@@ -1026,6 +1295,8 @@ class OssPublisherPage(QWidget):
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
         self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
+        self._apply_shader_formats(LOCAL_PACK_DEFAULTS['shader_formats'])
+        self._select_msvc_value(LOCAL_PACK_DEFAULTS['msvc_version'])
         self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
         self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
         self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
@@ -1050,6 +1321,8 @@ class OssPublisherPage(QWidget):
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
         self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+        self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
+        self._select_msvc_value(preset.get('msvc_version', ''))
         self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
         self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
         self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
@@ -1075,6 +1348,8 @@ class OssPublisherPage(QWidget):
             pack_mode=self.pack_mode.currentData(),
             pack_strategy=self.pack_strategy.currentData(),
             cook_config=self.cook_config.currentText(),
+            shader_formats=self._selected_shader_formats(),
+            msvc_version=str(self.msvc_version.currentData() or '').strip(),
             split_pak_size_mb=self.split_pak_size_mb.value(),
             bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
             bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
@@ -1112,6 +1387,8 @@ class OssPublisherPage(QWidget):
             self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
             self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
             self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+            self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
+            self._select_msvc_value(preset.get('msvc_version', ''))
             self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
             self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
             self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))

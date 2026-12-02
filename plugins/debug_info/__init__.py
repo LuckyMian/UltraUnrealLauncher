@@ -36,6 +36,7 @@ class DebugInfoPlugin(LauncherPlugin):
                 f"项目路径：{context.project_root}"
             )
             context.show_status("运行信息已刷新")
+            context.log_info("runtime information refreshed", "debug")
 
         refresh.clicked.connect(update_info)
         update_info()

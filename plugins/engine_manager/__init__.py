@@ -92,6 +92,7 @@ class EnginePage(QWidget):
     def message(self, text):
         self.state.setText(text)
         self.context.show_status(text)
+        self.context.append_log(text, source='引擎管理')
 
     def open_plugins(self, row, column=0):
         if self.closing:
