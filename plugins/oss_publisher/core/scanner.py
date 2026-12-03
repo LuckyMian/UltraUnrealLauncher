@@ -5,11 +5,13 @@ import fnmatch
 import hashlib
 import os
 from pathlib import Path
+import tempfile
 import stat
 import threading
 
 from . import contract as c
 from .options import EXCLUDED_DIRS, EXCLUDED_FILES, ScanOptions, ScanProgress, ScanValidationError, check_cancel
+from . import pakmanifest as _pakmanifest
 from .pakmanifest import parse_pak_manifest, safe_source, fingerprint, is_link
 
 HASH_CHUNK_SIZE = 4 * 1024 * 1024
@@ -33,7 +35,51 @@ def _scan(root, opts):
         raise ScanValidationError('Release 根目录不存在或不是目录')
     root = root.resolve()
     c.latest_key_for_channel(opts.channel)
-    metadata = parse_pak_manifest(root, opts)
+    artifact_hashes = {}
+    virtual_missing = set()
+    if opts.allow_remote_reused_artifacts:
+        raw_manifest = c.load_json((root / "PakManifest.json").read_bytes())
+        raw_hashes = raw_manifest.get("artifact_hashes", {})
+        if isinstance(raw_hashes, dict):
+            for raw_rel, value in raw_hashes.items():
+                if not isinstance(value, dict):
+                    continue
+                try:
+                    normalized = c.normalize_relative_path(str(raw_rel))
+                except c.ContractValidationError:
+                    continue
+                artifact_hashes[normalized] = value
+        declared = set()
+        for raw_entry in (raw_manifest.get("paks", []) or []):
+            if isinstance(raw_entry, dict):
+                declared.update(str(item) for item in (raw_entry.get("artifacts", []) or []))
+        declared.update(str(item) for item in (raw_manifest.get("global_artifacts", []) or []))
+        for raw_rel in declared:
+            try:
+                normalized = c.normalize_relative_path(raw_rel)
+            except c.ContractValidationError:
+                continue
+            if not (root / normalized).is_file():
+                virtual_missing.add(normalized)
+    if virtual_missing:
+        with tempfile.TemporaryDirectory(prefix="oss-remote-artifacts-") as virtual_name:
+            virtual_root = Path(virtual_name)
+            original_safe_source = _pakmanifest.safe_source
+            def virtual_safe_source(base, rel, follow=False):
+                normalized = c.normalize_relative_path(rel)
+                if normalized in virtual_missing:
+                    placeholder = virtual_root / normalized.replace(chr(92), "_")
+                    placeholder.parent.mkdir(parents=True, exist_ok=True)
+                    placeholder.touch(exist_ok=True)
+                    return placeholder
+                return original_safe_source(base, rel, follow)
+            _pakmanifest.safe_source = virtual_safe_source
+            try:
+                metadata = parse_pak_manifest(root, opts)
+            finally:
+                _pakmanifest.safe_source = original_safe_source
+    else:
+        metadata = parse_pak_manifest(root, opts)
     version = opts.version or metadata.version
     if not version:
         raise ScanValidationError('缺少 version，且 PakManifest.json 未提供版本号', 'ERR_VERSION_MISSING')
@@ -86,9 +132,22 @@ def _scan(root, opts):
             else:
                 raise ScanValidationError(f'不允许非常规文件: {rel}', 'ERR_UNSAFE_PATH')
     discover(root)
-    if not set(metadata.path_to_pak).issubset(discovered):
-        raise ScanValidationError('排除规则移除了声明分包产物', 'ERR_MISSING_ARTIFACT', sorted(set(metadata.path_to_pak) - discovered))
-    total_bytes = sum(info.st_size for _, _, info in files)
+    missing_declared = sorted(set(metadata.path_to_pak) - discovered)
+    remote_reused_records = []
+    if missing_declared:
+        if not opts.allow_remote_reused_artifacts:
+            raise ScanValidationError("排除规则移除了声明分包产物", "ERR_MISSING_ARTIFACT", missing_declared)
+        invalid = []
+        for rel in missing_declared:
+            value = artifact_hashes.get(rel)
+            valid = (isinstance(value, dict) and type(value.get("size")) is int and value.get("size") >= 0 and isinstance(value.get("sha256"), str) and len(value.get("sha256")) == 64 and value.get("sha256") == value.get("sha256").lower() and all(ch in "0123456789abcdef" for ch in value.get("sha256")))
+            if not valid:
+                invalid.append(rel)
+                continue
+            remote_reused_records.append((rel, value["size"], value["sha256"], metadata.path_to_pak.get(rel, "")))
+        if invalid:
+            raise ScanValidationError("缺少声明产物且 PakManifest.artifact_hashes 无合法记录", "ERR_MISSING_ARTIFACT", invalid)
+    total_bytes = sum(info.st_size for _, _, info in files) + sum(size for _, size, _, _ in remote_reused_records)
     lock = threading.Lock()
     abort = threading.Event()
     progress = {'completed': 0, 'bytes': 0}
@@ -149,6 +208,10 @@ def _scan(root, opts):
     for rel, snapshot in metadata.snapshots.items():
         if fingerprint(safe_source(root, rel, opts.follow_symlinks).stat()) != snapshot:
             raise ScanValidationError(f'扫描期间元数据发生变化: {rel}', 'ERR_SOURCE_CHANGED')
+    for rel, size, sha, pak_id in remote_reused_records:
+        remote_file = c.ManifestFile(rel, size, sha, c.object_key_for_sha256(sha), _category(rel, metadata), pak_id)
+        remote_file.remote_reused = True
+        results.append(remote_file)
     results.sort(key=lambda f: f.path)
     manifest = c.Manifest(
         schema_version=c.CURRENT_SCHEMA_VERSION,

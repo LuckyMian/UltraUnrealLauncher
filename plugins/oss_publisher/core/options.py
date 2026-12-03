@@ -33,6 +33,7 @@ class ScanOptions:
     include_readme: bool = False
     preserved_user_dirs: list[str] = field(default_factory=list)
     follow_symlinks: bool = False
+    allow_remote_reused_artifacts: bool = False
     on_progress: Callable[[ScanProgress], None] | None = None
     cancel_event: threading.Event | None = None
     # Fixed timestamp injection for reproducible fixtures; normal jobs use UTC now.

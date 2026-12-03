@@ -208,6 +208,8 @@ class SlimRecord:
     last_slim_at: str = ''
     last_deleted_categories: list[str] = field(default_factory=list)
     last_freed_bytes: int = 0
+    manifest_backup_path: str = ''
+    last_manifest_version: str = ''
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -228,4 +230,6 @@ class SlimRecord:
             last_slim_at=str(data.get('last_slim_at', '')),
             last_deleted_categories=[str(c) for c in data.get('last_deleted_categories', [])],
             last_freed_bytes=int(data.get('last_freed_bytes', 0)),
+            manifest_backup_path=str(data.get('manifest_backup_path', '')),
+            last_manifest_version=str(data.get('last_manifest_version', '')),
         )

@@ -152,7 +152,7 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
 
     manifest = scan_dir(root, ScanOptions(config.version, project_name=config.project_name, channel=config.channel,
         include_readme=config.include_readme, exclude_globs=config.exclude_globs,
-        preserved_user_dirs=config.preserved_user_dirs, created_at=config.created_at,
+        preserved_user_dirs=config.preserved_user_dirs, created_at=config.created_at, allow_remote_reused_artifacts=True,
         on_progress=scan_progress, cancel_event=cancel_event))
     config.version = manifest.version
     manifest_key = c.manifest_key_for_version(config.version)
@@ -162,7 +162,13 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
     if call(lambda: store.head(actual(manifest_key))) is not None and not config.force:
         raise PublishError('版本号已发布，请使用新版本号或显式 force', 'ERR_VERSION_EXISTS', [manifest_key])
 
-    unique = {f.sha256: f for f in reversed(manifest.files)}
+    unique = {}
+    for file_record in reversed(manifest.files):
+        existing = unique.get(file_record.sha256)
+        if existing is None:
+            unique[file_record.sha256] = file_record
+        elif getattr(file_record, "remote_reused", False):
+            existing.remote_reused = True
     event('phase', phase='deduplicate', message='正在检查远端可复用对象')
     pending, reused = [], 0
     with ThreadPoolExecutor(max_workers=config.concurrency) as pool:
@@ -170,7 +176,11 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
         for future in as_completed(futures):
             check_cancel(cancel_event)
             f, meta = futures[future], future.result()
-            if meta is not None and meta.size == f.size:
+            if getattr(f, "remote_reused", False):
+                if meta is None or meta.size != f.size:
+                    raise PublishError(f"远端复用产物缺失或大小不一致: {f.path}", "ERR_MISSING_ARTIFACT", [f.path, f.size, getattr(meta, "size", None)])
+                reused += 1
+            elif meta is not None and meta.size == f.size:
                 reused += 1
             else:
                 pending.append(f)

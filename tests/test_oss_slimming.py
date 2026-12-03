@@ -318,6 +318,7 @@ class OssSlimmingGuiTests(unittest.TestCase):
         tab_titles = [page1.tabs.tabText(i) for i in range(page1.tabs.count())]
         self.assertEqual(tab_titles, ['本地打包', '发布参数', '存储与凭证', '项目瘦身'])
         self.assertFalse(page1.slimming_tab.open_vcs_btn.isVisible())
+        self.assertTrue(page1.slimming_tab.preserve_pak_manifest_checkbox.isChecked())
         self.assertEqual(
             page1.slimming_tab.category_table.horizontalHeader().sectionResizeMode(0),
             QHeaderView.ResizeMode.Interactive,

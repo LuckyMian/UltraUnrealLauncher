@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import shutil
@@ -93,6 +94,32 @@ def safe_remove_path(
     return freed
 
 
+
+
+def _atomic_copy(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f'.{target.name}.{os.getpid()}.tmp')
+    try:
+        with source.open('rb') as src, temporary.open('wb') as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _backup_pak_manifest(manifest_file: Path, store: SlimRecordStore, record_id: str) -> tuple[Path, str]:
+    backup = store.storage.parent / 'oss_slim_manifests' / record_id / 'PakManifest.json'
+    _atomic_copy(manifest_file, backup)
+    try:
+        data = json.loads(manifest_file.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        version = ''
+    else:
+        version = str(data.get('version', '') or '') if isinstance(data, dict) else ''
+    return backup, version
+
 def _make_store(params: dict) -> SlimRecordStore:
     return SlimRecordStore(params.get('records_path') or None)
 
@@ -161,6 +188,8 @@ def run_slim_check_svn(
                 svn_repo_root=report.repo_root,
                 release_svn_url=report.release_svn_url,
                 last_revision=report.revision,
+                manifest_backup_path=manifest_backup_path,
+                last_manifest_version=last_manifest_version,
             )
         )
 
@@ -224,6 +253,12 @@ def run_slim_execute(
 
     store = _make_store(params)
     backend = _make_backend(params)
+    existing = store.get_by_project_root(root)
+    record_id = existing.id if existing else make_record_id(root)
+    manifest_backup_path = existing.manifest_backup_path if existing else ''
+    last_manifest_version = existing.last_manifest_version if existing else ''
+    manifest_file = rel_dir / 'PakManifest.json'
+    preserve_pak_manifest = bool(params.get('preserve_pak_manifest', True))
     needs_svn_guard = bool(set(categories) - {CAT_SAVED})
 
     committed_before_slim = False
@@ -277,6 +312,8 @@ def run_slim_execute(
                 svn_repo_root=report.repo_root,
                 release_svn_url=report.release_svn_url,
                 last_revision=report.revision,
+                manifest_backup_path=manifest_backup_path,
+                last_manifest_version=last_manifest_version,
             )
         )
         # 回读校验，确保磁盘上已安全记录
@@ -287,11 +324,17 @@ def run_slim_execute(
         if emit:
             emit({'event': 'log', 'level': 'info', 'message': f'已安全记录 SVN 还原信息：{saved_rec.svn_url}'})
 
+    if CAT_RELEASE in categories and manifest_file.is_file():
+        backup_path, last_manifest_version = _backup_pak_manifest(manifest_file, store, record_id)
+        manifest_backup_path = str(backup_path)
+        if emit:
+            emit({'event': 'log', 'level': 'info', 'message': f'已原子备份 PakManifest.json（版本 {last_manifest_version or "未知"}）：{backup_path}'})
     # 重新扫描获取准确待删路径列表
     scan = analyze_project(root, str(rel_dir), cancel_event=cancel_event)
     cat_map = {c.id: c for c in scan.categories}
     rel_inside_root = is_subpath(rel_dir, root) and normalize_path_key(rel_dir) != normalize_path_key(root)
     exclude_release_key = normalize_path_key(rel_dir) if (rel_inside_root and CAT_RELEASE not in categories) else ''
+    manifest_exclude_key = normalize_path_key(manifest_file) if (CAT_RELEASE in categories and preserve_pak_manifest and manifest_file.is_file()) else ''
 
     # 删除顺序：先删普通目录，最后删 .svn，保证中途出错时仍尽量保留 .svn
     delete_order = [CAT_SAVED, CAT_RELEASE, CAT_PROJECT_CONTENT, CAT_SVN_META]
@@ -312,7 +355,7 @@ def run_slim_execute(
             p = Path(raw_p)
             freed = safe_remove_path(
                 p,
-                exclude_key=exclude_release_key if cat_id in (CAT_SAVED, CAT_PROJECT_CONTENT) else '',
+                exclude_key=(manifest_exclude_key if cat_id == CAT_RELEASE else exclude_release_key if cat_id in (CAT_SAVED, CAT_PROJECT_CONTENT) else ''),
                 cancel_event=cancel_event,
             )
             total_freed += freed
@@ -335,6 +378,8 @@ def run_slim_execute(
             last_slim_at=_now_beijing_str(),
             last_deleted_categories=categories,
             last_freed_bytes=total_freed,
+            manifest_backup_path=manifest_backup_path,
+            last_manifest_version=last_manifest_version,
         )
     )
 
@@ -395,4 +440,17 @@ def run_slim_restore(
             cancel_event=cancel_event,
         )
 
-    return {'ok': True, **result, 'records': [r.to_dict() for r in store.records]}
+
+    manifest_restored = False
+    manifest_restore_message = ''
+    if record is not None and rel_dir is not None:
+        backup = Path(record.manifest_backup_path) if record.manifest_backup_path else None
+        target = rel_dir / 'PakManifest.json'
+        if backup is not None and backup.is_file() and not target.exists():
+            _atomic_copy(backup, target)
+            manifest_restored = True
+            manifest_restore_message = f'已从备份恢复 PakManifest.json（版本 {record.last_manifest_version or '未知'}）：{target}'
+            if emit:
+                emit({'event': 'log', 'level': 'info', 'message': manifest_restore_message})
+
+    return {'ok': True, **result, 'manifest_restored': manifest_restored, 'manifest_restore_message': manifest_restore_message, 'records': [r.to_dict() for r in store.records]}

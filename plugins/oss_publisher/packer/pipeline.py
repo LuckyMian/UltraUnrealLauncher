@@ -267,9 +267,9 @@ def _artifact_paths(manifest: PakManifest) -> set[str]:
 def _physical_bytes(manifest: PakManifest, temp_root: Path, release_root: Path) -> int:
     total = 0
     for rel in _artifact_paths(manifest):
-        candidate = temp_root / rel.replace("\\", "/")
+        candidate = temp_root / rel.replace(chr(92), "/")
         if not candidate.is_file():
-            candidate = release_root / rel.replace("\\", "/")
+            candidate = release_root / rel.replace(chr(92), "/")
         if candidate.is_file():
             total += candidate.stat().st_size
     return total
@@ -461,6 +461,8 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         _emit(emit, {"event": "phase", "phase": "plan_paks", "message": "正在规划分包"})
         check_uproject_plugin_consistency(sources, requested_project)
         plan = plan_pack(requested_project, sources, previous, config)
+        if previous is not None and not plan.manifest.artifact_hashes:
+            plan.manifest.artifact_hashes = dict(previous.artifact_hashes)
         check_required_global_artifacts(cooked_dir, sources, plan.manifest)
         verify_effective_records(plan.manifest, sources)
         previous_version = previous.version if previous else None
@@ -561,14 +563,27 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             manifest.built_at = _utc()
             logical_files = [(source.rel, source.size, source.sha1) for source in sources]
             artifact_records = []
+            artifact_hashes = {}
+            previous_hashes = previous.artifact_hashes if previous is not None else {}
             for rel in sorted(_artifact_paths(manifest)):
                 candidate = temp_root / rel.replace("\\", "/")
                 if not candidate.is_file():
                     candidate = release_dir / rel.replace("\\", "/")
                 if candidate.is_file():
-                    artifact_records.append((rel, candidate.stat().st_size, _sha256_file(candidate)))
+                    size = candidate.stat().st_size
+                    sha256 = _sha256_file(candidate)
                 else:
-                    artifact_records.append((rel, 0, ""))
+                    inherited = previous_hashes.get(rel) if isinstance(previous_hashes, dict) else None
+                    valid_inherited = (isinstance(inherited, dict) and type(inherited.get("size")) is int and inherited.get("size") >= 0 and isinstance(inherited.get("sha256"), str) and len(inherited.get("sha256")) == 64 and inherited.get("sha256") == inherited.get("sha256").lower() and all(ch in "0123456789abcdef" for ch in inherited.get("sha256")))
+                    if valid_inherited:
+                        size = inherited["size"]
+                        sha256 = inherited["sha256"]
+                    else:
+                        size, sha256 = 0, ""
+                if sha256:
+                    artifact_hashes[rel] = {"size": size, "sha256": sha256}
+                artifact_records.append((rel, size, sha256))
+            manifest.artifact_hashes = artifact_hashes
             manifest.build_fingerprint = compute_build_fingerprint(
                 requested_project, config.pack_mode, config.split_size_mb,
                 plan.effective_strategy, final_artifacts=artifact_records,

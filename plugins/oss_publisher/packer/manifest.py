@@ -54,6 +54,7 @@ class PakManifest:
     previous_version: str | None = None
     built_at: str | None = None
     build_fingerprint: str | None = None
+    artifact_hashes: dict[str, dict] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         data = {
@@ -84,6 +85,7 @@ class PakManifest:
             "previous_version": self.previous_version,
             "built_at": self.built_at,
             "build_fingerprint": self.build_fingerprint,
+            "artifact_hashes": {rel: dict(value) for rel, value in sorted(self.artifact_hashes.items())},
         }
         for key, value in optional.items():
             if value is not None and value != {}:
@@ -132,6 +134,7 @@ class PakManifest:
             previous_version=data.get("previous_version"),
             built_at=data.get("built_at"),
             build_fingerprint=data.get("build_fingerprint"),
+            artifact_hashes={str(rel): dict(value) for rel, value in (data.get("artifact_hashes", {}) or {}).items() if isinstance(value, dict)},
         )
 
     @classmethod

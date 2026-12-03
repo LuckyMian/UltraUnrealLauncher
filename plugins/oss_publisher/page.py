@@ -201,7 +201,7 @@ class WorkerJob(QObject):
         self._request = json.dumps(request, ensure_ascii=False).encode('utf-8')
         self.busy = True
         self.busy_changed.emit(True)
-        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage')
+        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage', 'slim_execute', 'slim_restore', 'slim_cleanup_svn')
         self.timeout.start(timeout_ms if timeout_ms is not None else (7_200_000 if long_operation else 300_000))
         self.process.start(sys.executable, [str(self.worker_path)])
 

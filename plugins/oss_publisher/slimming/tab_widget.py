@@ -8,6 +8,7 @@ from typing import Callable
 from PySide6.QtCore import QStandardPaths, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QGroupBox,
     QHBoxLayout,
@@ -201,6 +202,9 @@ class SlimmingTab(QWidget):
         slim_layout.addWidget(self.category_table)
 
         slim_action_row = QHBoxLayout()
+        self.preserve_pak_manifest_checkbox = QCheckBox('删除 release 时保留 PakManifest.json（防止重打重置为 1.00）')
+        self.preserve_pak_manifest_checkbox.setChecked(True)
+        slim_action_row.addWidget(self.preserve_pak_manifest_checkbox)
         self.selected_summary_label = QLabel('已勾选预计释放：0 B')
         slim_action_row.addWidget(self.selected_summary_label, 1)
         self.execute_slim_btn = QPushButton('执行项目瘦身…')
@@ -419,7 +423,8 @@ class SlimmingTab(QWidget):
             return
         self._current_op = operation
         self.status_label.setText(status_text)
-        self.job.start({'operation': operation, 'params': params}, {})
+        root_dir = getattr(self.context, 'project_root', None) or Path.cwd()
+        self.job.start(operation, params, root_dir, {})
 
     def start_scan(self) -> None:
         params = self._base_params()
@@ -481,6 +486,7 @@ class SlimmingTab(QWidget):
         self._pending_slim_categories = list(categories)
         params['categories'] = categories
         params['auto_commit'] = False
+        params['preserve_pak_manifest'] = self.preserve_pak_manifest_checkbox.isChecked()
         self._start_op('slim_execute', params, '正在执行瘦身前检查与清理…')
 
     def start_restore_current(self) -> None:

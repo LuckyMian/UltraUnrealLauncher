@@ -220,7 +220,7 @@
 
 ---
 
-### 规划中 BUG 修复（bug-002）：「项目瘦身」扫描体积报错 & 删除 `release` 后 `PakManifest.json` 丢失导致重置 `1.00`
+### 已完成 BUG 修复（bug-002）：「项目瘦身」扫描体积报错 & 删除 `release` 后 `PakManifest.json` 丢失导致重置 `1.00`
 > 详细根因定位与任务拆分见 [docs/bug/bug-002.md](docs/bug/bug-002.md)。
 
 - **发现的问题**：
