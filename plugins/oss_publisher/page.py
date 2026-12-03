@@ -80,13 +80,19 @@ def configure_table(table, labels, widths):
 class PakContentsDialog(QDialog):
     """查看单个分包或分组内包含的文件列表，支持搜索与拖动列宽。"""
 
-    def __init__(self, title, summary, entries, format_bytes, parent=None):
+    def __init__(self, title, summary, entries, format_bytes, parent=None, trigger_files=None):
+        if trigger_files is None and isinstance(parent, (list, tuple)):
+            trigger_files, parent = parent, None
         super().__init__(parent)
         self.setWindowTitle(f'包内文件清单 · {title}')
         self.resize(860, 560)
         self._entries = list(entries)
         self._format_bytes = format_bytes
+        self._trigger_files = list(trigger_files or [])
+        self._trigger_paths = {str(item.get("path", "")).casefold() for item in self._trigger_files if isinstance(item, dict)}
         layout = QVBoxLayout(self)
+        if self._trigger_files:
+            summary = f"{summary}\n本次触发重建的变更文件：{len(self._trigger_files)} 个"
         info = QLabel(summary)
         info.setWordWrap(True)
         layout.addWidget(info)
@@ -96,6 +102,12 @@ class PakContentsDialog(QDialog):
         self.search.setPlaceholderText('输入路径或文件名关键词过滤…')
         self.search.textChanged.connect(self._render)
         search_bar.addWidget(self.search, 1)
+        if self._trigger_files:
+            self.changed_only = QCheckBox("仅显示本次变更文件")
+            self.changed_only.toggled.connect(self._render)
+            search_bar.addWidget(self.changed_only)
+        else:
+            self.changed_only = None
         self.count_label = QLabel()
         search_bar.addWidget(self.count_label)
         layout.addLayout(search_bar)
@@ -114,7 +126,8 @@ class PakContentsDialog(QDialog):
         query = self.search.text().strip().casefold()
         filtered = [
             item for item in self._entries
-            if not query or query in str(item.get('path', '')).casefold()
+            if (not query or query in str(item.get('path', '')).casefold())
+            and (self.changed_only is None or not self.changed_only.isChecked() or str(item.get('path', '')).casefold() in self._trigger_paths)
         ]
         self.table.setRowCount(len(filtered))
         for row, item in enumerate(filtered):
@@ -884,6 +897,8 @@ class OssPublisherPage(QWidget):
             self.fields[key].setPlaceholderText('多吉云自动获取，无需填写' if dogecloud else '')
         self.fields['bucket'].setEnabled(not local)
         self.fields['bucket'].setPlaceholderText('多吉云标准型空间名称' if dogecloud else '')
+        self.fields['cdn_base_url'].setPlaceholderText(
+            '如 http://unpak.iyunwu.cn（填写后发布自动刷新 latest.json 缓存）' if dogecloud else '')
         self.fields['local_store_dir'].setEnabled(local)
         for key, edit in self.credential_fields.items():
             active = key in names
@@ -910,7 +925,7 @@ class OssPublisherPage(QWidget):
 
     def params(self):
         values = {key: edit.text().strip() for key, edit in self.fields.items()}
-        params = {key: values[key] for key in ('release_dir', 'project_name', 'version', 'release_notes', 'endpoint', 'region', 'bucket', 'prefix', 'latest_cache_control')}
+        params = {key: values[key] for key in ('release_dir', 'project_name', 'version', 'release_notes', 'endpoint', 'region', 'bucket', 'prefix', 'cdn_base_url', 'latest_cache_control')}
         if not params['prefix']:
             params['prefix'] = params['project_name']
         if not params['project_name']:
@@ -1015,11 +1030,27 @@ class OssPublisherPage(QWidget):
         safe = json.dumps(event, ensure_ascii=False)
         kind = event.get('event')
         if kind == 'progress':
-            total = event.get('bytes_total') or event.get('total', 0)
-            done = event.get('bytes_done') if event.get('bytes_total') else event.get('completed', 0)
-            if total:
-                self.progress.setValue(min(100, int((done or 0) * 100 / total)))
-            self.context.show_status(redact_text(str(event.get('current_item', event.get('phase', ''))), secrets))
+            phase = event.get('phase')
+            if phase == 'hash_diff':
+                bytes_total = int(event.get('bytes_total') or 0)
+                bytes_done = int(event.get('bytes_done') or 0)
+                total = int(event.get('total') or 0)
+                completed = int(event.get('completed') or 0)
+                percent = (bytes_done * 100 / bytes_total) if bytes_total else (completed * 100 / total if total else 0)
+                self.progress.setValue(min(100, max(0, int(percent))))
+                current = redact_text(str(event.get('current_item', '')), secrets)
+                status = f'正在校验文件哈希：{completed} / {total}'
+                if bytes_total:
+                    status += f'（{self._format_bytes(bytes_done)} / {self._format_bytes(bytes_total)}）'
+                if current:
+                    status += f' · {current}'
+                self.context.show_status(status)
+            else:
+                total = event.get('bytes_total') or event.get('total', 0)
+                done = event.get('bytes_done') if event.get('bytes_total') else event.get('completed', 0)
+                if total:
+                    self.progress.setValue(min(100, int((done or 0) * 100 / total)))
+                self.context.show_status(redact_text(str(event.get('current_item', event.get('phase', ''))), secrets))
             return
         self._log_buffer.append(safe)
         if len(self._log_buffer) > 1000:
@@ -1057,20 +1088,22 @@ class OssPublisherPage(QWidget):
                 packed = data.get('pack', data) if isinstance(data, dict) else {}
                 version = packed.get('version', '')
                 self.render_pack_result(packed)
+                change = packed.get('change_summary') or {}
+                change_text = (
+                    f"新增 {packed.get('added_count', 0)} / 修改 {packed.get('modified_count', 0)} / 删除 {packed.get('deleted_count', 0)}"
+                    f"（过滤伪变更 {change.get('pseudo_changed_count', 0)} 个），实际变更 {self._format_bytes(change.get('changed_bytes', 0))}"
+                )
                 if packed.get('dry_run'):
                     ver_text = f'（预计版本 {version}）' if version else ''
                     strategy = packed.get('effective_strategy', packed.get('requested_strategy', ''))
                     pak_count = int(packed.get('pak_count', 0) or 0)
-                    self.notice.setText(f'打包预览完成（未写盘）{ver_text}：策略 {strategy or "未知"}，共 {pak_count} 个分包；双击表格行可查看包内文件')
+                    self.notice.setText(f'打包预览完成（未写盘）{ver_text}：策略 {strategy or "未知"}，{change_text}，预计重建分包 {len(packed.get("rebuilt_ids", []) or [])} 个；双击表格行可查看包内文件')
                     self.refresh_bloat_status()
                     return
                 strategy = packed.get('effective_strategy', packed.get('requested_strategy', ''))
                 rebuilt = len(packed.get('rebuilt_ids', []) or [])
                 ver_text = f'，版本 {version}' if version else ''
-                summary = (
-                    f'打包完成：生效策略 {strategy or "未知"}{ver_text}，重建分包 {rebuilt} 个，'
-                    f'新增 {packed.get("added_count", 0)} / 修改 {packed.get("modified_count", 0)} / 删除 {packed.get("deleted_count", 0)}'
-                )
+                summary = f'打包完成：生效策略 {strategy or "未知"}{ver_text}，重建分包 {rebuilt} 个，{change_text}'
                 warnings = packed.get('warnings') or []
                 if warnings:
                     summary += f'；提示：{warnings[0]}'
@@ -1106,10 +1139,21 @@ class OssPublisherPage(QWidget):
                 staged_dir = data.get('staged_dir', '') if isinstance(data, dict) else ''
                 duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
                 self.notice.setText(f'运行时构建完成：{config}，输出 {staged_dir}，耗时 {duration:.3f}s')
+            if operation in ('publish', 'pack_and_publish'):
+                publish_data = data if operation == 'publish' else data.get('publish', {}) if isinstance(data, dict) else {}
+                if isinstance(publish_data, dict) and publish_data.get('cdn_refresh_status') == 'failed':
+                    self.notice.setText('发布已完成，但 CDN 缓存刷新失败，请查看日志或手动刷新')
 
     def _completed(self, ok):
+        last_result = self.job.last_result or {}
+        result_data = last_result.get('data', {}) if isinstance(last_result, dict) else {}
+        operation = last_result.get('operation') if isinstance(last_result, dict) else None
+        publish_data = result_data if operation == 'publish' else result_data.get('publish', {}) if operation == 'pack_and_publish' and isinstance(result_data, dict) else {}
+        cdn_refresh_failed = isinstance(publish_data, dict) and publish_data.get('cdn_refresh_status') == 'failed'
         if not ok:
             self.notice.setText(self._last_error or '任务已停止或失败，详情见日志，可修正后重试。')
+        elif cdn_refresh_failed:
+            self.notice.setText('发布已完成，但 CDN 缓存刷新失败，请查看日志或手动刷新')
         elif not self.job.last_result or self.job.last_result.get('operation') not in ('pack', 'pack_and_publish', 'build_editor', 'cook', 'stage'):
             self.notice.setText('任务完成')
         if ok:
@@ -1221,6 +1265,7 @@ class OssPublisherPage(QWidget):
                 'files': files,
                 'total_bytes': total_bytes,
                 'status': status,
+                'trigger_files': list(pak.get('trigger_files') or []),
             })
             values = [pak_id, kind, str(file_count), self._format_bytes(total_bytes), status]
             for column, value in enumerate(values):
@@ -1308,7 +1353,7 @@ class OssPublisherPage(QWidget):
         summary = ' | '.join(summary_parts)
         if artifacts:
             summary += '\n产物文件：' + '、'.join(artifacts[:6]) + (f' 等 {len(artifacts)} 个' if len(artifacts) > 6 else '')
-        dialog = PakContentsDialog(group['id'], summary, entries, self._format_bytes, self)
+        dialog = PakContentsDialog(group['id'], summary, entries, self._format_bytes, self, group.get('trigger_files'))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.dialogs.append(dialog)
         dialog.finished.connect(lambda _result, d=dialog: self._forget_dialog(d))

@@ -14,9 +14,11 @@ from datetime import datetime, timezone
 
 from .config import PackConfig, PackError
 from .cook_index import (
+    build_file_cache,
     compute_fingerprint,
     cook_metadata_paths,
     default_cook_index_path,
+    extract_file_cache,
     load_index,
     matches,
     save_index,
@@ -155,6 +157,7 @@ class PackResult:
     built_at: str = ""
     build_fingerprint: str = ""
     paks: list[dict] = field(default_factory=list)
+    change_summary: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -168,6 +171,93 @@ def _emit(emit, event: dict) -> None:
 def _check_cancel(cancel_event) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise PackError("操作已取消", "ERR_CANCELLED")
+
+
+def _normal_rel(rel: str) -> str:
+    return str(rel).replace("\\", "/")
+
+
+def _category(rel: str) -> str:
+    path = _normal_rel(rel)
+    suffix = Path(path).suffix.lower()
+    if suffix in {".uasset", ".uexp", ".ubulk", ".uptnl"}:
+        return "blueprint_or_asset"
+    if suffix == ".umap":
+        return "map"
+    name = Path(path).name.lower()
+    if name == "assetregistry.bin":
+        return "asset_registry"
+    if any(name.startswith(prefix.lower()) for prefix in ("shaderarchive-", "globalshadercache-", "shadertypeinfo-", "shaderassetinfo-")):
+        return "shader_archive"
+    return "other"
+
+
+def _cache_lookup(cache: dict[str, tuple[int, int, str]], rel: str):
+    return cache.get(_normal_rel(rel).lower())
+
+
+def _cache_reuse_counts(metadata_sources, cached_hashes):
+    reused = 0
+    recomputed_bytes = 0
+    for source in metadata_sources:
+        cached = _cache_lookup(cached_hashes, source.rel)
+        try:
+            valid = cached is not None and int(cached[0]) == source.size and int(cached[1]) == source.mtime_ns and bool(str(cached[2]).strip())
+        except (TypeError, ValueError):
+            valid = False
+        if valid:
+            reused += 1
+        else:
+            recomputed_bytes += source.size
+    return reused, max(0, len(metadata_sources) - reused), recomputed_bytes
+
+
+def _change_summary(sources, plan, previous, hash_stats, hash_skipped):
+    added = list(plan.added)
+    modified = list(plan.modified)
+    deleted = list(plan.deleted)
+    current = {_normal_rel(source.rel).lower(): source for source in sources}
+    old = previous.effective_files() if previous is not None else {}
+    old_by_rel = {_normal_rel(key).lower(): record for key, record in old.items()}
+    changed_rows = []
+    for status, rels in (("added", added), ("modified", modified)):
+        for rel in rels:
+            source = current.get(_normal_rel(rel).lower())
+            size = int(source.size) if source is not None else 0
+            changed_rows.append({"path": _normal_rel(rel), "size": size, "status": status, "category": _category(rel)})
+    for rel in deleted:
+        record = old_by_rel.get(_normal_rel(rel).lower())
+        changed_rows.append({"path": _normal_rel(rel), "size": int(record.size) if record is not None else 0, "status": "deleted", "category": _category(rel)})
+    by_category = {name: {"count": 0, "bytes": 0} for name in ("blueprint_or_asset", "map", "asset_registry", "shader_archive", "other")}
+    for row in changed_rows:
+        if row["status"] == "deleted":
+            continue
+        category = by_category[row["category"]]
+        category["count"] += 1
+        category["bytes"] += row["size"]
+    changed_bytes = sum(row["size"] for row in changed_rows if row["status"] in {"added", "modified"})
+    pseudo = 0
+    for rel in {_normal_rel(item).lower() for item in hash_stats.get("recomputed_rels", [])}:
+        source = current.get(rel)
+        old_record = old_by_rel.get(rel)
+        if source is not None and old_record is not None and source.size == old_record.size and source.sha1 and source.sha1.lower() == old_record.sha1.lower():
+            pseudo += 1
+    hash_reused = len(sources) if hash_skipped else int(hash_stats.get("reused_count", 0))
+    hash_recomputed = 0 if hash_skipped else int(hash_stats.get("recomputed_count", 0))
+    return {
+        "hash_reused_count": hash_reused,
+        "hash_recomputed_count": hash_recomputed,
+        "hash_recomputed_bytes": 0 if hash_skipped else int(hash_stats.get("recomputed_bytes", 0)),
+        "pseudo_changed_count": pseudo,
+        "changed_files_count": len(added) + len(modified),
+        "changed_bytes": changed_bytes,
+        "by_category": by_category,
+        "top_changed_files": sorted(changed_rows, key=lambda row: (-int(row["size"]), row["path"].lower()))[:20],
+    }
+
+
+def _format_mib(value: int) -> str:
+    return f"{value / (1024 * 1024):.1f} MiB"
 
 
 def _artifact_paths(manifest: PakManifest) -> set[str]:
@@ -320,14 +410,29 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             and previous_split == int(request.split_size_mb)
             and matches(previous_index, fingerprint, previous_manifest_sha)
         )
+        hash_stats: dict = {}
+        cached_hashes = {}
+        cache_reused, cache_recomputed, cache_recomputed_bytes = 0, len(metadata_sources), sum(item.size for item in metadata_sources)
+        if not hash_skipped and not request.force_full_hash and previous_index:
+            if previous_index.get("project_name") == requested_project and previous_index.get("mode") == request.pack_mode:
+                cached_hashes = {_normal_rel(key).lower(): value for key, value in extract_file_cache(previous_index).items()}
+                cache_reused, cache_recomputed, cache_recomputed_bytes = _cache_reuse_counts(metadata_sources, cached_hashes)
         _emit(emit, {"event": "phase", "phase": "hash_diff", "hash_skipped": hash_skipped, "total": len(metadata_sources)})
+        _emit(emit, {"event": "log", "level": "INFO", "message": f"增量哈希校验：缓存复用 {cache_reused if not hash_skipped else len(metadata_sources)} 个文件，需重算 {0 if hash_skipped else cache_recomputed} 个文件（{_format_mib(0 if hash_skipped else cache_recomputed_bytes)}）"})
         if hash_skipped and previous is not None:
             old_records = previous.effective_files()
+            old_by_rel = {_normal_rel(key).lower(): record for key, record in old_records.items()}
             sources = [
-                SourceFile(item.rel, item.src, item.size, old_records.get(item.rel).sha1 if item.rel in old_records else item.sha1, item.mtime_ns)
+                SourceFile(item.rel, item.src, item.size, old_by_rel.get(_normal_rel(item.rel).lower()).sha1 if _normal_rel(item.rel).lower() in old_by_rel else item.sha1, item.mtime_ns)
                 for item in metadata_sources
             ]
+            hash_stats = {"reused_count": len(sources), "recomputed_count": 0, "recomputed_bytes": 0, "recomputed_rels": []}
         else:
+            progress_stats: dict = {}
+
+            def hash_progress(completed, total, bytes_done, bytes_total, current_rel):
+                _emit(emit, {"event": "progress", "phase": "hash_diff", "completed": completed, "total": total, "bytes_done": bytes_done, "bytes_total": bytes_total, "current_item": current_rel})
+
             sources = collect_source_files(
                 manifest_path,
                 cooked_dir,
@@ -336,7 +441,11 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                 project_root,
                 requested_project,
                 cancel_event=cancel_event,
+                cached_hashes=None if request.force_full_hash else cached_hashes,
+                on_progress=hash_progress,
+                stats=progress_stats,
             )
+            hash_stats = progress_stats
         config = PackConfig(
             pack_mode=request.pack_mode,
             strategy=request.strategy,
@@ -359,13 +468,28 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                                   effective_strategy=plan.effective_strategy,
                                   no_changes=plan.no_changes, override=request.version)
         rebuilt_set = set(plan.rebuilt_ids)
+        change_summary = _change_summary(sources, plan, previous, hash_stats, hash_skipped)
+        shader_bytes = change_summary["by_category"]["shader_archive"]["bytes"]
+        changed_bytes = change_summary["changed_bytes"]
+        if plan.effective_strategy == "compact" and len(rebuilt_set) >= 5:
+            plan.warnings.append(f"COMPACT 模式因变更文件分散波及 {len(rebuilt_set)} 个基础分包重建，日常小补丁建议优先使用 PATCH 模式")
+        if shader_bytes >= 50 * 1024 * 1024 and changed_bytes and shader_bytes * 2 >= changed_bytes:
+            plan.warnings.append(f"本次变更中着色器归档（ShaderArchive）占比较高（{_format_mib(shader_bytes)}），请确认着色器配置与上次基线一致")
+        changed_paths = {_normal_rel(rel).lower() for rel in plan.added + plan.modified}
+        added_paths = {_normal_rel(rel).lower() for rel in plan.added}
+        current_by_rel = {_normal_rel(source.rel).lower(): source for source in sources}
         pak_summaries = []
         for entry in plan.manifest.paks:
             file_rows = [
                 {"path": rel, "size": int(rec.size)}
                 for rel, rec in sorted(entry.files.items(), key=lambda pair: pair[0].lower())
             ]
-            pak_summaries.append({
+            trigger_files = [
+                {"path": rel, "size": int(current_by_rel[_normal_rel(rel).lower()].size), "status": "added" if _normal_rel(rel).lower() in added_paths else "modified"}
+                for rel in sorted(entry.files, key=str.lower)
+                if _normal_rel(rel).lower() in changed_paths and _normal_rel(rel).lower() in current_by_rel
+            ]
+            summary = {
                 "id": entry.id,
                 "role": entry.role,
                 "is_container": bool(entry.is_container),
@@ -374,7 +498,11 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                 "total_bytes": sum(item["size"] for item in file_rows),
                 "rebuilt": entry.id in rebuilt_set,
                 "files": file_rows,
-            })
+            }
+            if entry.id in rebuilt_set:
+                summary["trigger_files"] = trigger_files
+                summary["trigger_count"] = len(trigger_files)
+            pak_summaries.append(summary)
         result = PackResult(
             project_name=requested_project,
             release_dir=str(release_dir),
@@ -396,6 +524,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             version=version,
             previous_version=previous_version,
             paks=pak_summaries,
+            change_summary=change_summary,
         )
         if config.dry_run:
             return result
@@ -492,6 +621,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             split_size_mb=config.split_size_mb,
             manifest_sha1=_sha1_bytes(manifest_bytes),
             published_at=_utc(),
+            files=build_file_cache(sources),
         )
         result.artifacts_written = written
         result.artifacts_deleted = deleted_artifacts

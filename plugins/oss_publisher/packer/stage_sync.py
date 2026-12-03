@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -184,11 +185,18 @@ def sync_stage(
     return StageSyncResult(len(paths), len(need), copied, missing, removed_files, removed_dirs)
 
 
-def _sha1(path: Path) -> str:
+def _sha1(path: Path, on_chunk=None, cancel_event=None) -> str:
     digest = hashlib.sha1()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        while True:
+            _check_cancel(cancel_event)
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
             digest.update(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
+            _check_cancel(cancel_event)
     return digest.hexdigest()
 
 
@@ -202,6 +210,9 @@ def collect_source_files(
     hash_rels: Iterable[str] | None = None,
     cancel_event=None,
     strict_missing: bool = True,
+    cached_hashes: dict[str, tuple[int, int, str]] | None = None,
+    on_progress: Callable[[int, int, int, int, str], None] | None = None,
+    stats: dict | None = None,
 ) -> list[SourceFile]:
     """按清单收集文件，Cooked 优先，Stage/工程/引擎作为兜底。"""
     if manifest_path is None or cooked_root is None:
@@ -214,8 +225,13 @@ def collect_source_files(
     if not project_name:
         project_name = next((p.split("/", 1)[0] for p in paths if p.split("/", 1)[0].lower() != "engine"), "")
     wanted_hashes = None if hash_rels is None else {str(p).replace("\\", "/").lower() for p in hash_rels}
+    normalized_cache = {
+        str(rel).replace("\\", "/").lower(): value
+        for rel, value in (cached_hashes or {}).items()
+    }
     result: list[SourceFile] = []
     missing: list[str] = []
+    candidates: list[tuple[str, Path, os.stat_result]] = []
     for rel in paths:
         _check_cancel(cancel_event)
         source = _source_for(rel, cooked, stage, engine, project, project_name or "")
@@ -230,11 +246,82 @@ def collect_source_files(
         if not source.is_file():
             missing.append(rel)
             continue
+        candidates.append((rel, source, info))
+
+    reusable: dict[str, str] = {}
+    to_hash: list[tuple[str, Path, os.stat_result]] = []
+    for rel, source, info in candidates:
+        if wanted_hashes is not None and rel.lower() not in wanted_hashes:
+            continue
+        cached = normalized_cache.get(rel.replace("\\", "/").lower())
         try:
-            digest = "" if wanted_hashes is not None and rel.lower() not in wanted_hashes else _sha1(source)
+            cached_size, cached_mtime, cached_sha1 = cached if cached is not None else (None, None, "")
+            cache_valid = int(cached_size) == info.st_size and int(cached_mtime) == info.st_mtime_ns and bool(str(cached_sha1).strip())
+        except (TypeError, ValueError):
+            cache_valid = False
+        if cache_valid:
+            reusable[rel.lower()] = str(cached_sha1).strip().lower()
+        else:
+            to_hash.append((rel, source, info))
+
+    total_files = len(to_hash)
+    bytes_total = sum(int(info.st_size) for _, _, info in to_hash)
+    completed_files = 0
+    bytes_done = 0
+    last_report = 0.0
+    if stats is not None:
+        stats.clear()
+        stats.update({
+            "reused_count": len(reusable),
+            "recomputed_count": total_files,
+            "recomputed_bytes": bytes_total,
+            "total_files": total_files,
+            "bytes_total": bytes_total,
+            "recomputed_rels": [rel for rel, _, _ in to_hash],
+        })
+
+    def report(current_rel: str, *, force: bool = False) -> None:
+        nonlocal last_report
+        if on_progress is None or total_files <= 0:
+            return
+        now = time.monotonic()
+        if force or now - last_report >= 0.05:
+            on_progress(completed_files, total_files, bytes_done, bytes_total, current_rel)
+            last_report = now
+
+    if total_files > 0:
+        report(to_hash[0][0], force=True)
+    hashed: dict[str, str] = {}
+    for rel, source, info in to_hash:
+        _check_cancel(cancel_event)
+        file_bytes = 0
+
+        def on_chunk(size: int) -> None:
+            nonlocal bytes_done, file_bytes
+            file_bytes += size
+            bytes_done += size
+            report(rel)
+
+        try:
+            hashed[rel.lower()] = _sha1(source, on_chunk=on_chunk, cancel_event=cancel_event)
         except OSError:
             missing.append(rel)
             continue
+        completed_files += 1
+        bytes_done += max(0, int(info.st_size) - file_bytes)
+        report(rel, force=completed_files == total_files)
+
+    if total_files > 0:
+        completed_files = total_files
+        bytes_done = bytes_total
+        report(to_hash[-1][0], force=True)
+
+    for rel, source, info in candidates:
+        _check_cancel(cancel_event)
+        if wanted_hashes is not None and rel.lower() not in wanted_hashes:
+            digest = ""
+        else:
+            digest = reusable.get(rel.lower()) or hashed.get(rel.lower(), "")
         result.append(SourceFile(rel, source, info.st_size, digest, info.st_mtime_ns))
     missing = sorted(set(missing), key=str.lower)
     if strict_missing and missing:
