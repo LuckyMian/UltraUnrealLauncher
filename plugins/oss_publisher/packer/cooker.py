@@ -14,12 +14,13 @@ import time
 from .config import PackError
 
 _COOK_PROGRESS = re.compile(r"Cooked packages\s+(\d+)\s+Packages Remain\s+(\d+)", re.IGNORECASE)
-VALID_SHADER_FORMATS = ("SM6", "SM5")
+_COOK_SUMMARY = re.compile(r"Packages Cooked:\s*(\d+),\s*Packages Incrementally Skipped:\s*(\d+)")
+VALID_SHADER_FORMATS = ("SM6", "SM5", "PROJECT")
 DEFAULT_SHADER_FORMATS = ("SM6",)
 
 
 def normalize_shader_formats(value) -> tuple[str, ...]:
-    """规范化 SM6/SM5 目标着色器格式，默认仅 SM6。"""
+    """规范化目标着色器格式，默认仅 SM6，PROJECT 沿用工程设置。"""
     if value is None:
         return DEFAULT_SHADER_FORMATS
     if isinstance(value, str):
@@ -27,22 +28,24 @@ def normalize_shader_formats(value) -> tuple[str, ...]:
     elif isinstance(value, (list, tuple, set)):
         raw_items = list(value)
     else:
-        raise PackError("shader_formats 必须为 SM6/SM5 列表或逗号分隔字符串", "ERR_INVALID_ARGS")
+        raise PackError("shader_formats 必须为列表或逗号分隔字符串", "ERR_INVALID_ARGS")
     normalized = set()
     for item in raw_items:
         if not isinstance(item, str):
-            raise PackError("shader_formats 仅支持 SM6 或 SM5", "ERR_INVALID_ARGS")
+            raise PackError("shader_formats 的每项必须为字符串", "ERR_INVALID_ARGS")
         upper = item.strip().upper()
         if upper not in VALID_SHADER_FORMATS:
-            raise PackError(f"不支持的着色器格式: {item}（仅支持 SM6、SM5）", "ERR_INVALID_ARGS")
+            raise PackError(f"不支持的着色器格式: {item}（仅支持 SM6、SM5、PROJECT）", "ERR_INVALID_ARGS")
         normalized.add(upper)
     if not normalized:
         raise PackError("着色器格式至少选择 SM6 或 SM5 中的一项", "ERR_INVALID_ARGS")
+    if "PROJECT" in normalized and len(normalized) > 1:
+        raise PackError("沿用工程设置时不能同时指定 SM6 或 SM5", "ERR_INVALID_ARGS")
     return tuple(fmt for fmt in VALID_SHADER_FORMATS if fmt in normalized)
 
 
 def _shader_format_cooker_args(shader_formats: tuple[str, ...], platform: str) -> list[str]:
-    if platform.casefold() not in {"win64", "windows"}:
+    if shader_formats == ("PROJECT",) or platform.casefold() not in {"win64", "windows"}:
         return []
     section = "[/Script/WindowsTargetPlatform.WindowsTargetSettings]"
     args = [
@@ -94,6 +97,10 @@ class CookResult:
     duration_sec: float = 0.0
     log_file: str = ""
     shader_formats: list[str] = field(default_factory=lambda: list(DEFAULT_SHADER_FORMATS))
+    effective_mode: str = ""
+    full_cook_reason: str = ""
+    recooked_packages: int | None = None
+    reused_packages: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -233,16 +240,22 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         command.insert(0, "sh")
     if request.pack_mode == "io":
         command.append("-iostore")
+    cooker_options = _shader_format_cooker_args(shader_formats, request.platform)
     if iterate:
         command.append("-iterate")
-    _append_additional_cooker_options(command, _shader_format_cooker_args(shader_formats, request.platform))
+    elif request.iterate is False:
+        cooker_options.insert(0, "-forcerecook")
+    _append_additional_cooker_options(command, cooker_options)
     if emit:
-        emit({"event": "log", "level": "INFO",
-              "message": f"Cook 目标着色器格式：{', '.join(shader_formats)}"})
+        shader_label = "沿用工程设置" if shader_formats == ("PROJECT",) else ", ".join(shader_formats)
+        emit({"event": "log", "level": "INFO", "message": f"Cook 目标着色器格式：{shader_label}"})
     log_path = Path(request.log_file) if request.log_file else root / "cook.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     cooked = 0
+    recooked = reused = None
+    invalidation_reason = ""
+    full_cook_reason = ""
     code = -1
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     popen_kwargs = {"cwd": str(root), "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
@@ -261,6 +274,18 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
                 log.flush()
                 if emit:
                     emit({"event": "log", "level": "INFO", "message": line})
+                if "LogCook:" in line:
+                    if iterate and "Invalidating inisettings:" in line and not invalidation_reason:
+                        invalidation_reason = line.split("Invalidating inisettings:", 1)[1].strip()
+                    if iterate and "FULL COOK:" in line and not full_cook_reason:
+                        full_cook_reason = (invalidation_reason or line.split("FULL COOK:", 1)[1].strip()
+                                            or "UE 未给出原因")
+                        if emit:
+                            emit({"event": "log", "level": "WARNING",
+                                  "message": f"UE 已转为全量 Cook：{full_cook_reason}"})
+                    summary = _COOK_SUMMARY.search(line)
+                    if summary:
+                        recooked, reused = map(int, summary.groups())
                 match = _COOK_PROGRESS.search(line)
                 if match:
                     done, remain = (int(match.group(1)), int(match.group(2)))
@@ -281,7 +306,9 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         raise PackError(f"Cook 失败，退出码 {code}", "ERR_COOK_FAILED")
     return CookResult(str(root), str(project), str(engine), str(run_uat), request.cook_config,
                       request.pack_mode, request.strategy, iterate, command, code, cooked,
-                      round(time.monotonic() - start, 3), str(log_path), list(shader_formats))
+                      round(time.monotonic() - start, 3), str(log_path), list(shader_formats),
+                      effective_mode="incremental" if iterate and not full_cook_reason else "full",
+                      full_cook_reason=full_cook_reason, recooked_packages=recooked, reused_packages=reused)
 
 
 def _resolve_staging_dirs(root: Path, build_dir: str | Path | None, platform: str) -> tuple[Path, Path]:

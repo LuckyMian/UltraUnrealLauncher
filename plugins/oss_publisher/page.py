@@ -439,12 +439,16 @@ class OssPublisherPage(QWidget):
         self.shader_sm6.setChecked(True)
         self.shader_sm5 = QCheckBox('SM5 (DX11/兼容)')
         self.shader_sm5.setChecked(False)
+        self.shader_project = QCheckBox('沿用工程设置')
+        self.shader_project.setToolTip('读取 UE 工程的目标着色器配置')
+        self.shader_project.toggled.connect(self._use_project_shader_formats)
         self.shader_sm6.toggled.connect(lambda checked: self._ensure_shader_format(self.shader_sm6, checked))
         self.shader_sm5.toggled.connect(lambda checked: self._ensure_shader_format(self.shader_sm5, checked))
         shader_row = QHBoxLayout()
         shader_row.setContentsMargins(0, 0, 0, 0)
         shader_row.addWidget(self.shader_sm6)
         shader_row.addWidget(self.shader_sm5)
+        shader_row.addWidget(self.shader_project)
         shader_row.addStretch()
         self.split_pak_size_mb = QSpinBox()
         self.split_pak_size_mb.setRange(0, 4095)
@@ -575,19 +579,24 @@ class OssPublisherPage(QWidget):
         operations = QGridLayout()
         self.actions = {}
         operation_buttons = [
-            ('build_editor', '编译工程 (Editor)'), ('cook', 'Cook 工程'), ('stage', '构建运行时 (Build+Stage)'), ('pack_dry_run', '打包预览 (Dry-Run)'),
+            ('build_editor', '编译工程 (Editor)'), ('cook_full', '全量 Cook'), ('cook_incremental', '增量 Cook'), ('stage', '构建运行时 (Build+Stage)'), ('pack_dry_run', '打包预览 (Dry-Run)'),
             ('pack', '仅本地打包'), ('pack_and_publish', '打包并发布'), ('scan', '预检扫描'), ('diff', '双版本 Diff'),
             ('dry_run', '试运行 (Dry-Run)'), ('publish', '开始发布'), ('verify', '远端校验 (Verify)'),
         ]
         for index, (key, text) in enumerate(operation_buttons):
             button = QPushButton(text)
             button.clicked.connect(lambda checked=False, op=key: self.run_operation(op))
+            if key == 'cook_full':
+                button.setToolTip('强制重新 Cook 工程资产')
+            elif key == 'cook_incremental':
+                button.setToolTip('复用 UE 判定有效的 Cooked 文件，失效时由 UE 转为全量')
             self.actions[key] = button
             operations.addWidget(button, index // 4, index % 4)
         self.cancel_button = QPushButton('取消任务')
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.job.cancel)
-        operations.addWidget(self.cancel_button, 2, 3)
+        cancel_index = len(operation_buttons)
+        operations.addWidget(self.cancel_button, cancel_index // 4, cancel_index % 4)
         layout.addLayout(operations)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -799,8 +808,7 @@ class OssPublisherPage(QWidget):
         from .packer.versioning import compute_version
         expected = compute_version(current, strategy=strategy)
         current_label = current or '首次'
-        cook = '全量 Cook' if strategy == 'full' else '增量 Cook (-iterate)'
-        self.version_preview_label.setText(f'当前版本: {current_label} → 预计版本: {expected} | Cook: {cook}')
+        self.version_preview_label.setText(f'当前版本: {current_label} → 预计版本: {expected}')
 
     def _edit(self, name):
         edit = QLineEdit()
@@ -828,7 +836,13 @@ class OssPublisherPage(QWidget):
             checkbox.blockSignals(False)
             self.notice.setText('着色器格式至少需要保留 SM6 或 SM5 中的一项。')
 
+    def _use_project_shader_formats(self, checked):
+        self.shader_sm6.setEnabled(not checked)
+        self.shader_sm5.setEnabled(not checked)
+
     def _selected_shader_formats(self):
+        if self.shader_project.isChecked():
+            return ['PROJECT']
         formats = []
         if self.shader_sm6.isChecked():
             formats.append('SM6')
@@ -838,6 +852,7 @@ class OssPublisherPage(QWidget):
 
     def _apply_shader_formats(self, formats):
         normalized = {str(item).strip().upper() for item in (formats or []) if str(item).strip()}
+        self.shader_project.setChecked(normalized == {'PROJECT'})
         if not normalized.intersection({'SM6', 'SM5'}):
             normalized = {'SM6'}
         self.shader_sm6.blockSignals(True)
@@ -851,10 +866,11 @@ class OssPublisherPage(QWidget):
         enabled = True
         for key in ('project_root', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak_path', 'io_compression_format'):
             self.fields[key].setEnabled(enabled)
-        for widget in (self.pack_mode, self.cook_config, self.shader_sm6, self.shader_sm5, self.msvc_version,
+        for widget in (self.pack_mode, self.cook_config, self.shader_project, self.msvc_version,
                        self.split_pak_size_mb, self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
                        self.allow_shadowed_deletes):
             widget.setEnabled(enabled)
+        self._use_project_shader_formats(self.shader_project.isChecked())
         self.compact_button.setEnabled(self.compact_button.isVisible())
 
     def _storage_mode(self, *_):
@@ -942,7 +958,8 @@ class OssPublisherPage(QWidget):
             params = self.params()
             if operation in ('scan', 'dry_run', 'publish', 'pack_and_publish') and not params.get('release_dir'):
                 raise ValueError('请填写 Release 目录')
-            if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'build_editor', 'cook', 'stage') and not params.get('project_root'):
+            if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'build_editor', 'cook', 'stage',
+                             'cook_full', 'cook_incremental') and not params.get('project_root'):
                 raise ValueError('请填写 UE 工程根目录')
             if operation == 'pack_and_publish' and not self.local_mode.isChecked():
                 if params['storage_provider'] == 'dogecloud':
@@ -964,6 +981,9 @@ class OssPublisherPage(QWidget):
                 worker_operation = 'pack'
             elif operation in ('pack', 'pack_and_publish'):
                 params['dry_run'] = False
+            elif operation in ('cook_full', 'cook_incremental'):
+                worker_operation = 'cook'
+                params['iterate'] = operation == 'cook_incremental'
             self.job.start(worker_operation, params, self.context.project_root, self.credentials())
         except (ValueError, OSError, RuntimeError) as exc:
             self._event({'event': 'error', 'message': str(exc), 'code': 'ERR_INVALID_ARGS'})
@@ -1064,12 +1084,23 @@ class OssPublisherPage(QWidget):
                 toolchain_text = f' · {compiler} {msvc}'.strip() if (compiler or msvc) else ''
                 self.notice.setText(f'工程编译完成：{target_name} (Win64 Development{toolchain_text})，耗时 {duration:.3f}s')
             if operation == 'cook':
+                self.notice.setToolTip('')
                 config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
                 iterate = bool(data.get('iterate')) if isinstance(data, dict) else False
                 formats = data.get('shader_formats') if isinstance(data, dict) else None
-                fmt_text = f'，着色器 {"/".join(formats)}' if formats else ''
+                fmt_text = ''
+                if formats:
+                    shader_label = '沿用工程设置' if formats == ['PROJECT'] else '/'.join(formats)
+                    fmt_text = f'，着色器 {shader_label}'
                 duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
-                self.notice.setText(f'Cook 完成：{config}，{"增量 (-iterate)" if iterate else "全量"}{fmt_text}，耗时 {duration:.3f}s')
+                fallback = iterate and data.get('effective_mode') == 'full'
+                mode = 'UE 已转为全量' if fallback else ('增量' if iterate else '全量')
+                count_text = ''
+                if isinstance(data, dict) and data.get('recooked_packages') is not None:
+                    count_text = f'，重 Cook {data["recooked_packages"]} 个资产包，复用 {data["reused_packages"]} 个'
+                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{fmt_text}，耗时 {duration:.3f}s')
+                if fallback and data.get('full_cook_reason'):
+                    self.notice.setToolTip(data['full_cook_reason'])
             if operation == 'stage':
                 config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
                 staged_dir = data.get('staged_dir', '') if isinstance(data, dict) else ''

@@ -8,6 +8,8 @@ import tempfile
 from PySide6.QtCore import QStandardPaths
 
 from .core.contract import load_json
+from .packer.config import PackError
+from .packer.cooker import normalize_shader_formats
 
 PRESET_FIELDS = frozenset({
     'id', 'preset_name', 'project_name', 'release_dir', 'storage_provider', 'endpoint', 'region', 'bucket',
@@ -87,12 +89,12 @@ class ConfigStore:
                     if type(value) is not str or value not in {'Shipping', 'Development'}:
                         raise ValueError('cook_config 必须为 Shipping 或 Development')
                 elif key == 'shader_formats':
-                    if type(value) is not list or not value or any(type(x) is not str for x in value):
-                        raise ValueError('shader_formats 必须为非空字符串数组（SM6 / SM5）')
-                    normalized = {x.strip().upper() for x in value}
-                    if not normalized.issubset({'SM6', 'SM5'}):
-                        raise ValueError('shader_formats 仅支持 SM6 和 SM5')
-                    item[key] = [fmt for fmt in ('SM6', 'SM5') if fmt in normalized]
+                    if type(value) is not list:
+                        raise ValueError('shader_formats 必须为非空字符串数组')
+                    try:
+                        item[key] = list(normalize_shader_formats(value))
+                    except PackError as exc:
+                        raise ValueError(str(exc)) from exc
                 elif not isinstance(value, str):
                     raise ValueError('预设字段类型无效')
             item.pop('enable_local_pack', None)

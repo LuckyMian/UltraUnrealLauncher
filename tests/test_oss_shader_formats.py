@@ -71,6 +71,9 @@ class ShaderFormatsTests(unittest.TestCase):
         self.assertEqual(normalize_shader_formats(["sm6"]), ("SM6",))
         self.assertEqual(normalize_shader_formats(["sm5", "SM6", "sm5"]), ("SM6", "SM5"))
         self.assertEqual(normalize_shader_formats("SM5"), ("SM5",))
+        self.assertEqual(normalize_shader_formats("project"), ("PROJECT",))
+        with self.assertRaises(PackError):
+            normalize_shader_formats("PROJECT,SM5")
         with self.assertRaises(PackError):
             normalize_shader_formats([])
         with self.assertRaises(PackError):
@@ -110,6 +113,41 @@ class ShaderFormatsTests(unittest.TestCase):
 
             self.assertFalse(any(arg.startswith("-AdditionalCookerOptions=") for arg in captured[3]))
             self.assertTrue(res_skip.skip_cook)
+
+    def test_cook_explicit_modes_and_actual_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, engine = self._make_fake_env(Path(tmp))
+            reason = "D3D12TargetedShaderFormats. Mismatched num array elements 1 != 3."
+            fallback = [
+                f"LogCook: Display: Invalidating inisettings: {reason}\n",
+                "LogCook: Display: FULL COOK: global settings have changed.\n",
+                "LogCook: Display: Packages Cooked: 4, Packages Incrementally Skipped: 0\n",
+            ]
+            reused = ["LogCook: Display: Packages Cooked: 0, Packages Incrementally Skipped: 4\n"]
+            cases = [
+                ("patch", False, ["SM6"], [], "full", None, None, ""),
+                ("full", True, ["PROJECT"], reused, "incremental", 0, 4, ""),
+                ("patch", True, ["PROJECT"], fallback, "full", 4, 0, reason),
+                ("full", None, ["PROJECT"], [], "full", None, None, ""),
+                ("compact", None, ["PROJECT"], reused, "incremental", 0, 4, ""),
+            ]
+            for strategy, iterate, formats, lines, mode, cooked, skipped, fallback_reason in cases:
+                with self.subTest(strategy=strategy, iterate=iterate, fallback=bool(fallback_reason)):
+                    with mock.patch("plugins.oss_publisher.packer.cooker.subprocess.Popen",
+                                    return_value=_FakeProcess(lines)):
+                        result = run_cook(CookRequest(project, engine, strategy=strategy,
+                                                      iterate=iterate, shader_formats=formats))
+                    options = [arg.split("=", 1)[1] for arg in result.command
+                               if arg.startswith("-AdditionalCookerOptions=")]
+                    self.assertEqual(len(options), int(iterate is False))
+                    if options:
+                        self.assertIn("-forcerecook", options[0].split())
+                        self.assertIn("+D3D12TargetedShaderFormats=PCD3D_SM6", options[0])
+                    self.assertEqual("-iterate" in result.command,
+                                     iterate if iterate is not None else strategy != "full")
+                    self.assertEqual(result.effective_mode, mode)
+                    self.assertEqual(result.full_cook_reason, fallback_reason)
+                    self.assertEqual((result.recooked_packages, result.reused_packages), (cooked, skipped))
 
     def test_config_store_and_cli_and_worker_params(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,6 +213,34 @@ class ShaderFormatsTests(unittest.TestCase):
                     page._select_preset(idx)
                     self.assertFalse(page.shader_sm6.isChecked())
                     self.assertTrue(page.shader_sm5.isChecked())
+
+                    page.shader_project.setChecked(True)
+                    self.assertFalse(page.shader_sm5.isEnabled())
+                    self.assertEqual(page.params()["shader_formats"], ["PROJECT"])
+                    page.save_preset()
+                    page._select_preset(0)
+                    self.assertFalse(page.shader_project.isChecked())
+                    page._select_preset(page.presets.findData(saved_id))
+                    self.assertTrue(page.shader_project.isChecked())
+                    self.assertEqual(page.params()["shader_formats"], ["PROJECT"])
+
+                    with mock.patch.object(page.job, "start") as start:
+                        for strategy, action, iterate in [("full", "cook_incremental", True),
+                                                          ("patch", "cook_full", False)]:
+                            page.pack_strategy.setCurrentIndex(page.pack_strategy.findData(strategy))
+                            page.actions[action].click()
+                            operation, params, *_ = start.call_args.args
+                            self.assertEqual(operation, "cook")
+                            self.assertEqual(params["strategy"], strategy)
+                            self.assertIs(params["iterate"], iterate)
+
+                    page._event({"event": "result", "ok": True, "operation": "cook", "data": {
+                        "iterate": True, "effective_mode": "full", "full_cook_reason": "配置已变化",
+                        "recooked_packages": 4, "reused_packages": 0, "shader_formats": ["PROJECT"],
+                    }})
+                    self.assertIn("UE 已转为全量", page.notice.text())
+                    self.assertIn("重 Cook 4 个资产包，复用 0 个", page.notice.text())
+                    self.assertEqual(page.notice.toolTip(), "配置已变化")
                 finally:
                     page.shutdown()
 
