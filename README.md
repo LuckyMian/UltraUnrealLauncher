@@ -30,7 +30,7 @@ teamai pull
 teamai list skills
 ```
 
-确认技能列表包含 `conda-python-env-skill`（conda 环境配置、重建和排错）及 `ultra-unreal-launcher-dev`（本项目的插件开发与验证）。Codex 用户同步后可新开会话加载这些技能。
+确认技能列表包含 `conda-python-env-skill`（conda 环境配置、重建和排错）。Codex 用户同步后可新开会话加载这些技能。
 
 ### 2. 获取项目并创建环境
 
