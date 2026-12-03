@@ -135,6 +135,9 @@ def _normal_params(params):
             raise ValueError('shader_formats 必须是字符串数组或逗号分隔字符串')
     values.setdefault('prefix', os.environ.get('OSS_PREFIX', ''))
     values.setdefault('latest_cache_control', os.environ.get('OSS_LATEST_CACHE_CONTROL', c.CACHE_CONTROL_LATEST_DEFAULT))
+    values.setdefault('cdn_base_url', os.environ.get('DOGECLOUD_CDN_BASE_URL') or os.environ.get('OSS_CDN_BASE_URL', ''))
+    if type(values.get('cdn_base_url')) is not str:
+        raise ValueError('cdn_base_url 必须是字符串')
     return values
 
 

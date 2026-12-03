@@ -7,9 +7,11 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 
 from . import contract as c
 from .options import ScanOptions, ScanValidationError, check_cancel
@@ -48,6 +50,7 @@ class PublishConfig:
     exclude_globs: list[str] = field(default_factory=list)
     preserved_user_dirs: list[str] = field(default_factory=list)
     created_at: str = ''
+    cdn_base_url: str = ''
 
 
 @dataclass
@@ -62,6 +65,10 @@ class PublishResult:
     manifest_sha256: str
     manifest_size: int
     changed_pak_ids: list[str]
+    cdn_refresh_status: str = 'skipped'
+    cdn_refresh_urls: list[str] = field(default_factory=list)
+    cdn_refresh_task_id: str | int | None = None
+    cdn_refresh_error: str = ''
 
     def to_dict(self):
         return asdict(self)
@@ -92,6 +99,32 @@ def retry_call(fn, config, cancel_event=None, abort_event=None, on_event=None):
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
 
+def parse_cdn_base_urls(value: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, str):
+        raise ValueError('cdn_base_url 必须是字符串')
+    raw_urls = [item for item in re.split(r'[,;\s]+', value.strip()) if item]
+    clean_urls = []
+    seen = set()
+    for raw_url in raw_urls:
+        url = raw_url.rstrip('/')
+        if any(ch in url for ch in '?#\r\n'):
+            raise ValueError('cdn_base_url 必须是不含查询参数或片段的 HTTP 或 HTTPS 地址')
+        parts = urlsplit(url)
+        try:
+            valid = parts.scheme in ('http', 'https') and bool(parts.netloc) and bool(parts.hostname)
+            parts.port
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError('cdn_base_url 必须是合法的 HTTP 或 HTTPS 地址')
+        if url not in seen:
+            seen.add(url)
+            clean_urls.append(url)
+    return clean_urls
+
+
 def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, cancel_event=None) -> PublishResult:
     def event(kind, **values):
         if on_event:
@@ -105,6 +138,7 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
         raise ValueError('发布开关必须是布尔值')
     if not config.latest_cache_control or any(ch in config.latest_cache_control for ch in '\r\n'):
         raise ValueError('latest 缓存头无效')
+    cdn_base_urls = parse_cdn_base_urls(config.cdn_base_url)
     root = Path(config.release_dir).absolute()
     if isinstance(store, FSStore) and store.root.is_relative_to(root.resolve()):
         raise ValueError('本地对象存储必须放在 Release 目录之外')
@@ -240,4 +274,27 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
         call(lambda: store.put_bytes(actual(latest_key), latest_bytes,
             PutOptions(c.CONTENT_TYPE_JSON, config.latest_cache_control, len(latest_bytes))))
         result.latest_updated = True
+        if hasattr(store, 'refresh_cdn_urls'):
+            if not cdn_base_urls:
+                event('log', level='INFO', message='未配置 CDN 下载地址，已跳过 CDN 缓存刷新')
+            else:
+                refresh_urls = [f'{base}/{actual(latest_key)}' for base in cdn_base_urls]
+                result.cdn_refresh_urls = refresh_urls
+                event('phase', phase='cdn_refresh', message='正在刷新 CDN 渠道入口缓存')
+                try:
+                    response = retry_call(lambda: store.refresh_cdn_urls(refresh_urls), config,
+                                          cancel_event, on_event=on_event)
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    result.cdn_refresh_status = 'failed'
+                    result.cdn_refresh_error = str(exc)
+                    event('log', level='WARNING', message=(
+                        '源站发布已完成，但 CDN 缓存自动刷新失败，请前往多吉云控制台手动刷新 '
+                        f'latest.json：{exc}'))
+                else:
+                    result.cdn_refresh_status = 'ok'
+                    result.cdn_refresh_task_id = response.get('task_id') if isinstance(response, dict) else None
+                    event('log', level='INFO', message=(
+                        f'CDN 缓存刷新已提交：URL={refresh_urls}，task_id={result.cdn_refresh_task_id}'))
     return result

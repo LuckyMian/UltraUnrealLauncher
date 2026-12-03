@@ -10,7 +10,7 @@ import ssl
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 from urllib.request import Request, urlopen
 
 from . import contract as c
@@ -104,14 +104,11 @@ class DogeCloudStore(ObjectStore):
             max_concurrency=2, use_threads=True, preferred_transfer_client='classic',
         )
 
-    def _fetch_token(self):
-        api_path = '/auth/tmp_token.json'
+    def _api_request(self, api_path: str, body: bytes, content_type: str, action_label: str) -> dict:
         url = self.config.api_base.rstrip('/') + api_path
-        body = json.dumps({'channel': 'OSS_FULL', 'scopes': ['*']}, separators=(',', ':')).encode('utf-8')
         signature = hmac.new(self.config.secret_key.encode('utf-8'),
                              api_path.encode('utf-8') + b'\n' + body, hashlib.sha1).hexdigest()
-        request = Request(url, data=body, method='POST',
-                          headers={'Content-Type': 'application/json'})
+        request = Request(url, data=body, method='POST', headers={'Content-Type': content_type})
         request.add_unredirected_header('Authorization', f'TOKEN {self.config.access_key}:{signature}')
         try:
             response = urlopen(request, timeout=self.config.connect_timeout, context=_ssl_context_for_url(url))
@@ -121,31 +118,83 @@ class DogeCloudStore(ObjectStore):
             limit = 1 << 20
             raw = response.read(limit + 1)
             status = response.code
+        def api_error(message, api_code=None):
+            error = OSError(message)
+            error.status_code = api_code if status == 200 and type(api_code) is int else status
+            if status == 200 and type(api_code) is int:
+                error.api_code = api_code
+            return error
+
         if len(raw) > limit:
-            raise OSError('多吉云临时凭证响应超过 1 MiB')
+            raise api_error(f'{action_label}响应超过 1 MiB（HTTP {status}）')
         try:
             result = json.loads(raw)
         except ValueError:
-            raise OSError(f'多吉云临时凭证接口返回无效 JSON（HTTP {status}）') from None
+            raise api_error(f'{action_label}接口返回无效 JSON（HTTP {status}）') from None
         if not isinstance(result, dict):
-            raise OSError(f'多吉云临时凭证接口返回无效对象（HTTP {status}）')
+            raise api_error(f'{action_label}接口返回无效对象（HTTP {status}）')
+        data = result.get('data')
+        credentials = data.get('Credentials') if isinstance(data, dict) else None
+        if isinstance(credentials, dict):
+            self._secrets.update(value for value in credentials.values()
+                                 if isinstance(value, str) and value)
+        if status != 200 or result.get('code') != 200:
+            api_code = result.get('code')
+            raise api_error(
+                f"{action_label}请求失败（HTTP {status}，API {api_code}）"
+                f"：{result.get('msg') or '请检查凭证与多吉云服务状态'}",
+                api_code,
+            )
+        return result
+
+    def _fetch_token(self):
+        body = json.dumps({'channel': 'OSS_FULL', 'scopes': ['*']}, separators=(',', ':')).encode('utf-8')
+        result = self._api_request('/auth/tmp_token.json', body, 'application/json', '多吉云临时凭证')
         data = result.get('data')
         credentials = data.get('Credentials') if isinstance(data, dict) else None
         credential_keys = ('accessKeyId', 'secretAccessKey', 'sessionToken')
         values = tuple(credentials.get(key) for key in credential_keys) if isinstance(credentials, dict) else ()
         self._secrets.update(value for value in values if isinstance(value, str) and value)
-        if status != 200 or result.get('code') != 200:
-            error = OSError(f"多吉云临时凭证请求失败（HTTP {status}，API {result.get('code')}）"
-                            f"：{result.get('msg') or '请检查凭证与多吉云服务状态'}")
-            api_code = result.get('code')
-            error.status_code = api_code if status == 200 and type(api_code) is int else status
-            raise error
         if not values or not all(isinstance(value, str) and value for value in values):
             raise OSError('多吉云临时凭证响应缺少有效凭证')
         expired_at = data.get('ExpiredAt', int(time.time()) + 3600)
         if type(expired_at) is not int:
             raise OSError('多吉云临时凭证响应的 ExpiredAt 无效')
         return values, expired_at, data.get('Buckets', [])
+
+    @staticmethod
+    def _clean_refresh_urls(urls):
+        if not isinstance(urls, (list, tuple)) or not urls:
+            raise ValueError('CDN 刷新 URL 列表不能为空')
+        clean_urls = []
+        seen = set()
+        for url in urls:
+            if not isinstance(url, str) or not url or any(ch in url for ch in '\r\n?#') or any(ch.isspace() for ch in url):
+                raise ValueError('CDN 刷新 URL 必须是合法的 HTTP 或 HTTPS 地址')
+            parts = urlsplit(url)
+            try:
+                valid = parts.scheme in ('http', 'https') and bool(parts.netloc) and bool(parts.hostname)
+                parts.port
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError('CDN 刷新 URL 必须是合法的 HTTP 或 HTTPS 地址')
+            if url not in seen:
+                seen.add(url)
+                clean_urls.append(url)
+        return clean_urls
+
+    def refresh_cdn_urls(self, urls: list[str]) -> dict:
+        clean_urls = self._clean_refresh_urls(urls)
+        body = urlencode({
+            'rtype': 'url',
+            'urls': json.dumps(clean_urls, ensure_ascii=False, separators=(',', ':')),
+        }).encode('utf-8')
+        result = self._call(self._api_request, '/cdn/refresh/add.json', body,
+                            'application/x-www-form-urlencoded', '多吉云 CDN 缓存刷新')
+        data = result.get('data')
+        return {'task_id': data.get('task_id') if isinstance(data, dict) else None,
+                'urls': list(clean_urls)}
 
     def _target(self, buckets):
         if not isinstance(buckets, list) or any(not isinstance(item, dict) for item in buckets):

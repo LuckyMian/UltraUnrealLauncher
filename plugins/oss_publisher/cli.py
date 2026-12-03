@@ -52,6 +52,7 @@ def parser():
         add_storage_arguments(command)
     publish.add_argument('--notes', dest='release_notes', default='')
     publish.add_argument('--latest-cache-control', default=argparse.SUPPRESS)
+    publish.add_argument('--cdn-base-url', default=argparse.SUPPRESS)
     for flag in ('dry-run', 'skip-latest', 'force'):
         publish.add_argument('--' + flag, action='store_true')
 
@@ -81,6 +82,7 @@ def parser():
     add_storage_arguments(combined)
     combined.add_argument('--notes', dest='release_notes', default='')
     combined.add_argument('--latest-cache-control', default=argparse.SUPPRESS)
+    combined.add_argument('--cdn-base-url', default=argparse.SUPPRESS)
     combined.add_argument('--include-readme', action='store_true')
     combined.add_argument('--skip-latest', action='store_true')
     combined.add_argument('--force', action='store_true')
