@@ -5,7 +5,7 @@ import inspect
 from pathlib import Path
 
 from . import contract as c
-from .storage import ObjectMeta, ObjectStore, check_read_size, metadata_read_limit, read_bounded
+from .storage import ObjectEntry, ObjectMeta, ObjectStore, check_read_size, metadata_read_limit, read_bounded, _validate_keys, _validate_list_prefix
 
 
 @dataclass
@@ -113,6 +113,51 @@ class OSSStore(ObjectStore):
             return read_bounded(_RedactedBody(self, result.body), limit)
         finally:
             result.body.close()
+
+    def list_objects(self, prefix):
+        prefix = _validate_list_prefix(prefix)
+        entries = []
+        token = ''
+        while True:
+            request_kwargs = {'bucket': self.config.bucket, 'prefix': prefix}
+            if token:
+                request_kwargs['continuation_token'] = token
+            request = self._oss.ListObjectsV2Request(**request_kwargs)
+            result = self._call(self._client.list_objects_v2, request)
+            for item in getattr(result, 'contents', None) or []:
+                key = getattr(item, 'key', None)
+                size = getattr(item, 'size', 0)
+                if not isinstance(key, str):
+                    raise OSError('OSS invalid next-page token in OSS object listing')
+                c.validate_relative_path(key)
+                if type(size) is not int or size < 0:
+                    raise OSError('invalid OSS object listing response')
+                entries.append(ObjectEntry(key, size))
+            truncated = bool(getattr(result, 'is_truncated', False))
+            if not truncated:
+                break
+            token = getattr(result, 'next_continuation_token', None)
+            if not isinstance(token, str) or not token:
+                raise OSError('OSS invalid OSS object listing response')
+        return sorted(entries, key=lambda item: item.key)
+
+    def delete_objects(self, keys):
+        _validate_keys(keys)
+        failed = []
+        for start in range(0, len(keys), 1000):
+            batch = keys[start:start + 1000]
+            if not batch:
+                continue
+            identifiers = [self._oss.DeleteObject(key=key) for key in batch]
+            request = self._oss.DeleteObjectsRequest(
+                bucket=self.config.bucket,
+                delete=self._oss.DeleteObjects(objects=identifiers, quiet=True),
+            )
+            result = self._call(self._client.delete_objects, request)
+            errors = getattr(result, 'errors', None) or []
+            failed_keys = {getattr(item, 'key', None) for item in errors}
+            failed.extend(key for key in batch if key in failed_keys)
+        return failed
 
     def _read_iter_bytes(self, body, limit):
         kwargs = {'block_size': 64 * 1024} if limit is not None else {}

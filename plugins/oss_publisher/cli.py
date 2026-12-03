@@ -38,18 +38,27 @@ def parser():
     selection = verify.add_mutually_exclusive_group()
     selection.add_argument('--channel')
     selection.add_argument('--version')
-    def add_storage_arguments(command):
+    def add_storage_arguments(command, include_prefix=True):
         command.add_argument('--provider', dest='storage_provider', choices=('aliyun_oss', 'dogecloud'),
                              default=argparse.SUPPRESS,
-                             help='存储服务商（默认 aliyun_oss，也可通过环境变量 STORAGE_PROVIDER 指定）')
+                             help='存储服务商（默认 dogecloud，也可通过环境变量 STORAGE_PROVIDER 指定）')
         command.add_argument('--local-store')
-        command.add_argument('--prefix', default=argparse.SUPPRESS)
+        if include_prefix:
+            command.add_argument('--prefix', default=argparse.SUPPRESS)
         command.add_argument('--concurrency', type=int, default=4)
         for name in ('endpoint', 'region', 'bucket'):
             command.add_argument('--' + name, default=argparse.SUPPRESS)
 
     for command in (publish, verify):
         add_storage_arguments(command)
+    for name in ('remote-delete', 'remote-prune'):
+        remote = commands.add_parser(name)
+        remote.add_argument('--prefix', required=True, help='project prefix')
+        confirmation = remote.add_mutually_exclusive_group()
+        confirmation.add_argument('--confirm', action='store_true', help='execute deletion')
+        confirmation.add_argument('--dry-run', action='store_true', help='preview only')
+        remote.add_argument('--batch-size', type=int, default=500)
+        add_storage_arguments(remote, include_prefix=False)
     publish.add_argument('--notes', dest='release_notes', default='')
     publish.add_argument('--latest-cache-control', default=argparse.SUPPRESS)
     publish.add_argument('--cdn-base-url', default=argparse.SUPPRESS)
@@ -119,6 +128,12 @@ def main(argv=None):
     params = vars(parser().parse_args(argv))
     operation = params.pop('operation')
     worker_operation = 'pack_and_publish' if operation == 'pack-and-publish' else operation
+    if operation == 'remote-delete':
+        worker_operation = 'remote_delete_execute' if params.pop('confirm', False) else 'remote_delete_plan'
+    elif operation == 'remote-prune':
+        worker_operation = 'remote_prune_execute' if params.pop('confirm', False) else 'remote_prune_plan'
+    if operation in ('remote-delete', 'remote-prune'):
+        params.pop('dry_run', None)
     secrets = secret_values(params)
     cancel_event = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

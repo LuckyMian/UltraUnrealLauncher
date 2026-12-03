@@ -527,8 +527,8 @@ class OssPublisherPage(QWidget):
         self.local_mode = QCheckBox('本地测试存储（FSStore，无需云端凭证）')
         storage_form.addWidget(self.local_mode, 0, 0, 1, 4)
         self.storage_provider = QComboBox()
-        self.storage_provider.addItem('阿里云 OSS', 'aliyun_oss')
         self.storage_provider.addItem('多吉云 (DogeCloud)', 'dogecloud')
+        self.storage_provider.addItem('阿里云 OSS', 'aliyun_oss')
         storage_form.addWidget(QLabel('存储服务商'), 1, 0)
         storage_form.addWidget(self.storage_provider, 1, 1, 1, 3)
         storage_fields = [('endpoint', 'OSS Endpoint'), ('region', 'Region'), ('bucket', 'Bucket'), ('prefix', '工程 Prefix'), ('cdn_base_url', 'CDN 下载地址'), ('local_store_dir', '本地存储目录'), ('latest_cache_control', '入口缓存策略')]
@@ -539,9 +539,19 @@ class OssPublisherPage(QWidget):
         self.credential_hint = QLabel()
         self.credential_hint.setWordWrap(True)
         storage_form.addWidget(self.credential_hint, 6, 0, 1, 4)
+        remote_bar = QHBoxLayout()
+        remote_bar.addWidget(QLabel('远端维护'))
+        remote_prune_button = QPushButton('远端瘦身（仅留最新版）…')
+        remote_prune_button.clicked.connect(lambda: self._open_remote_dialog('prune'))
+        remote_delete_button = QPushButton('移除远端文件…')
+        remote_delete_button.clicked.connect(lambda: self._open_remote_dialog('delete'))
+        remote_bar.addWidget(remote_prune_button)
+        remote_bar.addWidget(remote_delete_button)
+        remote_bar.addStretch(1)
+        storage_form.addLayout(remote_bar, 7, 0, 1, 4)
         labels = {'aliyun_oss': ('临时 Key ID', '临时 Secret', '临时 Token'),
                   'dogecloud': ('临时 Access Key', '临时 Secret Key')}
-        base_rows = {'aliyun_oss': 7, 'dogecloud': 9}
+        base_rows = {'aliyun_oss': 8, 'dogecloud': 10}
         for provider, names in CREDENTIAL_NAMES.items():
             for index, (key, label) in enumerate(zip(names, labels[provider])):
                 edit = QLineEdit()
@@ -553,7 +563,7 @@ class OssPublisherPage(QWidget):
                 storage_form.addWidget(edit, row, column + 1)
         storage_form.setColumnStretch(1, 1)
         storage_form.setColumnStretch(3, 1)
-        storage_form.setRowStretch(10, 1)
+        storage_form.setRowStretch(11, 1)
 
         self.slimming_tab = SlimmingTab(
             self.context,
@@ -632,6 +642,14 @@ class OssPublisherPage(QWidget):
         self.refresh_bloat_status()
         if self.config.storage_error:
             self.notice.setText('配置文件损坏，原文件已保留。请修复或移走后重新打开页面；当前仍可手动填写并操作。')
+
+    def _open_remote_dialog(self, mode):
+        from .remote_dialog import RemoteMaintenanceDialog
+        dialog = RemoteMaintenanceDialog(mode, self, self)
+        self.dialogs.append(dialog)
+        dialog.finished.connect(lambda _result: self._forget_dialog(dialog))
+        dialog.show()
+        return dialog
 
     def _project_name_from_root(self, root: str) -> str:
         path = Path(root).expanduser()
@@ -888,7 +906,7 @@ class OssPublisherPage(QWidget):
 
     def _storage_mode(self, *_):
         local = self.local_mode.isChecked()
-        provider = self.storage_provider.currentData() or 'aliyun_oss'
+        provider = self.storage_provider.currentData() or 'dogecloud'
         dogecloud = provider == 'dogecloud'
         names = CREDENTIAL_NAMES[provider]
         self.storage_provider.setEnabled(not local)
@@ -919,7 +937,7 @@ class OssPublisherPage(QWidget):
             self.force.setChecked(False)
 
     def credentials(self):
-        names = CREDENTIAL_NAMES[self.storage_provider.currentData() or 'aliyun_oss']
+        names = CREDENTIAL_NAMES[self.storage_provider.currentData() or 'dogecloud']
         values = {key: self.credential_fields[key].text() for key in names}
         return {key: value for key, value in values.items() if value}
 
@@ -932,7 +950,7 @@ class OssPublisherPage(QWidget):
             params.pop('project_name')
         params.update(channel=self.channel.currentText().strip(), concurrency=self.concurrency.value(),
                       workers=self.concurrency.value(), skip_latest=self.skip_latest.isChecked(), force=self.force.isChecked(),
-                      storage_provider=self.storage_provider.currentData() or 'aliyun_oss')
+                      storage_provider=self.storage_provider.currentData() or 'dogecloud')
         if self.local_mode.isChecked():
             if not values['local_store_dir']:
                 raise ValueError('请选择本地存储目录')
@@ -1379,7 +1397,7 @@ class OssPublisherPage(QWidget):
         self.channel.setCurrentText('stable')
         self.concurrency.setValue(4)
         self.local_mode.setChecked(False)
-        self.storage_provider.setCurrentIndex(self.storage_provider.findData('aliyun_oss'))
+        self.storage_provider.setCurrentIndex(self.storage_provider.findData('dogecloud'))
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
         self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
@@ -1405,7 +1423,7 @@ class OssPublisherPage(QWidget):
         self.channel.setCurrentText(preset.get('channel', 'stable'))
         self.concurrency.setValue(preset.get('concurrency', 4))
         self.local_mode.setChecked(bool(preset.get('local_store_dir')))
-        self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'aliyun_oss'))
+        self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
         self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
@@ -1429,7 +1447,7 @@ class OssPublisherPage(QWidget):
 
     def new_preset(self):
         self.presets.setCurrentIndex(0)
-        self.storage_provider.setCurrentIndex(self.storage_provider.findData('aliyun_oss'))
+        self.storage_provider.setCurrentIndex(self.storage_provider.findData('dogecloud'))
         self._preset_id = uuid4().hex
         project_name = self.fields['project_name'].text().strip()
         self.fields['preset_name'].setText(project_name)
@@ -1442,7 +1460,7 @@ class OssPublisherPage(QWidget):
             id=self._preset_id or uuid4().hex,
             channel=self.channel.currentText(),
             concurrency=self.concurrency.value(),
-            storage_provider=self.storage_provider.currentData() or 'aliyun_oss',
+            storage_provider=self.storage_provider.currentData() or 'dogecloud',
             pack_mode=self.pack_mode.currentData(),
             pack_strategy=self.pack_strategy.currentData(),
             cook_config=self.cook_config.currentText(),
@@ -1481,7 +1499,7 @@ class OssPublisherPage(QWidget):
             self.channel.setCurrentText(preset.get('channel', 'stable'))
             self.concurrency.setValue(preset.get('concurrency', 4))
             self.local_mode.setChecked(bool(preset.get('local_store_dir')))
-            self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'aliyun_oss'))
+            self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
             self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
             self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
             self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))

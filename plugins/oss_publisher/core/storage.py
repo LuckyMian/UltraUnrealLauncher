@@ -72,6 +72,12 @@ class PutOptions:
 
 
 @dataclass(frozen=True)
+class ObjectEntry:
+    key: str
+    size: int
+
+
+@dataclass(frozen=True)
 class ObjectMeta:
     size: int
     content_type: str = ''
@@ -91,6 +97,31 @@ class ObjectStore(ABC):
 
     @abstractmethod
     def get_bytes(self, key: str) -> bytes: ...
+
+    @abstractmethod
+    def list_objects(self, prefix: str) -> list[ObjectEntry]: ...
+
+    @abstractmethod
+    def delete_objects(self, keys: list[str]) -> list[str]: ...
+
+
+def _validate_list_prefix(prefix: str) -> str:
+    if not isinstance(prefix, str):
+        raise ValueError('object keys must be a list')
+    if not prefix:
+        return prefix
+    clean = prefix[:-1] if prefix.endswith('/') else prefix
+    c.validate_relative_path(clean)
+    if prefix.endswith('/') and prefix.endswith('//'):
+        raise ValueError('object keys must be a list')
+    return prefix
+
+
+def _validate_keys(keys: list[str]) -> None:
+    if type(keys) is not list:
+        raise ValueError('object keys must be a list')
+    for key in keys:
+        c.validate_relative_path(key)
 
 
 class MemStore(ObjectStore):
@@ -136,6 +167,27 @@ class MemStore(ObjectStore):
                 raise FileNotFoundError(key) from None
             check_read_size(len(data), metadata_read_limit(key))
             return data
+
+    def list_objects(self, prefix):
+        prefix = _validate_list_prefix(prefix)
+        with self._lock:
+            return [ObjectEntry(key, len(self.objects[key])) for key in sorted(self.objects)
+                    if key.startswith(prefix)]
+
+    def delete_objects(self, keys):
+        _validate_keys(keys)
+        failed = []
+        with self._lock:
+            for key in keys:
+                remaining = self.failures.get(key, 0)
+                if remaining:
+                    if remaining > 0:
+                        self.failures[key] -= 1
+                    failed.append(key)
+                    continue
+                self.objects.pop(key, None)
+                self.metadata.pop(key, None)
+        return failed
 
 
 class FSStore(ObjectStore):
@@ -227,3 +279,44 @@ class FSStore(ObjectStore):
     def get_bytes(self, key):
         with self._lock:
             return read_regular_file(self._path(key), metadata_read_limit(key))
+
+    def list_objects(self, prefix):
+        prefix = _validate_list_prefix(prefix)
+        with self._lock:
+            base = self.root / prefix.rstrip('/') if prefix else self.root
+            if not base.exists():
+                return []
+            entries = []
+            for path in base.rglob('*'):
+                if not path.is_file() or path.name.endswith('.meta.json'):
+                    continue
+                relative = path.relative_to(self.root).as_posix()
+                if not relative.startswith(prefix):
+                    continue
+                info = regular_file_info(path)
+                entries.append(ObjectEntry(relative, info.st_size))
+            return sorted(entries, key=lambda item: item.key)
+
+    def delete_objects(self, keys):
+        _validate_keys(keys)
+        with self._lock:
+            for key in keys:
+                path = self._path(key)
+                try:
+                    regular_file_info(path)
+                except FileNotFoundError:
+                    continue
+                path.unlink()
+                sidecar = path.with_name(path.name + '.meta.json')
+                if sidecar.exists():
+                    if sidecar.is_symlink() or is_link(sidecar.lstat()):
+                        raise ValueError('metadata sidecar must not be a link')
+                    sidecar.unlink()
+                current = path.parent
+                while current != self.root and current.is_dir():
+                    try:
+                        current.rmdir()
+                    except OSError:
+                        break
+                    current = current.parent
+        return []

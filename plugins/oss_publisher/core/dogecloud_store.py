@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlencode
 from urllib.request import Request, urlopen
 
 from . import contract as c
-from .storage import ObjectMeta, ObjectStore, check_read_size, metadata_read_limit, read_bounded
+from .storage import ObjectEntry, ObjectMeta, ObjectStore, check_read_size, metadata_read_limit, read_bounded, _validate_keys, _validate_list_prefix
 
 _COS_REGION_RE = re.compile(r'^cos\.([a-z0-9-]+)\.myqcloud\.com$')
 _OSS_REGION_RE = re.compile(r'^oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$')
@@ -319,6 +319,47 @@ class DogeCloudStore(ObjectStore):
                 body.close()
             except Exception:
                 pass
+
+    def list_objects(self, prefix):
+        prefix = _validate_list_prefix(prefix)
+        entries = []
+        token = None
+        while True:
+            kwargs = {'Prefix': prefix}
+            if token:
+                kwargs['ContinuationToken'] = token
+            result = self._s3_call('list_objects_v2', **kwargs)
+            for item in result.get('Contents') or []:
+                if not isinstance(item, dict) or not isinstance(item.get('Key'), str):
+                    raise OSError('invalid object listing response')
+                key = item['Key']
+                c.validate_relative_path(key)
+                size = item.get('Size', 0)
+                if type(size) is not int or size < 0:
+                    raise OSError('invalid object listing response')
+                entries.append(ObjectEntry(key, size))
+            if not result.get('IsTruncated'):
+                break
+            token = result.get('NextContinuationToken')
+            if not isinstance(token, str) or not token:
+                raise OSError('invalid object size in listing response')
+        return sorted(entries, key=lambda item: item.key)
+
+    def delete_objects(self, keys):
+        _validate_keys(keys)
+        failed = []
+        for start in range(0, len(keys), 1000):
+            batch = keys[start:start + 1000]
+            if not batch:
+                continue
+            result = self._s3_call('delete_objects', Delete={'Objects': [{'Key': key} for key in batch], 'Quiet': True})
+            errors = result.get('Errors') or []
+            error_keys = set()
+            for item in errors:
+                if isinstance(item, dict) and isinstance(item.get('Key'), str):
+                    error_keys.add(item['Key'])
+            failed.extend(key for key in batch if key in error_keys)
+        return failed
 
 
 class _RedactedBody:

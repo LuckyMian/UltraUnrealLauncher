@@ -20,6 +20,9 @@ from plugins.oss_publisher.core.publisher import PublishConfig, publish_release
 from plugins.oss_publisher.core.scanner import scan_dir
 from plugins.oss_publisher.core.storage import FSStore
 from plugins.oss_publisher.core.verify import verify_remote
+from plugins.oss_publisher.core.remote_ops import (
+    execute_remote_delete, execute_remote_prune, plan_remote_delete, plan_remote_prune,
+)
 from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
 from plugins.oss_publisher.packer.cooker import (
     BuildRequest, CookRequest, StageRequest, run_build_editor, run_cook, run_stage,
@@ -85,7 +88,7 @@ class EventWriter:
 def make_store(params):
     if params.get('local_store'):
         return FSStore(params['local_store'])
-    provider = params.get('storage_provider') or os.environ.get('STORAGE_PROVIDER') or 'aliyun_oss'
+    provider = params.get('storage_provider') or os.environ.get('STORAGE_PROVIDER') or 'dogecloud'
     if not isinstance(provider, str):
         raise ValueError('存储服务商必须为字符串')
     provider = provider.strip().lower()
@@ -283,6 +286,20 @@ def execute(operation, params, emit, cancel_event):
     if operation == 'verify':
         return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
             prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
+    if operation == 'remote_delete_plan':
+        return plan_remote_delete(make_store(params), params.get('project_prefix') or params.get('prefix', ''),
+                                  cancel_event=cancel_event).to_dict()
+    if operation == 'remote_delete_execute':
+        return execute_remote_delete(make_store(params), params.get('project_prefix') or params.get('prefix', ''),
+                                     batch_size=params.get('batch_size', 500), on_event=emit,
+                                     cancel_event=cancel_event).to_dict()
+    if operation == 'remote_prune_plan':
+        return plan_remote_prune(make_store(params), params.get('project_prefix') or params.get('prefix', ''),
+                                 cancel_event=cancel_event).to_dict()
+    if operation == 'remote_prune_execute':
+        return execute_remote_prune(make_store(params), params.get('project_prefix') or params.get('prefix', ''),
+                                    batch_size=params.get('batch_size', 500), on_event=emit,
+                                    cancel_event=cancel_event).to_dict()
     if operation == 'slim_scan':
         return run_slim_scan(params, emit, cancel_event)
     if operation == 'slim_check_svn':

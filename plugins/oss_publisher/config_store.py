@@ -1,4 +1,4 @@
-﻿"""Atomic non-sensitive presets. Damaged settings are retained for repair."""
+"""Atomic non-sensitive presets. Damaged settings are retained for repair."""
 import json
 import os
 from pathlib import Path
@@ -62,7 +62,7 @@ class ConfigStore:
             provider = item.get('storage_provider', '')
             if not isinstance(provider, str) or provider not in ('', 'aliyun_oss', 'dogecloud'):
                 raise ValueError('storage_provider 必须为 aliyun_oss 或 dogecloud')
-            item['storage_provider'] = provider or 'aliyun_oss'
+            item['storage_provider'] = provider or 'dogecloud'
             for key, value in item.items():
                 if key == 'concurrency':
                     if type(value) is not int or not 1 <= value <= 64:
