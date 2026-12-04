@@ -1213,6 +1213,11 @@ class OssPublisherPage(QWidget):
                 clean_text = ''
                 if isinstance(data, dict) and int(data.get('cleaned_bytes') or 0) > 0:
                     clean_text = f'，Cook 前释放 {self._format_bytes(data["cleaned_bytes"])}'
+                ufs_text = ''
+                if isinstance(data, dict) and data.get('ufs_manifest_refreshed'):
+                    ufs_added = int(data.get('ufs_manifest_added') or 0)
+                    ufs_removed = int(data.get('ufs_manifest_removed') or 0)
+                    ufs_text = f'，UFS 清单已同步（+{ufs_added}/-{ufs_removed}）'
                 after_bytes = int(data.get('cooked_bytes_after') or 0) if isinstance(data, dict) else 0
                 bloat_warn = str(data.get('cooked_bloat_warning') or '').strip() if isinstance(data, dict) else ''
                 if isinstance(data, dict) and 'cooked_bytes_after' in data:
@@ -1220,7 +1225,7 @@ class OssPublisherPage(QWidget):
                     if bloat_warn:
                         status_text += f'（⚠ {bloat_warn}）'
                     self.cooked_cache_status.setText(status_text)
-                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{clean_text}{fmt_text}，耗时 {duration:.3f}s')
+                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{clean_text}{ufs_text}{fmt_text}，耗时 {duration:.3f}s')
                 if fallback and data.get('full_cook_reason'):
                     self.notice.setToolTip(data['full_cook_reason'])
                 elif bloat_warn:

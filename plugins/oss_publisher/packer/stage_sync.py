@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +16,8 @@ from .config import PackError
 
 LogCallback = Callable[[str], None]
 _TIMESTAMP_RE = re.compile(r"^(.+?)\s+\d{4}-\d{2}-\d{2}T")
-_EXCLUDED = {".git", "saved", "metadata"}
+_EXCLUDED = {".git", ".svn", "saved", "metadata"}
+_COOKED_NON_UFS_SUFFIXES = (".tmp",)
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,15 @@ class StageSyncResult:
     missing: int
     removed_files: int
     removed_dirs: int
+
+
+@dataclass(frozen=True)
+class UfsManifestRefreshResult:
+    manifest_paths: list[str]
+    added: int
+    removed: int
+    total: int
+    updated: bool
 
 
 def _normal_rel(raw: str) -> str:
@@ -332,4 +343,246 @@ def collect_source_files(
         )
     return result
 
-__all__ = ["SourceFile", "StageSyncResult", "parse_manifest", "sync_stage", "collect_source_files"]
+
+def _is_reparse_or_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _is_unselected_shader_rel(rel: str, shader_formats: tuple[str, ...] | None) -> bool:
+    if not shader_formats or shader_formats == ("PROJECT",):
+        return False
+    selected = {str(item).strip().upper() for item in shader_formats if str(item).strip()}
+    if not selected or "PROJECT" in selected:
+        return False
+    filename = rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    is_shader_artifact = (
+        filename.startswith("globalshadercache-")
+        or filename.startswith("shaderarchive-")
+        or filename.startswith("shadertypeinfo-")
+        or filename.startswith("shaderassetinfo-")
+    )
+    if not is_shader_artifact:
+        return False
+    if "pcd3d_sm5" in filename and "SM5" not in selected:
+        return True
+    if "pcd3d_sm6" in filename and "SM6" not in selected:
+        return True
+    return False
+
+
+def _is_excluded_cooked_ufs_rel(rel: str, shader_formats: tuple[str, ...] | None = None) -> bool:
+    lower = rel.replace("\\", "/").lower()
+    if not lower or _excluded(lower) or "content/paks/" in lower:
+        return True
+    filename = lower.rsplit("/", 1)[-1]
+    if filename.endswith(_COOKED_NON_UFS_SUFFIXES):
+        return True
+    if filename.startswith("shaderassetinfo-") and filename.endswith(".assetinfo.json"):
+        return True
+    if _is_unselected_shader_rel(lower, shader_formats):
+        return True
+    return False
+
+
+def collect_cooked_ufs_rels(
+    cooked_root: str | Path,
+    *,
+    shader_formats: tuple[str, ...] | None = None,
+    cancel_event=None,
+) -> list[str]:
+    """扫描 Saved/Cooked/<Platform> 中的有效 UFS 文件相对路径，排除 Metadata 与未选着色器。"""
+    cooked = Path(cooked_root).resolve()
+    if not cooked.is_dir() or _is_reparse_or_link(cooked):
+        return []
+    rels: list[str] = []
+    seen: set[str] = set()
+    for current_root, directories, filenames in os.walk(cooked):
+        _check_cancel(cancel_event)
+        current_path = Path(current_root)
+        directories[:] = sorted(
+            (
+                name for name in directories
+                if name.lower() not in _EXCLUDED and not _is_reparse_or_link(current_path / name)
+            ),
+            key=str.lower,
+        )
+        for filename in sorted(filenames, key=str.lower):
+            _check_cancel(cancel_event)
+            file_path = current_path / filename
+            if _is_reparse_or_link(file_path):
+                continue
+            rel = _normal_rel(file_path.relative_to(cooked).as_posix())
+            if _is_excluded_cooked_ufs_rel(rel, shader_formats):
+                continue
+            key = rel.lower()
+            if key not in seen:
+                seen.add(key)
+                rels.append(rel)
+    return rels
+
+
+def _infer_shader_formats_from_rels(rels: Iterable[str]) -> tuple[str, ...] | None:
+    found: set[str] = set()
+    for rel in rels:
+        filename = rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        is_shader_artifact = (
+            filename.startswith("globalshadercache-")
+            or filename.startswith("shaderarchive-")
+        )
+        if not is_shader_artifact:
+            continue
+        if "pcd3d_sm6" in filename:
+            found.add("SM6")
+        if "pcd3d_sm5" in filename:
+            found.add("SM5")
+    if not found:
+        return None
+    return tuple(fmt for fmt in ("SM6", "SM5") if fmt in found)
+
+
+def merge_ufs_manifest_entries(
+    existing_rels: Iterable[str],
+    cooked_root: str | Path,
+    *,
+    engine_root: str | Path | None = None,
+    project_root: str | Path | None = None,
+    project_name: str | None = None,
+    shader_formats: tuple[str, ...] | None = None,
+    prune_missing: bool = True,
+    cancel_event=None,
+) -> tuple[list[str], list[str], list[str]]:
+    """将 Saved/Cooked 中新增的有效资产合并进 UFS 清单，可选移除已失效的旧条目。"""
+    cooked = Path(cooked_root).resolve()
+    engine = Path(engine_root or cooked_root).resolve()
+    project = Path(project_root or cooked_root).resolve()
+    normalized_existing: list[str] = []
+    existing_seen: set[str] = set()
+    for raw in existing_rels:
+        rel = _normal_rel(raw)
+        if not rel or _excluded(rel) or "content/paks/" in rel.lower():
+            continue
+        key = rel.lower()
+        if key not in existing_seen:
+            existing_seen.add(key)
+            normalized_existing.append(rel)
+    effective_shader_formats = (
+        shader_formats if shader_formats is not None else _infer_shader_formats_from_rels(normalized_existing)
+    )
+    cooked_rels = collect_cooked_ufs_rels(cooked, shader_formats=effective_shader_formats, cancel_event=cancel_event)
+    resolved_project = project_name or next(
+        (p.split("/", 1)[0] for p in normalized_existing + cooked_rels if p.split("/", 1)[0].lower() != "engine"),
+        "",
+    )
+    kept: list[str] = []
+    kept_keys: set[str] = set()
+    removed: list[str] = []
+    for rel in normalized_existing:
+        _check_cancel(cancel_event)
+        if prune_missing:
+            if _is_unselected_shader_rel(rel, shader_formats):
+                removed.append(rel)
+                continue
+            source = _source_for(rel, cooked, cooked, engine, project, resolved_project, include_stage=False)
+            if source is None:
+                removed.append(rel)
+                continue
+        kept.append(rel)
+        kept_keys.add(rel.lower())
+    added: list[str] = []
+    for rel in cooked_rels:
+        _check_cancel(cancel_event)
+        key = rel.lower()
+        if key not in kept_keys:
+            kept.append(rel)
+            kept_keys.add(key)
+            added.append(rel)
+    return kept, added, removed
+
+
+def refresh_ufs_manifest(
+    manifest_paths: Iterable[str | Path],
+    cooked_root: str | Path,
+    *,
+    engine_root: str | Path | None = None,
+    project_root: str | Path | None = None,
+    project_name: str | None = None,
+    shader_formats: tuple[str, ...] | None = None,
+    cancel_event=None,
+) -> UfsManifestRefreshResult:
+    """原地原子刷新已存在的 Manifest_UFSFiles_Win64.txt，保留非 Cooked 运行时文件并补齐新增 Cooked 资产。"""
+    targets: list[Path] = []
+    seen_targets: set[str] = set()
+    for raw in manifest_paths:
+        if raw is None:
+            continue
+        candidate = Path(raw).expanduser()
+        if not candidate.is_file() or _is_reparse_or_link(candidate):
+            continue
+        resolved = candidate.resolve()
+        key = str(resolved).casefold()
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append(resolved)
+    if not targets:
+        return UfsManifestRefreshResult([], 0, 0, 0, False)
+
+    primary_added = 0
+    primary_removed = 0
+    primary_total = 0
+    any_updated = False
+    for index, target in enumerate(targets):
+        _check_cancel(cancel_event)
+        existing = parse_manifest(target)
+        merged, added, removed = merge_ufs_manifest_entries(
+            existing,
+            cooked_root,
+            engine_root=engine_root,
+            project_root=project_root,
+            project_name=project_name,
+            shader_formats=shader_formats,
+            prune_missing=True,
+            cancel_event=cancel_event,
+        )
+        if index == 0:
+            primary_added = len(added)
+            primary_removed = len(removed)
+            primary_total = len(merged)
+        if added or removed:
+            content = "\n".join(merged) + ("\n" if merged else "")
+            temporary = target.with_suffix(target.suffix + ".tmp")
+            try:
+                temporary.write_text(content, encoding="utf-8", newline="\n")
+                os.replace(temporary, target)
+                any_updated = True
+            except OSError:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+    return UfsManifestRefreshResult(
+        manifest_paths=[str(path) for path in targets],
+        added=primary_added,
+        removed=primary_removed,
+        total=primary_total,
+        updated=any_updated,
+    )
+
+
+__all__ = [
+    "SourceFile",
+    "StageSyncResult",
+    "UfsManifestRefreshResult",
+    "collect_cooked_ufs_rels",
+    "collect_source_files",
+    "merge_ufs_manifest_entries",
+    "parse_manifest",
+    "refresh_ufs_manifest",
+    "sync_stage",
+]

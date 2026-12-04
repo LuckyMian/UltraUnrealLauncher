@@ -15,7 +15,7 @@ import time
 
 from .config import PackError
 from .cook_index import default_cook_index_path
-from .stage_sync import parse_manifest
+from .stage_sync import parse_manifest, refresh_ufs_manifest
 
 _COOK_PROGRESS = re.compile(r"Cooked packages\s+(\d+)\s+Packages Remain\s+(\d+)", re.IGNORECASE)
 _COOK_SUMMARY = re.compile(r"Packages Cooked:\s*(\d+),\s*Packages Incrementally Skipped:\s*(\d+)")
@@ -79,6 +79,7 @@ def _append_additional_cooker_options(command: list[str], options: list[str]) ->
 class CookRequest:
     project_root: str | Path
     engine_dir: str | Path = ""
+    build_dir: str | Path | None = None
     cook_config: str = "Shipping"
     pack_mode: str = "io"
     strategy: str = "patch"
@@ -87,6 +88,7 @@ class CookRequest:
     shader_formats: tuple[str, ...] | list[str] | str | None = None
     log_file: str | Path | None = None
     clean_cooked_before_full_cook: bool = True
+    refresh_ufs_manifest: bool = True
 
 
 @dataclass
@@ -115,6 +117,10 @@ class CookResult:
     cleaned_bytes: int = 0
     extra_platform_dirs: list[dict] = field(default_factory=list)
     cooked_bloat_warning: str = ""
+    ufs_manifest_refreshed: bool = False
+    ufs_manifest_path: str = ""
+    ufs_manifest_added: int = 0
+    ufs_manifest_removed: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -800,6 +806,51 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
             raise
     if code:
         raise PackError(f"Cook 失败，退出码 {code}", "ERR_COOK_FAILED")
+    ufs_refreshed = False
+    ufs_manifest_path = ""
+    ufs_added = 0
+    ufs_removed = 0
+    if request.refresh_ufs_manifest:
+        _, staged_dir = _resolve_staging_dirs(root, request.build_dir, request.platform)
+        platform_subdir = _platform_subdir(request.platform)
+        manifest_name = f"Manifest_UFSFiles_{request.platform}.txt"
+        candidates = [
+            staged_dir / manifest_name,
+            root / "Saved" / "StagedBuilds" / platform_subdir / manifest_name,
+        ]
+        if manifest_name.casefold() != "manifest_ufsfiles_win64.txt":
+            candidates.extend([
+                staged_dir / "Manifest_UFSFiles_Win64.txt",
+                root / "Saved" / "StagedBuilds" / platform_subdir / "Manifest_UFSFiles_Win64.txt",
+            ])
+        cooked_target_dir = root / "Saved" / "Cooked" / platform_subdir
+        refresh_res = refresh_ufs_manifest(
+            candidates,
+            cooked_target_dir,
+            engine_root=engine,
+            project_root=root,
+            project_name=project.stem,
+            shader_formats=shader_formats,
+            cancel_event=cancel_event,
+        )
+        if refresh_res.manifest_paths:
+            ufs_refreshed = refresh_res.updated
+            ufs_manifest_path = refresh_res.manifest_paths[0]
+            ufs_added = refresh_res.added
+            ufs_removed = refresh_res.removed
+            if emit:
+                if refresh_res.updated:
+                    emit({
+                        "event": "log",
+                        "level": "INFO",
+                        "message": f"[UFS 清单] 已同步刷新 {Path(ufs_manifest_path).name}：新增 {ufs_added} 项，移除 {ufs_removed} 项，当前共 {refresh_res.total} 项",
+                    })
+                else:
+                    emit({
+                        "event": "log",
+                        "level": "INFO",
+                        "message": f"[UFS 清单] {Path(ufs_manifest_path).name} 已是最新（共 {refresh_res.total} 项，无新增或移除）",
+                    })
     after_info = inspect_cooked_dir(root, request.platform, cancel_event=cancel_event)
     if emit:
         emit({
@@ -821,6 +872,10 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         cleaned_bytes=cleaned_bytes,
         extra_platform_dirs=after_info.extra_platform_dirs,
         cooked_bloat_warning=after_info.bloat_warning,
+        ufs_manifest_refreshed=ufs_refreshed,
+        ufs_manifest_path=ufs_manifest_path,
+        ufs_manifest_added=ufs_added,
+        ufs_manifest_removed=ufs_removed,
     )
 
 

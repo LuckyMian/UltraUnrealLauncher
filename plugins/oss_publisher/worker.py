@@ -263,12 +263,14 @@ def execute(operation, params, emit, cancel_event):
                 raise PackError(f'缺少参数: {name}', 'ERR_INVALID_ARGS')
         request = CookRequest(
             project_root=params['project_root'], engine_dir=params.get('engine_dir', ''),
+            build_dir=params.get('build_dir') or None,
             cook_config=params.get('cook_config', 'Shipping'), pack_mode=params.get('pack_mode', 'io'),
             strategy=params.get('strategy', 'patch'), iterate=params.get('iterate'),
             platform=params.get('platform', 'Win64'),
             shader_formats=params.get('shader_formats'),
             log_file=params.get('log_file'),
             clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
+            refresh_ufs_manifest=bool(params.get('refresh_ufs_manifest', True)),
         )
         return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'stage':

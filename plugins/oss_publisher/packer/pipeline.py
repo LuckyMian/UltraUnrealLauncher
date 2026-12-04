@@ -27,7 +27,7 @@ from .cook_index import (
 from .guards import check_required_global_artifacts, check_uproject_plugin_consistency, verify_effective_records
 from .manifest import PakManifest
 from .planner import plan_pack
-from .stage_sync import SourceFile, collect_source_files, parse_manifest, sync_stage
+from .stage_sync import SourceFile, collect_source_files, merge_ufs_manifest_entries, parse_manifest, sync_stage
 from .unrealpak import build_plan, find_unrealpak
 from .versioning import compute_build_fingerprint, compute_version
 
@@ -364,8 +364,32 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
     with tempfile.TemporaryDirectory(prefix="releasetooss-pack-") as temp_name:
         temp_root = Path(temp_name)
         stage_root = temp_root / "stage"
+        disk_manifest_path = manifest_path
         if manifest_path is None:
             manifest_path = _fallback_manifest(cooked_dir, temp_root / "Manifest_UFSFiles_Win64.txt")
+        else:
+            merged_rels, extra_added, _ = merge_ufs_manifest_entries(
+                parse_manifest(manifest_path),
+                cooked_dir,
+                engine_root=resolved_engine,
+                project_root=project_root,
+                project_name=requested_project,
+                prune_missing=False,
+                cancel_event=cancel_event,
+            )
+            if extra_added:
+                merged_manifest = temp_root / "Manifest_UFSFiles_Win64.txt"
+                merged_manifest.write_text(
+                    "\n".join(merged_rels) + ("\n" if merged_rels else ""),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                manifest_path = merged_manifest
+                _emit(emit, {
+                    "event": "log",
+                    "level": "INFO",
+                    "message": f"[UFS 清单] 检测到 Saved/Cooked 中有 {len(extra_added)} 个未登记在旧清单中的新增文件，已自动纳入本次打包/预览",
+                })
         sync_stage(
             manifest_path,
             cooked_dir,
@@ -387,7 +411,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         )
         fingerprint = compute_fingerprint(
             metadata_sources,
-            extras=stat_extras(cook_metadata_paths(cooked_dir, manifest_path)),
+            extras=stat_extras(cook_metadata_paths(cooked_dir, disk_manifest_path or manifest_path)),
         )
         previous = PakManifest.load(release_dir / "PakManifest.json") if (release_dir / "PakManifest.json").is_file() else None
         previous_index = load_index(index_path)
