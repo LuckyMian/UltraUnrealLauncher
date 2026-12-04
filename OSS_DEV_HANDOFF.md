@@ -1,7 +1,10 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
 > **致另一台开发主机 / 协作者**：
-> 本主机针对 **`plugins/oss_publisher/`（OSS 发布管理插件）** 的 **`bug-004`（反复烘焙导致 `Saved/Cooked` 目录持续累加膨胀修复）** 已完成代码实现与 68 项 OSS 单元测试、3 项插件集成测试验证，推送本次提交后当前占用即释放。
+> 本主机正在开发 **`plugins/oss_publisher/`（OSS 发布管理插件）** 的 **`bug-005`（增量 Cook 后自动刷新 UFS 清单，修复新增关卡/资产在打包预览中缺失）**。
+> - **当前阶段**：已完成根因定位与方案文档（[docs/bug/bug-005.md](docs/bug/bug-005.md)），即将进入代码实现与测试验证阶段；**请暂勿同时修改以下文件**。
+> - **预计改动范围**：`plugins/oss_publisher/packer/stage_sync.py`、`plugins/oss_publisher/packer/cooker.py`、`plugins/oss_publisher/packer/pipeline.py`、`plugins/oss_publisher/worker.py`、`plugins/oss_publisher/cli.py`、`plugins/oss_publisher/page.py`、`tests/test_oss_ufs_manifest_refresh.py`。
+> - 完成后会第一时间更新本文档状态并推送至远端。
 
 ---
 
