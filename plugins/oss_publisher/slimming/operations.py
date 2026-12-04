@@ -174,11 +174,12 @@ def run_slim_check_svn(
     report = backend.check_status(root, rel_dir, emit=emit, cancel_event=cancel_event)
 
     store = _make_store(params)
+    existing = store.get_by_project_root(root)
     if report.vcs_type == 'svn' and report.svn_url:
         project_name = str(params.get('project_name') or '').strip() or root.name
         store.upsert(
             SlimRecord(
-                id=make_record_id(root),
+                id=existing.id if existing else make_record_id(root),
                 project_name=project_name,
                 local_project_root=str(root),
                 release_dir=str(rel_dir),
@@ -188,8 +189,8 @@ def run_slim_check_svn(
                 svn_repo_root=report.repo_root,
                 release_svn_url=report.release_svn_url,
                 last_revision=report.revision,
-                manifest_backup_path=manifest_backup_path,
-                last_manifest_version=last_manifest_version,
+                manifest_backup_path=existing.manifest_backup_path if existing else '',
+                last_manifest_version=existing.last_manifest_version if existing else '',
             )
         )
 

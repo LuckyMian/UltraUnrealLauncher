@@ -178,6 +178,21 @@ def parse_svn_info_xml(xml_text: str) -> dict[str, str]:
     return result
 
 
+PLUGIN_CACHE_DIRS = frozenset({'intermediate', 'binaries', 'saved', 'deriveddatacache'})
+
+
+def classify_svn_commit_error(error_text: str) -> str:
+    """根据 svn commit / add / cleanup 错误输出归类失败原因。"""
+    text = (error_text or '').casefold()
+    if any(token in text for token in ('e170004', 'e155011', 'e160028', 'out of date')):
+        return 'out_of_date'
+    if any(token in text for token in ('e155015', 'remains in conflict', 'conflict')):
+        return 'conflict'
+    if any(token in text for token in ('e155004', 'working copy locked', "run 'svn cleanup'")):
+        return 'locked'
+    return 'commit_failed'
+
+
 def _is_core_or_release_path(full_path: Path, project_root: Path, release_dir: Path) -> tuple[bool, bool]:
     """返回 (in_release, is_relevant_for_unversioned)。"""
     in_release = is_subpath(full_path, release_dir)
@@ -190,6 +205,8 @@ def _is_core_or_release_path(full_path: Path, project_root: Path, release_dir: P
     if not rel.parts:
         return False, False
     top = rel.parts[0].casefold()
+    if top == 'plugins' and len(rel.parts) >= 3 and rel.parts[2].casefold() in PLUGIN_CACHE_DIRS:
+        return False, False
     if top in CORE_PROJECT_DIRS:
         return False, True
     if len(rel.parts) == 1 and top.endswith('.uproject'):
@@ -431,7 +448,18 @@ class SvnSlimBackend(VcsSlimBackend):
                     stream_output=True,
                 )
                 if code != 0:
-                    raise SlimError(f'提交前 svn cleanup 失败：{err.strip() or out.strip()}', 'ERR_SVN_CLEANUP')
+                    err_text = err.strip() or out.strip()
+                    reason = classify_svn_commit_error(err_text)
+                    raise SlimError(
+                        f'提交前 svn cleanup 失败：{err_text}',
+                        'ERR_SVN_CLEANUP',
+                        details={
+                            'reason': reason,
+                            'needs_update': False,
+                            'wc_root': wc,
+                            'raw_error': err_text,
+                        },
+                    )
 
         # 将未纳入版本控制的文件（特别是 release 下的新产物）先执行 svn add
         unversioned_paths = [item.full_path for item in report.dirty_items if item.status == 'unversioned']
@@ -447,7 +475,18 @@ class SvnSlimBackend(VcsSlimBackend):
                     stream_output=True,
                 )
                 if code != 0:
-                    raise SlimError(f'执行 svn add 失败：{err.strip() or out.strip()}', 'ERR_SVN_ADD')
+                    err_text = err.strip() or out.strip()
+                    reason = classify_svn_commit_error(err_text)
+                    raise SlimError(
+                        f'执行 svn add 失败：{err_text}',
+                        'ERR_SVN_ADD',
+                        details={
+                            'reason': reason,
+                            'needs_update': reason in {'out_of_date', 'conflict'},
+                            'wc_root': report.wc_root,
+                            'raw_error': err_text,
+                        },
+                    )
 
         # 按工作副本分组提交
         for wc in wc_targets:
@@ -462,7 +501,19 @@ class SvnSlimBackend(VcsSlimBackend):
                 stream_output=True,
             )
             if code != 0:
-                raise SlimError(f'执行 svn commit 失败：{err.strip() or out.strip()}', 'ERR_SVN_COMMIT')
+                err_text = err.strip() or out.strip()
+                reason = classify_svn_commit_error(err_text)
+                err_code = 'ERR_SVN_OUT_OF_DATE' if reason == 'out_of_date' else 'ERR_SVN_COMMIT'
+                raise SlimError(
+                    f'执行 svn commit 失败：{err_text}',
+                    err_code,
+                    details={
+                        'reason': reason,
+                        'needs_update': reason in {'out_of_date', 'conflict'},
+                        'wc_root': wc,
+                        'raw_error': err_text,
+                    },
+                )
 
     def cleanup_repository(
         self,

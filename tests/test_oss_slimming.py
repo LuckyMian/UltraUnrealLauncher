@@ -7,9 +7,9 @@ from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from PySide6.QtWidgets import QApplication, QHeaderView
+from PySide6.QtWidgets import QApplication, QHeaderView, QMessageBox
 
 from launcher.plugin_api import PluginContext
 from plugins.oss_publisher.page import OssPublisherPage
@@ -25,6 +25,7 @@ from plugins.oss_publisher.slimming.models import (
     SvnDirtyItem,
 )
 from plugins.oss_publisher.slimming.operations import (
+    run_slim_check_svn,
     run_slim_cleanup_svn,
     run_slim_execute,
     run_slim_restore,
@@ -33,6 +34,7 @@ from plugins.oss_publisher.slimming.store import SlimRecordStore
 from plugins.oss_publisher.slimming.tab_widget import DirtySvnCommitDialog
 from plugins.oss_publisher.slimming.vcs_backend import (
     SvnSlimBackend,
+    classify_svn_commit_error,
     parse_svn_info_xml,
     parse_svn_status_xml,
     parse_svn_version,
@@ -308,6 +310,106 @@ class OssSlimmingCoreTests(unittest.TestCase):
                 self.assertEqual(res['freed_bytes'], 3072)
                 self.assertTrue(any('cleanup' == c[0] and '--vacuum-pristines' in c for c in seen_args))
 
+    def test_classify_svn_commit_error_and_commit_dirty_out_of_date_details(self):
+        self.assertEqual(
+            classify_svn_commit_error("svn: E170004: Directory '/' is out of date"),
+            'out_of_date',
+        )
+        self.assertEqual(
+            classify_svn_commit_error('svn: E155015: Aborting commit: remains in conflict'),
+            'conflict',
+        )
+        self.assertEqual(
+            classify_svn_commit_error("svn: E155004: Working copy locked; run 'svn cleanup'"),
+            'locked',
+        )
+        self.assertEqual(classify_svn_commit_error('svn: E175002: Unexpected HTTP status 500'), 'commit_failed')
+
+        with TemporaryDirectory() as tmp:
+            proj = _make_sample_project(Path(tmp), with_svn=True)
+            report = SvnCheckReport(
+                vcs_type='svn',
+                svn_exe='svn.exe',
+                wc_root=str(proj),
+                svn_url='https://svn.example.com/repos/DemoGame/trunk',
+                clean=False,
+                dirty_items=[
+                    SvnDirtyItem(
+                        path='.',
+                        full_path=str(proj),
+                        status='modified',
+                        status_label='属性已修改',
+                        in_release=False,
+                    )
+                ],
+            )
+            backend = SvnSlimBackend('svn.exe')
+            err_msg = "svn: E170004: Commit failed (details follow):\nsvn: E170004: Directory '/' is out of date"
+            with patch('plugins.oss_publisher.slimming.vcs_backend.run_svn_command', return_value=(1, '', err_msg)):
+                with self.assertRaises(SlimError) as ctx:
+                    backend.commit_dirty(report, 'test commit')
+                self.assertEqual(ctx.exception.code, 'ERR_SVN_OUT_OF_DATE')
+                self.assertIsInstance(ctx.exception.details, dict)
+                self.assertEqual(ctx.exception.details['reason'], 'out_of_date')
+                self.assertTrue(ctx.exception.details['needs_update'])
+                self.assertEqual(ctx.exception.details['wc_root'], str(proj))
+
+    def test_parse_svn_status_ignores_unversioned_plugin_build_caches(self):
+        with TemporaryDirectory() as tmp:
+            proj = _make_sample_project(Path(tmp), with_svn=True)
+            rel_dir = proj / 'release'
+            status_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+            <status>
+              <target path="{proj}">
+                <entry path="{proj / 'Plugins' / 'MyPlugin' / 'Intermediate' / 'Build' / 'foo.obj'}">
+                  <wc-status item="unversioned" props="none"/>
+                </entry>
+                <entry path="{proj / 'Plugins' / 'MyPlugin' / 'Binaries' / 'Win64' / 'foo.dll'}">
+                  <wc-status item="unversioned" props="none"/>
+                </entry>
+                <entry path="{proj / 'Plugins' / 'MyPlugin' / 'Source' / 'NewFile.cpp'}">
+                  <wc-status item="unversioned" props="none"/>
+                </entry>
+              </target>
+            </status>"""
+            dirty, _ = parse_svn_status_xml(status_xml, proj, proj, rel_dir)
+            self.assertEqual(len(dirty), 1)
+            self.assertIn('NewFile.cpp', dirty[0].path)
+
+    def test_run_slim_check_svn_preserves_existing_manifest_metadata(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj = _make_sample_project(base, with_svn=True)
+            records_file = base / 'records.json'
+            store = SlimRecordStore(records_file)
+            store.upsert(
+                SlimRecord(
+                    id='rec_keep',
+                    project_name='DemoGame',
+                    local_project_root=str(proj),
+                    svn_url='https://svn.example.com/repos/DemoGame/trunk',
+                    manifest_backup_path=str(base / 'backup' / 'PakManifest.json'),
+                    last_manifest_version='1.05',
+                )
+            )
+            clean_report = SvnCheckReport(
+                vcs_type='svn',
+                svn_exe='svn.exe',
+                wc_root=str(proj),
+                svn_url='https://svn.example.com/repos/DemoGame/trunk',
+                repo_root='https://svn.example.com/repos/DemoGame',
+                revision='42',
+                clean=True,
+            )
+            with patch.object(SvnSlimBackend, 'check_status', return_value=clean_report):
+                res = run_slim_check_svn({'project_root': str(proj), 'records_path': str(records_file)})
+            self.assertTrue(res['ok'])
+            reloaded = SlimRecordStore(records_file).get_by_project_root(proj)
+            self.assertIsNotNone(reloaded)
+            self.assertEqual(reloaded.last_revision, '42')
+            self.assertEqual(reloaded.last_manifest_version, '1.05')
+            self.assertEqual(reloaded.manifest_backup_path, str(base / 'backup' / 'PakManifest.json'))
+
 
 class OssSlimmingGuiTests(unittest.TestCase):
     def test_oss_page_has_slimming_tab_interactive_headers_and_optional_vcs_button(self):
@@ -355,6 +457,76 @@ class OssSlimmingGuiTests(unittest.TestCase):
             QHeaderView.ResizeMode.Interactive,
         )
         self.assertTrue(bool(dlg.commit_message))
+
+    def test_commit_failure_prompts_update_and_jumps_to_vcs_checker_on_yes(self):
+        vcs_service = MagicMock()
+        ctx = PluginContext(ROOT)
+        ctx.register_service('vcs.checker', vcs_service, owner_id='vcs.manager')
+        page = OssPublisherPage(ctx)
+        self.addCleanup(page.shutdown)
+        tab = page.slimming_tab
+        tab._current_op = 'slim_execute'
+        tab._get_target_info = lambda: {
+            'project_root': 'F:/UnrealProject/BJ_JiuKeShu',
+            'release_dir': 'F:/UnrealProject/BJ_JiuKeShu/Release',
+            'project_name': 'BJ_JiuKeShu',
+            'preset_id': '',
+        }
+
+        event = {
+            'event': 'error',
+            'code': 'ERR_SVN_OUT_OF_DATE',
+            'message': "执行 svn commit 失败：svn: E170004: Directory '/' is out of date",
+            'details': {
+                'reason': 'out_of_date',
+                'needs_update': True,
+                'wc_root': 'F:/UnrealProject/BJ_JiuKeShu',
+                'raw_error': "svn: E170004: Directory '/' is out of date",
+            },
+        }
+
+        # 点击「是」→ 自动跳转到 SVN 仓库检查面板
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes) as mock_q:
+            tab._on_worker_event(event)
+            mock_q.assert_called_once()
+            self.assertIn('更新', mock_q.call_args[0][1])
+            self.assertIn('SVN 仓库检查', mock_q.call_args[0][2])
+            vcs_service.open_repo_checker.assert_called_once_with(
+                'F:/UnrealProject/BJ_JiuKeShu',
+                'BJ_JiuKeShu',
+                parent=tab,
+            )
+
+        # 点击「否」→ 不打开仓库检查面板
+        vcs_service.open_repo_checker.reset_mock()
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
+            tab._on_worker_event(event)
+            vcs_service.open_repo_checker.assert_not_called()
+
+    def test_commit_failure_without_vcs_service_falls_back_to_warning(self):
+        ctx_without_vcs = PluginContext(ROOT)
+        page = OssPublisherPage(ctx_without_vcs)
+        self.addCleanup(page.shutdown)
+        tab = page.slimming_tab
+        tab._current_op = 'slim_execute'
+
+        event = {
+            'event': 'error',
+            'code': 'ERR_SVN_COMMIT',
+            'message': '执行 svn commit 失败：svn: E170004: out of date',
+            'details': {
+                'reason': 'out_of_date',
+                'needs_update': True,
+                'wc_root': 'F:/UnrealProject/BJ_JiuKeShu',
+                'raw_error': 'svn: E170004: out of date',
+            },
+        }
+        with patch.object(QMessageBox, 'warning') as mock_warn, \
+             patch.object(QMessageBox, 'question') as mock_q:
+            tab._on_worker_event(event)
+            mock_q.assert_not_called()
+            mock_warn.assert_called_once()
+            self.assertIn('SVN Update', mock_warn.call_args[0][2])
 
 
 if __name__ == '__main__':

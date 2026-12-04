@@ -266,12 +266,12 @@ class SlimmingTab(QWidget):
             return self.context.get_service('vcs.checker')
         return None
 
-    def _open_vcs_panel(self) -> None:
+    def _open_vcs_panel(self, target_root: str | bool = '') -> None:
         service = self._get_vcs_service()
         if service is None:
             return
         info = self._get_target_info()
-        root = info.get('project_root', '').strip()
+        root = target_root.strip() if isinstance(target_root, str) and target_root.strip() else info.get('project_root', '').strip()
         if not root:
             QMessageBox.information(self, '提示', '请先在「本地打包」中配置 UE 工程根目录。')
             return
@@ -637,9 +637,57 @@ class SlimmingTab(QWidget):
             if code == 'ERR_SVN_DIRTY' and self._current_op == 'slim_execute':
                 self._handle_dirty_svn_intercept(event.get('details') or {})
                 return
+            if (
+                code in {'ERR_SVN_OUT_OF_DATE', 'ERR_SVN_COMMIT', 'ERR_SVN_ADD', 'ERR_SVN_CLEANUP'}
+                and self._current_op == 'slim_execute'
+            ):
+                self._handle_svn_commit_failed(code, message, event.get('details') or {})
+                return
             self.status_label.setText(f'失败：{message}')
             if code != 'ERR_CANCELLED':
                 QMessageBox.warning(self, '操作未完成', message)
+
+    def _handle_svn_commit_failed(self, code: str, message: str, details: dict) -> None:
+        reason = str(details.get('reason') or ('out_of_date' if code == 'ERR_SVN_OUT_OF_DATE' else 'commit_failed'))
+        wc_root = str(details.get('wc_root') or '').strip()
+        raw_error = str(details.get('raw_error') or message).strip()
+
+        if reason == 'out_of_date':
+            title = 'SVN 提交失败 · 需要先更新'
+            summary = '瘦身前自动提交失败：本地 SVN 工作副本已过期（out of date），需要先执行更新（SVN Update）后再提交。'
+            status_text = '瘦身已中止：SVN 工作副本已过期，请先更新后再重新瘦身。'
+        elif reason == 'conflict':
+            title = 'SVN 提交失败 · 存在冲突'
+            summary = '瘦身前自动提交失败：SVN 工作副本存在冲突，需要先更新并解决冲突后再提交。'
+            status_text = '瘦身已中止：SVN 存在冲突，请先在仓库检查面板中解决。'
+        elif reason == 'locked':
+            title = 'SVN 提交失败 · 工作副本已锁定'
+            summary = '瘦身前自动提交失败：SVN 工作副本处于锁定状态，需要先清理锁定或更新后再提交。'
+            status_text = '瘦身已中止：SVN 工作副本已锁定，请先清理并更新。'
+        else:
+            title = 'SVN 提交失败 · 建议更新并检查仓库'
+            summary = '瘦身前自动提交失败，可能需要先更新（SVN Update）或检查工作副本状态后再提交。'
+            status_text = '瘦身已中止：SVN 提交失败，请先更新或检查仓库后再试。'
+
+        self.status_label.setText(status_text)
+
+        if self._has_vcs_service():
+            reply = QMessageBox.question(
+                self,
+                title,
+                f'{summary}\n\n是否现在跳转到「SVN 仓库检查」面板进行更新与处理？\n\n错误详情：\n{raw_error}',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._open_vcs_panel(target_root=wc_root)
+            return
+
+        QMessageBox.warning(
+            self,
+            title,
+            f'{summary}\n\n请先手动执行 SVN Update 或检查仓库后再重试瘦身。\n\n错误详情：\n{raw_error}',
+        )
 
     def _handle_dirty_svn_intercept(self, details: dict) -> None:
         report = SvnCheckReport.from_dict(details)
