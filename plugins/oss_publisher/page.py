@@ -201,7 +201,7 @@ class WorkerJob(QObject):
         self._request = json.dumps(request, ensure_ascii=False).encode('utf-8')
         self.busy = True
         self.busy_changed.emit(True)
-        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage', 'slim_execute', 'slim_restore', 'slim_cleanup_svn')
+        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage', 'clean_cooked', 'slim_execute', 'slim_restore', 'slim_cleanup_svn')
         self.timeout.start(timeout_ms if timeout_ms is not None else (7_200_000 if long_operation else 300_000))
         self.process.start(sys.executable, [str(self.worker_path)])
 
@@ -482,7 +482,31 @@ class OssPublisherPage(QWidget):
         local_form.addRow('MSVC 工具链', self.msvc_version)
         local_form.addRow('补丁包提醒阈值', self.bloat_warn_patch_count)
         local_form.addRow('膨胀率提醒阈值 %', self.bloat_warn_ratio_pct)
+        self.clean_cooked_before_full_cook = QCheckBox('全量 Cook 前自动清空旧 Cooked 目录')
+        self.clean_cooked_before_full_cook.setChecked(LOCAL_PACK_DEFAULTS['clean_cooked_before_full_cook'])
+        self.clean_cooked_before_full_cook.setToolTip('执行全量 Cook 或含 Cook 的 Stage 前，自动清空目标平台 Saved/Cooked 目录与旧哈希缓存，防止体积持续累加')
+        self.prune_orphan_cooked_after_stage = QCheckBox('Stage 后自动清理孤立 Cooked 残留')
+        self.prune_orphan_cooked_after_stage.setChecked(LOCAL_PACK_DEFAULTS['prune_orphan_cooked_after_stage'])
+        self.prune_orphan_cooked_after_stage.setToolTip('执行 Build+Stage 生成最新 UFS 清单后，自动删除 Saved/Cooked 中已废弃的孤立资产文件，保留 Metadata 与增量缓存')
+        cook_clean_row = QHBoxLayout()
+        cook_clean_row.setContentsMargins(0, 0, 0, 0)
+        cook_clean_row.addWidget(self.clean_cooked_before_full_cook)
+        cook_clean_row.addWidget(self.prune_orphan_cooked_after_stage)
+        cook_clean_row.addStretch()
+        local_form.addRow('Cooked 防膨胀', cook_clean_row)
         local_layout.addLayout(local_form)
+        cooked_cache_row = QHBoxLayout()
+        cooked_cache_row.setContentsMargins(0, 0, 0, 0)
+        self.cooked_cache_status = QLabel('Cooked 缓存：尚未扫描（点击右侧按钮查看或清理 Saved/Cooked）')
+        self.cooked_cache_status.setWordWrap(True)
+        cooked_cache_row.addWidget(self.cooked_cache_status, 1)
+        self.inspect_cooked_button = QPushButton('扫描 Cooked 体积')
+        self.inspect_cooked_button.clicked.connect(lambda: self.run_operation('inspect_cooked'))
+        cooked_cache_row.addWidget(self.inspect_cooked_button)
+        self.clean_cooked_button = QPushButton('清理 Cooked 缓存…')
+        self.clean_cooked_button.clicked.connect(self._confirm_and_clean_cooked)
+        cooked_cache_row.addWidget(self.clean_cooked_button)
+        local_layout.addLayout(cooked_cache_row)
         self.bloat_status = QLabel('包体健康度：尚未读取 PakManifest.json')
         self.bloat_status.setWordWrap(True)
         local_layout.addWidget(self.bloat_status)
@@ -974,8 +998,45 @@ class OssPublisherPage(QWidget):
                 'cook_config': self.cook_config.currentText(),
                 'shader_formats': self._selected_shader_formats(),
                 'msvc_version': str(self.msvc_version.currentData() or '').strip(),
+                'clean_cooked_before_full_cook': self.clean_cooked_before_full_cook.isChecked(),
+                'prune_orphan_cooked_after_stage': self.prune_orphan_cooked_after_stage.isChecked(),
             })
         return params
+
+    def _confirm_and_clean_cooked(self):
+        if self.job.busy or self._closing:
+            return
+        project_root = self.fields['project_root'].text().strip()
+        if not project_root:
+            self._event({'event': 'error', 'message': '请填写 UE 工程根目录', 'code': 'ERR_INVALID_ARGS'})
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle('清理 Cooked 缓存')
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f'选择要清理的 Saved/Cooked 范围（工程：{project_root}）：')
+        box.setInformativeText('仅删除 Saved/Cooked 缓存与 Saved/HotPack/cook_index.json，不影响工程源码、.svn 与 release 目录。\n清理前请先关闭打开该工程的 UE 编辑器。')
+        btn_current = box.addButton('仅清理当前平台 (Windows)', QMessageBox.ButtonRole.AcceptRole)
+        btn_all = box.addButton('清空全部平台 (Saved/Cooked)', QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton('取消', QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_current:
+            self._start_clean_cooked(all_platforms=False)
+        elif clicked == btn_all:
+            self._start_clean_cooked(all_platforms=True)
+
+    def _start_clean_cooked(self, all_platforms=False):
+        if self.job.busy or self._closing:
+            return
+        try:
+            params = self.params()
+            if not params.get('project_root'):
+                raise ValueError('请填写 UE 工程根目录')
+            params['all_platforms'] = bool(all_platforms)
+            params['dry_run'] = False
+            self.job.start('clean_cooked', params, self.context.project_root, self.credentials())
+        except (ValueError, OSError, RuntimeError) as exc:
+            self._event({'event': 'error', 'message': str(exc), 'code': 'ERR_INVALID_ARGS'})
 
     def run_operation(self, operation):
         if self.job.busy or self._closing:
@@ -992,7 +1053,7 @@ class OssPublisherPage(QWidget):
             if operation in ('scan', 'dry_run', 'publish', 'pack_and_publish') and not params.get('release_dir'):
                 raise ValueError('请填写 Release 目录')
             if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'build_editor', 'cook', 'stage',
-                             'cook_full', 'cook_incremental') and not params.get('project_root'):
+                             'cook_full', 'cook_incremental', 'inspect_cooked', 'clean_cooked') and not params.get('project_root'):
                 raise ValueError('请填写 UE 工程根目录')
             if operation == 'pack_and_publish' and not self.local_mode.isChecked():
                 if params['storage_provider'] == 'dogecloud':
@@ -1149,14 +1210,49 @@ class OssPublisherPage(QWidget):
                 count_text = ''
                 if isinstance(data, dict) and data.get('recooked_packages') is not None:
                     count_text = f'，重 Cook {data["recooked_packages"]} 个资产包，复用 {data["reused_packages"]} 个'
-                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{fmt_text}，耗时 {duration:.3f}s')
+                clean_text = ''
+                if isinstance(data, dict) and int(data.get('cleaned_bytes') or 0) > 0:
+                    clean_text = f'，Cook 前释放 {self._format_bytes(data["cleaned_bytes"])}'
+                after_bytes = int(data.get('cooked_bytes_after') or 0) if isinstance(data, dict) else 0
+                bloat_warn = str(data.get('cooked_bloat_warning') or '').strip() if isinstance(data, dict) else ''
+                if isinstance(data, dict) and 'cooked_bytes_after' in data:
+                    status_text = f'Cooked 缓存：当前总计 {self._format_bytes(after_bytes)}'
+                    if bloat_warn:
+                        status_text += f'（⚠ {bloat_warn}）'
+                    self.cooked_cache_status.setText(status_text)
+                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{clean_text}{fmt_text}，耗时 {duration:.3f}s')
                 if fallback and data.get('full_cook_reason'):
                     self.notice.setToolTip(data['full_cook_reason'])
+                elif bloat_warn:
+                    self.notice.setToolTip(bloat_warn)
             if operation == 'stage':
                 config = data.get('cook_config', self.cook_config.currentText()) if isinstance(data, dict) else self.cook_config.currentText()
                 staged_dir = data.get('staged_dir', '') if isinstance(data, dict) else ''
                 duration = float(data.get('duration_sec', 0) or 0) if isinstance(data, dict) else 0.0
-                self.notice.setText(f'运行时构建完成：{config}，输出 {staged_dir}，耗时 {duration:.3f}s')
+                pruned_files = int(data.get('pruned_orphan_files') or 0) if isinstance(data, dict) else 0
+                pruned_bytes = int(data.get('pruned_orphan_bytes') or 0) if isinstance(data, dict) else 0
+                prune_text = f'，已清理 {pruned_files} 个孤立 Cooked 残留 ({self._format_bytes(pruned_bytes)})' if pruned_files > 0 else ''
+                self.notice.setText(f'运行时构建完成：{config}，输出 {staged_dir}{prune_text}，耗时 {duration:.3f}s')
+            if operation == 'inspect_cooked' and isinstance(data, dict):
+                total_bytes = int(data.get('total_bytes') or 0)
+                total_files = int(data.get('total_files') or 0)
+                platform_dirs = data.get('platform_dirs') or []
+                parts = [f"{item.get('name', '?')} {self._format_bytes(item.get('bytes', 0))}" for item in platform_dirs]
+                detail = '、'.join(parts) if parts else '目录为空或不存在'
+                bloat_warn = str(data.get('bloat_warning') or '').strip()
+                status_text = f'Cooked 缓存：总计 {self._format_bytes(total_bytes)}（{total_files} 个文件；{detail}）'
+                if bloat_warn:
+                    status_text += f' · ⚠ {bloat_warn}'
+                self.cooked_cache_status.setText(status_text)
+                self.notice.setText(f'Cooked 体积扫描完成：{self._format_bytes(total_bytes)}（{detail}）')
+            if operation == 'clean_cooked' and isinstance(data, dict):
+                removed_files = int(data.get('removed_files') or 0)
+                removed_bytes = int(data.get('removed_bytes') or 0)
+                scope = '全部平台 Saved/Cooked' if data.get('all_platforms') else '当前平台 Saved/Cooked'
+                self.cooked_cache_status.setText(
+                    f'Cooked 缓存：已清理 {scope}（删除 {removed_files} 个文件，释放 {self._format_bytes(removed_bytes)}）'
+                )
+                self.notice.setText(f'Cooked 缓存清理完成：删除 {removed_files} 个文件，释放 {self._format_bytes(removed_bytes)}')
             if operation in ('publish', 'pack_and_publish'):
                 publish_data = data if operation == 'publish' else data.get('publish', {}) if isinstance(data, dict) else {}
                 if isinstance(publish_data, dict) and publish_data.get('cdn_refresh_status') == 'failed':
@@ -1172,7 +1268,7 @@ class OssPublisherPage(QWidget):
             self.notice.setText(self._last_error or '任务已停止或失败，详情见日志，可修正后重试。')
         elif cdn_refresh_failed:
             self.notice.setText('发布已完成，但 CDN 缓存刷新失败，请查看日志或手动刷新')
-        elif not self.job.last_result or self.job.last_result.get('operation') not in ('pack', 'pack_and_publish', 'build_editor', 'cook', 'stage'):
+        elif not self.job.last_result or self.job.last_result.get('operation') not in ('pack', 'pack_and_publish', 'build_editor', 'cook', 'stage', 'inspect_cooked', 'clean_cooked'):
             self.notice.setText('任务完成')
         if ok:
             self.progress.setValue(100)
@@ -1406,6 +1502,8 @@ class OssPublisherPage(QWidget):
         self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
         self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
         self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
+        self.clean_cooked_before_full_cook.setChecked(LOCAL_PACK_DEFAULTS['clean_cooked_before_full_cook'])
+        self.prune_orphan_cooked_after_stage.setChecked(LOCAL_PACK_DEFAULTS['prune_orphan_cooked_after_stage'])
         self.allow_shadowed_deletes.setChecked(False)
 
     def _select_preset(self, index):
@@ -1432,6 +1530,8 @@ class OssPublisherPage(QWidget):
         self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
         self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
         self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
+        self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
+        self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
         self._preset_id = preset['id']
         self.refresh_bloat_status()
         if hasattr(self, 'slimming_tab'):
@@ -1469,6 +1569,8 @@ class OssPublisherPage(QWidget):
             split_pak_size_mb=self.split_pak_size_mb.value(),
             bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
             bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
+            clean_cooked_before_full_cook=self.clean_cooked_before_full_cook.isChecked(),
+            prune_orphan_cooked_after_stage=self.prune_orphan_cooked_after_stage.isChecked(),
         )
         if not self.local_mode.isChecked():
             preset['local_store_dir'] = ''
@@ -1508,6 +1610,8 @@ class OssPublisherPage(QWidget):
             self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
             self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
             self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
+            self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
+            self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
             self._preset_id = ''
             self._match_project_engine()
             self.refresh_bloat_status()

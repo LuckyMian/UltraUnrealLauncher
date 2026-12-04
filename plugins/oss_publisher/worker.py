@@ -25,7 +25,8 @@ from plugins.oss_publisher.core.remote_ops import (
 )
 from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
 from plugins.oss_publisher.packer.cooker import (
-    BuildRequest, CookRequest, StageRequest, run_build_editor, run_cook, run_stage,
+    BuildRequest, CookRequest, StageRequest,
+    clean_cooked_dir, inspect_cooked_dir, run_build_editor, run_cook, run_stage,
 )
 from plugins.oss_publisher.slimming.operations import (
     run_slim_check_svn,
@@ -267,6 +268,7 @@ def execute(operation, params, emit, cancel_event):
             platform=params.get('platform', 'Win64'),
             shader_formats=params.get('shader_formats'),
             log_file=params.get('log_file'),
+            clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
         )
         return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'stage':
@@ -281,8 +283,30 @@ def execute(operation, params, emit, cancel_event):
             skip_cook=params.get('skip_cook'),
             shader_formats=params.get('shader_formats'),
             log_file=params.get('log_file'),
+            clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
+            prune_orphan_cooked_after_stage=bool(params.get('prune_orphan_cooked_after_stage', True)),
         )
         return run_stage(request, emit=emit, cancel_event=cancel_event).to_dict()
+    if operation == 'inspect_cooked':
+        if not params.get('project_root'):
+            raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
+        return inspect_cooked_dir(
+            params['project_root'],
+            platform=params.get('platform', 'Win64'),
+            cancel_event=cancel_event,
+        ).to_dict()
+    if operation == 'clean_cooked':
+        if not params.get('project_root'):
+            raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
+        return clean_cooked_dir(
+            params['project_root'],
+            platform=params.get('platform', 'Win64'),
+            all_platforms=bool(params.get('all_platforms', False)),
+            dry_run=bool(params.get('dry_run', False)),
+            clear_cook_index=bool(params.get('clear_cook_index', True)),
+            emit=emit,
+            cancel_event=cancel_event,
+        ).to_dict()
     if operation == 'verify':
         return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
             prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()

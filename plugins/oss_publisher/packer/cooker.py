@@ -7,16 +7,23 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import time
 
 from .config import PackError
+from .cook_index import default_cook_index_path
+from .stage_sync import parse_manifest
 
 _COOK_PROGRESS = re.compile(r"Cooked packages\s+(\d+)\s+Packages Remain\s+(\d+)", re.IGNORECASE)
 _COOK_SUMMARY = re.compile(r"Packages Cooked:\s*(\d+),\s*Packages Incrementally Skipped:\s*(\d+)")
 VALID_SHADER_FORMATS = ("SM6", "SM5", "PROJECT")
 DEFAULT_SHADER_FORMATS = ("SM6",)
+DEFAULT_COOKED_BLOAT_WARN_BYTES = 50 * 1024**3
+_PRESERVED_COOKED_FILENAMES = frozenset({"assetregistry.bin"})
+_PRESERVED_COOKED_SUFFIXES = (".uproject", ".uplugin", ".upluginmanifest", ".stinfo")
 
 
 def normalize_shader_formats(value) -> tuple[str, ...]:
@@ -79,6 +86,7 @@ class CookRequest:
     platform: str = "Win64"
     shader_formats: tuple[str, ...] | list[str] | str | None = None
     log_file: str | Path | None = None
+    clean_cooked_before_full_cook: bool = True
 
 
 @dataclass
@@ -101,6 +109,12 @@ class CookResult:
     full_cook_reason: str = ""
     recooked_packages: int | None = None
     reused_packages: int | None = None
+    cooked_bytes_before: int = 0
+    cooked_bytes_after: int = 0
+    cleaned_files: int = 0
+    cleaned_bytes: int = 0
+    extra_platform_dirs: list[dict] = field(default_factory=list)
+    cooked_bloat_warning: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -116,6 +130,8 @@ class StageRequest:
     skip_cook: bool | None = None
     shader_formats: tuple[str, ...] | list[str] | str | None = None
     log_file: str | Path | None = None
+    clean_cooked_before_full_cook: bool = True
+    prune_orphan_cooked_after_stage: bool = True
 
 
 @dataclass
@@ -136,6 +152,60 @@ class StageResult:
     non_ufs_manifest: str = ""
     ufs_manifest: str = ""
     shader_formats: list[str] = field(default_factory=lambda: list(DEFAULT_SHADER_FORMATS))
+    cleaned_files: int = 0
+    cleaned_bytes: int = 0
+    pruned_orphan_files: int = 0
+    pruned_orphan_bytes: int = 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class CookedInspectResult:
+    project_root: str
+    cooked_root: str
+    platform_subdir: str
+    target_dir: str
+    target_exists: bool
+    target_files: int
+    target_bytes: int
+    total_files: int
+    total_bytes: int
+    platform_dirs: list[dict] = field(default_factory=list)
+    extra_platform_dirs: list[dict] = field(default_factory=list)
+    bloat_warning: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class CleanCookedResult:
+    project_root: str
+    target_dir: str
+    all_platforms: bool
+    dry_run: bool
+    removed_files: int = 0
+    removed_bytes: int = 0
+    removed_dirs: list[str] = field(default_factory=list)
+    cook_index_removed: bool = False
+    duration_sec: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class PruneOrphansResult:
+    cooked_dir: str
+    manifest_path: str
+    dry_run: bool
+    removed_files: int = 0
+    removed_bytes: int = 0
+    removed_dirs: int = 0
+    kept_files: int = 0
+    skipped_reason: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -216,6 +286,409 @@ def _terminate(process: subprocess.Popen) -> None:
         process.kill()
 
 
+def _platform_subdir(platform: str) -> str:
+    return "Windows" if platform.casefold() in {"win64", "windows"} else platform
+
+
+def _format_bytes_human(num_bytes: int) -> str:
+    value = max(0, int(num_bytes or 0))
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    amount = float(value)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            return f"{amount:.2f} {unit}" if unit != "B" else f"{int(amount)} B"
+        amount /= 1024
+    return f"{value} B"
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _validate_cooked_target(project_root: Path, target: Path) -> Path:
+    root = project_root.expanduser().resolve()
+    if root.parent == root:
+        raise PackError(f"出于安全保护，禁止对磁盘根目录执行清理：{root}", "ERR_UNSAFE_PATH")
+    cooked_root = root / "Saved" / "Cooked"
+    for ancestor in (root, root / "Saved", cooked_root):
+        if ancestor.exists() and _is_reparse_or_link(ancestor):
+            raise PackError(f"Saved/Cooked 路径包含符号链接或目录联接，已拒绝清理：{ancestor}", "ERR_UNSAFE_PATH")
+    candidate = target.absolute()
+    if candidate.exists() and _is_reparse_or_link(candidate):
+        raise PackError(f"目标 Cooked 路径是符号链接或目录联接，已拒绝清理：{candidate}", "ERR_UNSAFE_PATH")
+    resolved_cooked = cooked_root.resolve()
+    resolved_target = candidate.resolve()
+    if resolved_target != resolved_cooked and not resolved_target.is_relative_to(resolved_cooked):
+        raise PackError(f"目标路径越出 Saved/Cooked 目录：{candidate}", "ERR_UNSAFE_PATH")
+    return resolved_target
+
+
+def _measure_tree(root: Path, cancel_event=None) -> tuple[int, int]:
+    if not root.exists() or _is_reparse_or_link(root):
+        return 0, 0
+    if root.is_file():
+        try:
+            return root.stat().st_size, 1
+        except OSError:
+            return 0, 0
+    total_bytes = 0
+    total_files = 0
+    stack = [str(root)]
+    while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PackError("操作已取消", "ERR_CANCELLED")
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise PackError("操作已取消", "ERR_CANCELLED")
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if _is_reparse_or_link(Path(entry.path)):
+                                continue
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total_bytes += entry.stat(follow_symlinks=False).st_size
+                            total_files += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_bytes, total_files
+
+
+def inspect_cooked_dir(
+    project_root: str | Path,
+    platform: str = "Win64",
+    *,
+    warn_bytes: int = DEFAULT_COOKED_BLOAT_WARN_BYTES,
+    cancel_event=None,
+) -> CookedInspectResult:
+    """统计工程 Saved/Cooked 体积、平台子目录分布及膨胀告警。"""
+    root = Path(project_root).expanduser().resolve()
+    if not root.is_dir():
+        raise PackError("project_root 不存在", "ERR_INVALID_ARGS")
+    platform_subdir = _platform_subdir(platform)
+    cooked_root = root / "Saved" / "Cooked"
+    target_dir = cooked_root / platform_subdir
+    platform_dirs: list[dict] = []
+    extra_platform_dirs: list[dict] = []
+    total_bytes = 0
+    total_files = 0
+    target_bytes = 0
+    target_files = 0
+    target_exists = False
+
+    if cooked_root.is_dir() and not _is_reparse_or_link(cooked_root):
+        try:
+            children = sorted(cooked_root.iterdir(), key=lambda item: item.name.casefold())
+        except OSError:
+            children = []
+        for child in children:
+            if cancel_event is not None and cancel_event.is_set():
+                raise PackError("操作已取消", "ERR_CANCELLED")
+            if _is_reparse_or_link(child):
+                continue
+            size_bytes, file_count = _measure_tree(child, cancel_event=cancel_event)
+            total_bytes += size_bytes
+            total_files += file_count
+            if child.is_dir():
+                entry = {
+                    "name": child.name,
+                    "path": str(child),
+                    "files": file_count,
+                    "bytes": size_bytes,
+                }
+                platform_dirs.append(entry)
+                if child.name.casefold() == platform_subdir.casefold():
+                    target_exists = True
+                    target_bytes = size_bytes
+                    target_files = file_count
+                else:
+                    extra_platform_dirs.append(entry)
+
+    warnings: list[str] = []
+    if warn_bytes > 0 and total_bytes >= warn_bytes:
+        warnings.append(
+            f"Saved/Cooked 总体积已达 {_format_bytes_human(total_bytes)}（阈值 {_format_bytes_human(warn_bytes)}），建议执行全量 Cook 或清理 Cooked 缓存"
+        )
+    if extra_platform_dirs:
+        extra_summary = "、".join(
+            f"{item['name']}({_format_bytes_human(item['bytes'])})" for item in extra_platform_dirs
+        )
+        warnings.append(f"检测到非当前平台的历史 Cooked 目录：{extra_summary}")
+
+    return CookedInspectResult(
+        project_root=str(root),
+        cooked_root=str(cooked_root),
+        platform_subdir=platform_subdir,
+        target_dir=str(target_dir),
+        target_exists=target_exists,
+        target_files=target_files,
+        target_bytes=target_bytes,
+        total_files=total_files,
+        total_bytes=total_bytes,
+        platform_dirs=platform_dirs,
+        extra_platform_dirs=extra_platform_dirs,
+        bloat_warning="；".join(warnings),
+    )
+
+
+def _rmtree_force(target: Path) -> None:
+    def _onexc(func, path, exc):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        except OSError:
+            raise exc
+
+    shutil.rmtree(target, onexc=_onexc)
+
+
+def clean_cooked_dir(
+    project_root: str | Path,
+    platform: str = "Win64",
+    *,
+    all_platforms: bool = False,
+    dry_run: bool = False,
+    clear_cook_index: bool = True,
+    emit=None,
+    cancel_event=None,
+) -> CleanCookedResult:
+    """安全清理目标平台或全部平台的 Saved/Cooked 目录，并可选重置 cook_index.json。"""
+    root = Path(project_root).expanduser().resolve()
+    if not root.is_dir():
+        raise PackError("project_root 不存在", "ERR_INVALID_ARGS")
+    platform_subdir = _platform_subdir(platform)
+    cooked_root = root / "Saved" / "Cooked"
+    target = cooked_root if all_platforms else cooked_root / platform_subdir
+    _validate_cooked_target(root, target)
+
+    start = time.monotonic()
+    removed_files = 0
+    removed_bytes = 0
+    removed_dirs: list[str] = []
+    cook_index_removed = False
+
+    if target.exists():
+        if all_platforms:
+            candidates = sorted(target.iterdir(), key=lambda item: item.name.casefold()) if target.is_dir() else []
+        else:
+            candidates = [target]
+
+        for item in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                raise PackError("操作已取消", "ERR_CANCELLED")
+            _validate_cooked_target(root, item)
+            size_bytes, file_count = _measure_tree(item, cancel_event=cancel_event)
+            if not dry_run:
+                try:
+                    if item.is_dir():
+                        _rmtree_force(item)
+                    elif item.is_file():
+                        try:
+                            os.chmod(item, stat.S_IWRITE)
+                        except OSError:
+                            pass
+                        item.unlink()
+                except OSError as exc:
+                    raise PackError(
+                        f"清理旧 Cooked 目录失败，可能有进程（如 UE 编辑器）正在占用文件，请关闭后重试：{item} ({exc})",
+                        "ERR_COOK_CLEAN_FAILED",
+                        [str(item)],
+                    ) from exc
+            removed_files += file_count
+            removed_bytes += size_bytes
+            removed_dirs.append(str(item))
+
+    if clear_cook_index and not dry_run:
+        index_path = default_cook_index_path(root)
+        if index_path.is_file() and not _is_reparse_or_link(index_path):
+            try:
+                index_path.unlink()
+                cook_index_removed = True
+            except OSError:
+                cook_index_removed = False
+
+    duration = round(time.monotonic() - start, 3)
+    if emit and (removed_files > 0 or removed_dirs):
+        action = "预览清理" if dry_run else "已清理"
+        scope = "全部平台 Saved/Cooked" if all_platforms else f"Saved/Cooked/{platform_subdir}"
+        emit({
+            "event": "log",
+            "level": "INFO",
+            "message": f"[Cook 清理] {action} {scope}：{removed_files} 个文件，释放 {_format_bytes_human(removed_bytes)}（耗时 {duration:.2f}s）",
+        })
+    return CleanCookedResult(
+        project_root=str(root),
+        target_dir=str(target),
+        all_platforms=all_platforms,
+        dry_run=dry_run,
+        removed_files=removed_files,
+        removed_bytes=removed_bytes,
+        removed_dirs=removed_dirs,
+        cook_index_removed=cook_index_removed,
+        duration_sec=duration,
+    )
+
+
+def _is_unselected_shader_file(filename_lower: str, shader_formats: tuple[str, ...] | None) -> bool:
+    if not shader_formats or shader_formats == ("PROJECT",):
+        return False
+    selected = set(shader_formats)
+    is_shader_artifact = (
+        filename_lower.startswith("globalshadercache-")
+        or filename_lower.startswith("shaderarchive-")
+        or filename_lower.startswith("shadertypeinfo-")
+        or filename_lower.startswith("shaderassetinfo-")
+    )
+    if not is_shader_artifact:
+        return False
+    if "pcd3d_sm5" in filename_lower and "SM5" not in selected:
+        return True
+    if "pcd3d_sm6" in filename_lower and "SM6" not in selected:
+        return True
+    return False
+
+
+def _is_preserved_cooked_rel(rel: str, shader_formats: tuple[str, ...] | None) -> bool:
+    parts = [part.lower() for part in rel.replace("\\", "/").split("/") if part]
+    if not parts:
+        return True
+    if "metadata" in parts:
+        return True
+    filename = parts[-1]
+    if _is_unselected_shader_file(filename, shader_formats):
+        return False
+    if filename in _PRESERVED_COOKED_FILENAMES:
+        return True
+    if filename.endswith(_PRESERVED_COOKED_SUFFIXES):
+        return True
+    if filename.startswith("shaderassetinfo-") and filename.endswith(".assetinfo.json"):
+        return True
+    if filename.startswith(("globalshadercache-", "shaderarchive-")):
+        return True
+    if len(parts) >= 2 and parts[-2] == "config" and filename.endswith(".ini"):
+        return True
+    return False
+
+
+def prune_orphan_cooked_files(
+    project_root: str | Path,
+    manifest_path: str | Path,
+    platform: str = "Win64",
+    *,
+    shader_formats: tuple[str, ...] | list[str] | str | None = None,
+    dry_run: bool = False,
+    emit=None,
+    cancel_event=None,
+) -> PruneOrphansResult:
+    """依据最新 UFS 清单安全清理 Saved/Cooked/<Platform> 中的孤立残留文件，同时保留 Metadata 与增量缓存。"""
+    root = Path(project_root).expanduser().resolve()
+    platform_subdir = _platform_subdir(platform)
+    cooked_dir = root / "Saved" / "Cooked" / platform_subdir
+    manifest = Path(manifest_path).expanduser().resolve()
+    if not cooked_dir.is_dir():
+        return PruneOrphansResult(str(cooked_dir), str(manifest), dry_run, skipped_reason="Cooked 目录不存在")
+    _validate_cooked_target(root, cooked_dir)
+    if not manifest.is_file():
+        return PruneOrphansResult(str(cooked_dir), str(manifest), dry_run, skipped_reason="UFS 清单不存在，跳过孤立文件清理")
+    manifest_entries = parse_manifest(manifest)
+    if not manifest_entries:
+        return PruneOrphansResult(str(cooked_dir), str(manifest), dry_run, skipped_reason="UFS 清单为空，跳过孤立文件清理")
+    manifest_set = {entry.lower() for entry in manifest_entries}
+    normalized_formats = normalize_shader_formats(shader_formats) if shader_formats is not None else None
+
+    removed_files = 0
+    removed_bytes = 0
+    kept_files = 0
+    failed_files = 0
+    for current_root, directories, filenames in os.walk(cooked_dir):
+        if cancel_event is not None and cancel_event.is_set():
+            raise PackError("操作已取消", "ERR_CANCELLED")
+        current_path = Path(current_root)
+        # 不进入符号链接目录，且直接跳过 Metadata 目录以加速并绝对保护 UE 增量元数据
+        directories[:] = [
+            name for name in directories
+            if name.lower() != "metadata" and not _is_reparse_or_link(current_path / name)
+        ]
+        for filename in filenames:
+            if cancel_event is not None and cancel_event.is_set():
+                raise PackError("操作已取消", "ERR_CANCELLED")
+            file_path = current_path / filename
+            if _is_reparse_or_link(file_path):
+                continue
+            rel = file_path.relative_to(cooked_dir).as_posix()
+            if rel.lower() in manifest_set or _is_preserved_cooked_rel(rel, normalized_formats):
+                kept_files += 1
+                continue
+            try:
+                size_bytes = file_path.stat().st_size
+            except OSError:
+                continue
+            if not dry_run:
+                try:
+                    try:
+                        os.chmod(file_path, stat.S_IWRITE)
+                    except OSError:
+                        pass
+                    file_path.unlink()
+                except OSError:
+                    failed_files += 1
+                    continue
+            removed_files += 1
+            removed_bytes += size_bytes
+
+    removed_dirs = 0
+    if not dry_run and removed_files > 0:
+        for directory in sorted(
+            (p for p in cooked_dir.rglob("*") if p.is_dir() and not _is_reparse_or_link(p)),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        ):
+            if "metadata" in [part.lower() for part in directory.relative_to(cooked_dir).parts]:
+                continue
+            try:
+                directory.rmdir()
+                removed_dirs += 1
+            except OSError:
+                pass
+
+    if emit:
+        if removed_files > 0:
+            action = "预览清理" if dry_run else "已清理"
+            emit({
+                "event": "log",
+                "level": "INFO",
+                "message": f"[Stage 清理] {action} {removed_files} 个孤立 Cooked 残留文件，释放 {_format_bytes_human(removed_bytes)}（保留 {kept_files} 个有效文件）",
+            })
+        if failed_files > 0:
+            emit({
+                "event": "log",
+                "level": "WARNING",
+                "message": f"[Stage 清理] 有 {failed_files} 个孤立文件因被占用未能删除，可稍后关闭编辑器重试",
+            })
+
+    return PruneOrphansResult(
+        cooked_dir=str(cooked_dir),
+        manifest_path=str(manifest),
+        dry_run=dry_run,
+        removed_files=removed_files,
+        removed_bytes=removed_bytes,
+        removed_dirs=removed_dirs,
+        kept_files=kept_files,
+    )
+
+
 def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
     root = Path(request.project_root).expanduser().resolve()
     if request.cook_config not in {"Shipping", "Development"}:
@@ -234,6 +707,29 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         raise PackError(f"找不到 RunUAT.bat: {run_uat}", "ERR_ENGINE_NOT_FOUND")
     iterate = request.iterate if request.iterate is not None else request.strategy in {"patch", "compact"}
     shader_formats = normalize_shader_formats(request.shader_formats)
+
+    before_info = inspect_cooked_dir(root, request.platform, cancel_event=cancel_event)
+    cleaned_files = 0
+    cleaned_bytes = 0
+    if not iterate and request.clean_cooked_before_full_cook and before_info.target_exists:
+        if emit:
+            emit({
+                "event": "phase",
+                "phase": "cook_clean",
+                "message": f"正在清空旧 Cooked 目录 (Saved/Cooked/{before_info.platform_subdir})...",
+            })
+        clean_res = clean_cooked_dir(
+            root,
+            request.platform,
+            all_platforms=False,
+            dry_run=False,
+            clear_cook_index=True,
+            emit=emit,
+            cancel_event=cancel_event,
+        )
+        cleaned_files = clean_res.removed_files
+        cleaned_bytes = clean_res.removed_bytes
+
     command = [str(run_uat), "BuildCookRun", f"-project={project}", "-noP4", f"-platform={request.platform}",
                f"-clientconfig={request.cook_config}", "-cook", "-skipstage", "-NoCompileEditor", "-unattended", "-utf8output"]
     if os.name != "nt" and not os.access(run_uat, os.X_OK):
@@ -304,15 +800,32 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
             raise
     if code:
         raise PackError(f"Cook 失败，退出码 {code}", "ERR_COOK_FAILED")
-    return CookResult(str(root), str(project), str(engine), str(run_uat), request.cook_config,
-                      request.pack_mode, request.strategy, iterate, command, code, cooked,
-                      round(time.monotonic() - start, 3), str(log_path), list(shader_formats),
-                      effective_mode="incremental" if iterate and not full_cook_reason else "full",
-                      full_cook_reason=full_cook_reason, recooked_packages=recooked, reused_packages=reused)
+    after_info = inspect_cooked_dir(root, request.platform, cancel_event=cancel_event)
+    if emit:
+        emit({
+            "event": "log",
+            "level": "INFO",
+            "message": f"[Cook 体积] Saved/Cooked 当前总计 {_format_bytes_human(after_info.total_bytes)}（{after_info.platform_subdir}: {_format_bytes_human(after_info.target_bytes)}，{after_info.target_files} 个文件）",
+        })
+        if after_info.bloat_warning:
+            emit({"event": "log", "level": "WARNING", "message": f"[Cook 体积告警] {after_info.bloat_warning}"})
+    return CookResult(
+        str(root), str(project), str(engine), str(run_uat), request.cook_config,
+        request.pack_mode, request.strategy, iterate, command, code, cooked,
+        round(time.monotonic() - start, 3), str(log_path), list(shader_formats),
+        effective_mode="incremental" if iterate and not full_cook_reason else "full",
+        full_cook_reason=full_cook_reason, recooked_packages=recooked, reused_packages=reused,
+        cooked_bytes_before=before_info.total_bytes,
+        cooked_bytes_after=after_info.total_bytes,
+        cleaned_files=cleaned_files,
+        cleaned_bytes=cleaned_bytes,
+        extra_platform_dirs=after_info.extra_platform_dirs,
+        cooked_bloat_warning=after_info.bloat_warning,
+    )
 
 
 def _resolve_staging_dirs(root: Path, build_dir: str | Path | None, platform: str) -> tuple[Path, Path]:
-    platform_subdir = "Windows" if platform.casefold() in {"win64", "windows"} else platform
+    platform_subdir = _platform_subdir(platform)
     if not build_dir:
         return root, root / platform_subdir
     target = Path(build_dir).expanduser().resolve()
@@ -322,7 +835,7 @@ def _resolve_staging_dirs(root: Path, build_dir: str | Path | None, platform: st
 
 
 def _has_cooked_content(root: Path, platform: str) -> bool:
-    platform_subdir = "Windows" if platform.casefold() in {"win64", "windows"} else platform
+    platform_subdir = _platform_subdir(platform)
     cooked = root / "Saved" / "Cooked" / platform_subdir
     if not cooked.is_dir():
         return False
@@ -347,6 +860,22 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
     staging_dir, staged_dir = _resolve_staging_dirs(root, request.build_dir, request.platform)
     skip_cook = request.skip_cook if request.skip_cook is not None else _has_cooked_content(root, request.platform)
     shader_formats = normalize_shader_formats(request.shader_formats)
+
+    cleaned_files = 0
+    cleaned_bytes = 0
+    if not skip_cook and request.clean_cooked_before_full_cook:
+        clean_res = clean_cooked_dir(
+            root,
+            request.platform,
+            all_platforms=False,
+            dry_run=False,
+            clear_cook_index=True,
+            emit=emit,
+            cancel_event=cancel_event,
+        )
+        cleaned_files = clean_res.removed_files
+        cleaned_bytes = clean_res.removed_bytes
+
     command = [
         str(run_uat),
         "BuildCookRun",
@@ -412,6 +941,20 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
         raise PackError(f"无头构建运行时 (Build+Stage) 失败，退出码 {code}", "ERR_STAGE_FAILED")
     non_ufs = staged_dir / "Manifest_NonUFSFiles_Win64.txt"
     ufs = staged_dir / "Manifest_UFSFiles_Win64.txt"
+    pruned_orphan_files = 0
+    pruned_orphan_bytes = 0
+    if request.prune_orphan_cooked_after_stage and ufs.is_file():
+        prune_res = prune_orphan_cooked_files(
+            root,
+            ufs,
+            request.platform,
+            shader_formats=shader_formats if not skip_cook else None,
+            dry_run=False,
+            emit=emit,
+            cancel_event=cancel_event,
+        )
+        pruned_orphan_files = prune_res.removed_files
+        pruned_orphan_bytes = prune_res.removed_bytes
     return StageResult(
         project_root=str(root),
         uproject=str(project),
@@ -429,6 +972,10 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
         non_ufs_manifest=str(non_ufs) if non_ufs.is_file() else "",
         ufs_manifest=str(ufs) if ufs.is_file() else "",
         shader_formats=list(shader_formats),
+        cleaned_files=cleaned_files,
+        cleaned_bytes=cleaned_bytes,
+        pruned_orphan_files=pruned_orphan_files,
+        pruned_orphan_bytes=pruned_orphan_bytes,
     )
 
 
@@ -624,6 +1171,8 @@ def run_build_editor(request: BuildRequest, emit=None, cancel_event=None) -> Bui
 
 
 __all__ = [
-    "BuildRequest", "BuildResult", "CookRequest", "CookResult",
-    "StageRequest", "StageResult", "run_build_editor", "run_cook", "run_stage",
+    "BuildRequest", "BuildResult", "CleanCookedResult", "CookedInspectResult",
+    "CookRequest", "CookResult", "DEFAULT_COOKED_BLOAT_WARN_BYTES", "PruneOrphansResult",
+    "StageRequest", "StageResult", "clean_cooked_dir", "inspect_cooked_dir",
+    "prune_orphan_cooked_files", "run_build_editor", "run_cook", "run_stage",
 ]

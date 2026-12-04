@@ -107,6 +107,10 @@ def parser():
     iterate.add_argument('--iterate', dest='iterate', action='store_true')
     iterate.add_argument('--no-iterate', dest='iterate', action='store_false')
     cook.set_defaults(iterate=None)
+    cook_clean = cook.add_mutually_exclusive_group()
+    cook_clean.add_argument('--clean-cooked', dest='clean_cooked_before_full_cook', action='store_true')
+    cook_clean.add_argument('--no-clean-cooked', dest='clean_cooked_before_full_cook', action='store_false')
+    cook.set_defaults(clean_cooked_before_full_cook=True)
     stage = commands.add_parser('stage')
     stage.add_argument('--project-root', required=True)
     stage.add_argument('--engine-dir', default='')
@@ -118,6 +122,19 @@ def parser():
     skip_cook_group.add_argument('--skip-cook', dest='skip_cook', action='store_true')
     skip_cook_group.add_argument('--with-cook', dest='skip_cook', action='store_false')
     stage.set_defaults(skip_cook=None)
+    stage_clean = stage.add_mutually_exclusive_group()
+    stage_clean.add_argument('--clean-cooked', dest='clean_cooked_before_full_cook', action='store_true')
+    stage_clean.add_argument('--no-clean-cooked', dest='clean_cooked_before_full_cook', action='store_false')
+    stage.set_defaults(clean_cooked_before_full_cook=True)
+    stage_prune = stage.add_mutually_exclusive_group()
+    stage_prune.add_argument('--prune-orphans', dest='prune_orphan_cooked_after_stage', action='store_true')
+    stage_prune.add_argument('--no-prune-orphans', dest='prune_orphan_cooked_after_stage', action='store_false')
+    stage.set_defaults(prune_orphan_cooked_after_stage=True)
+    clean_cooked = commands.add_parser('clean-cooked')
+    clean_cooked.add_argument('--project-root', required=True)
+    clean_cooked.add_argument('--platform', default='Win64')
+    clean_cooked.add_argument('--all-platforms', action='store_true')
+    clean_cooked.add_argument('--dry-run', action='store_true')
     return root
 
 
@@ -127,7 +144,11 @@ def main(argv=None):
             stream.reconfigure(encoding='utf-8', errors='replace')
     params = vars(parser().parse_args(argv))
     operation = params.pop('operation')
-    worker_operation = 'pack_and_publish' if operation == 'pack-and-publish' else operation
+    worker_operation = (
+        'pack_and_publish' if operation == 'pack-and-publish'
+        else 'clean_cooked' if operation == 'clean-cooked'
+        else operation
+    )
     if operation == 'remote-delete':
         worker_operation = 'remote_delete_execute' if params.pop('confirm', False) else 'remote_delete_plan'
     elif operation == 'remote-prune':
