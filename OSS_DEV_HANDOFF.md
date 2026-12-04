@@ -1,7 +1,10 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
 > **致另一台开发主机 / 协作者**：
-> 本主机针对 **`plugins/oss_publisher/`（OSS 发布管理插件）** 的 **`bug-005`（增量 Cook 后自动刷新 UFS 清单，修复新增关卡/资产在打包预览中缺失）** 已完成代码实现与 73 项 OSS 单元测试、7 项插件集成测试验证，推送本次提交后当前占用即释放。
+> 本主机当前正在处理 **`plugins/oss_publisher/slimming/`（项目瘦身子模块）** 的 **`bug-006`（瘦身前 SVN 提交失败/工作副本过期时提示更新并一键跳转至 SVN 仓库检查面板，同时过滤 `Plugins/*/Intermediate` 误 `svn add` 与修复 `run_slim_check_svn` 局部变量隐患）**。
+> - **当前阶段**：已完成方案编写与占用声明，即将进入代码实现与测试验证。
+> - **预计改动文件**：`plugins/oss_publisher/slimming/vcs_backend.py`、`plugins/oss_publisher/slimming/operations.py`、`plugins/oss_publisher/slimming/tab_widget.py`、`tests/test_oss_slimming.py`、`docs/bug/bug-006.md`、`SIMPLE_DEVDOC.MD`、`OSS_DEV_HANDOFF.md`。
+> - 请勿在本次占用释放前并行修改上述 `plugins/oss_publisher/slimming/` 文件。
 
 ---
 
