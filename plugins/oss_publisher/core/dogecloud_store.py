@@ -1,4 +1,5 @@
 """多吉云标准型存储的临时凭证与 S3 适配器。"""
+import base64
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 import hashlib
@@ -19,6 +20,34 @@ from .storage import ObjectEntry, ObjectMeta, ObjectStore, check_read_size, meta
 _COS_REGION_RE = re.compile(r'^cos\.([a-z0-9-]+)\.myqcloud\.com$')
 _OSS_REGION_RE = re.compile(r'^oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com$')
 _S3_REGION_RE = re.compile(r'^s3[.-]([a-z0-9-]+)\.')
+_DELETE_OBJECTS_STRIP_HEADERS = frozenset({'x-amz-checksum-crc32', 'x-amz-sdk-checksum-algorithm'})
+
+
+def _ensure_delete_objects_content_md5(request, **_kwargs):
+    """在 SigV4 签名前为 DeleteObjects 请求补齐 Content-MD5。
+
+    botocore >= 1.36.0 即使配置了 request_checksum_calculation='when_required'，
+    对 DeleteObjects 仍默认改发 x-amz-checksum-crc32 而不再发送 Content-MD5；
+    多吉云底层 S3 兼容存储（COS/OSS 等）强制校验 Content-MD5，缺少时会返回 InvalidRequest。
+    """
+    headers = getattr(request, 'headers', None)
+    if headers is None:
+        return
+    for key in list(headers.keys()):
+        if str(key).lower() in _DELETE_OBJECTS_STRIP_HEADERS:
+            del headers[key]
+    if any(str(key).lower() == 'content-md5' for key in headers.keys()):
+        return
+    body = getattr(request, 'body', None)
+    if body is None:
+        raw = b''
+    elif isinstance(body, str):
+        raw = body.encode('utf-8')
+    elif isinstance(body, (bytes, bytearray, memoryview)):
+        raw = bytes(body)
+    else:
+        return
+    headers['Content-MD5'] = base64.b64encode(hashlib.md5(raw).digest()).decode('ascii')
 
 
 def _client_options_for_endpoint(endpoint: str) -> tuple[str, str]:
@@ -227,11 +256,15 @@ class DogeCloudStore(ObjectStore):
                     retries={'max_attempts': 1}, s3={'addressing_style': style},
                     signature_version='s3v4', **self._checksum_options,
                 )
-                self._client = self._call(
+                client = self._call(
                     self._make_client, 's3', endpoint_url=endpoint, region_name=region,
                     aws_access_key_id=access_key, aws_secret_access_key=secret_key,
                     aws_session_token=token, config=client_config,
                 )
+                events = getattr(getattr(client, 'meta', None), 'events', None)
+                if events is not None and hasattr(events, 'register'):
+                    events.register('before-sign.s3.DeleteObjects', _ensure_delete_objects_content_md5)
+                self._client = client
                 self._bucket, self._expired_at = bucket, expired_at
             return self._client, self._bucket
 

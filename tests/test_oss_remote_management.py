@@ -1,7 +1,11 @@
+import base64
 import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -10,6 +14,9 @@ from PySide6.QtWidgets import QApplication, QHeaderView
 
 from plugins.oss_publisher.config_store import ConfigStore
 from plugins.oss_publisher.core import contract as c
+from plugins.oss_publisher.core.dogecloud_store import (
+    DogeCloudConfig, DogeCloudStore, _ensure_delete_objects_content_md5,
+)
 from plugins.oss_publisher.core.remote_ops import (
     execute_remote_delete, execute_remote_prune, plan_remote_delete, plan_remote_prune,
 )
@@ -126,6 +133,73 @@ class RemoteManagementTests(unittest.TestCase):
             self.assertEqual(page.storage_provider.currentData(), 'dogecloud')
             self.assertEqual(dialog.table.horizontalHeader().sectionResizeMode(0), QHeaderView.ResizeMode.Interactive)
             page.close()
+
+    def test_delete_objects_content_md5_hook_computes_md5_and_strips_crc32(self):
+        body = b'<Delete><Quiet>true</Quiet><Object><Key>Demo/a.pak</Key></Object></Delete>'
+        expected_md5 = base64.b64encode(hashlib.md5(body).digest()).decode('ascii')
+        request = SimpleNamespace(
+            body=body,
+            headers={
+                'X-Amz-Checksum-CRC32': 'AAAAAA==',
+                'x-amz-sdk-checksum-algorithm': 'CRC32',
+            },
+        )
+        _ensure_delete_objects_content_md5(request)
+        self.assertEqual(request.headers['Content-MD5'], expected_md5)
+        self.assertNotIn('X-Amz-Checksum-CRC32', request.headers)
+        self.assertNotIn('x-amz-sdk-checksum-algorithm', request.headers)
+
+        # Existing Content-MD5 should not be overwritten, while CRC32 headers are still stripped.
+        existing = SimpleNamespace(
+            body=body,
+            headers={'content-md5': 'custom-md5==', 'x-amz-checksum-crc32': 'BBBBBB=='},
+        )
+        _ensure_delete_objects_content_md5(existing)
+        self.assertEqual(existing.headers['content-md5'], 'custom-md5==')
+        self.assertNotIn('x-amz-checksum-crc32', existing.headers)
+
+    def test_dogecloud_connection_registers_delete_objects_md5_hook(self):
+        registered = []
+        delete_calls = []
+
+        class FakeEvents:
+            def register(self, event_name, handler):
+                registered.append((event_name, handler))
+
+        class FakeClient:
+            meta = SimpleNamespace(events=FakeEvents())
+
+            def delete_objects(self, **kwargs):
+                delete_calls.append(kwargs)
+                return {'Errors': [{'Key': 'Demo/b.pak'}]}
+
+        store = object.__new__(DogeCloudStore)
+        store.config = DogeCloudConfig(bucket='demo', access_key='ak', secret_key='sk')
+        store._lock = threading.RLock()
+        store._secrets = {'ak', 'sk'}
+        store._client = None
+        store._bucket = ''
+        store._expired_at = 0
+        store._client_error = RuntimeError
+        store._upload_error = RuntimeError
+        store._config_cls = lambda **kwargs: kwargs
+        store._checksum_options = {'request_checksum_calculation': 'when_required'}
+        store._make_client = lambda *_args, **_kwargs: FakeClient()
+        store._fetch_token = lambda: (
+            ('tmp-ak', 'tmp-sk', 'tmp-token'),
+            int(time.time()) + 3600,
+            [{'name': 'demo', 's3Bucket': 's3-demo', 's3Endpoint': 'https://cos.ap-shanghai.myqcloud.com'}],
+        )
+
+        failed = store.delete_objects(['Demo/a.pak', 'Demo/b.pak'])
+        self.assertEqual(failed, ['Demo/b.pak'])
+        self.assertEqual(registered, [('before-sign.s3.DeleteObjects', _ensure_delete_objects_content_md5)])
+        self.assertEqual(len(delete_calls), 1)
+        self.assertEqual(delete_calls[0]['Bucket'], 's3-demo')
+        self.assertEqual(
+            delete_calls[0]['Delete'],
+            {'Objects': [{'Key': 'Demo/a.pak'}, {'Key': 'Demo/b.pak'}], 'Quiet': True},
+        )
 
 
 if __name__ == '__main__':
