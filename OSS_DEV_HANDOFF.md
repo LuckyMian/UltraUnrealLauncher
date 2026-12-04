@@ -1,18 +1,17 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前占用中）**：
-> 本主机正在执行 **新插件 `AutoPack（自动打包）` 与 OSS 插件改造**（详见 [docs/DEV_PLAN_AUTOPACK.md](docs/DEV_PLAN_AUTOPACK.md)），当前阶段：**阶段 1～2（开发与验证中）**。
->
-> - **预计改动 `plugins/oss_publisher/` 范围**：
->   - `plugins/oss_publisher/config_store.py`：预设字段新增 `svn_url`（默认空，兼容老预设）
->   - `plugins/oss_publisher/page.py`：「本地打包」页签第 1 行新增「SVN 仓库地址」输入框与「从工程读取」快捷回填
->   - `plugins/oss_publisher/slimming/operations.py` & `vcs_backend.py`：增强空目录 / 瘦身无 `.svn` 态的初始化拉取并保护 `PakManifest.json`
->   - `plugins/oss_publisher/__init__.py`：通过 `PluginContext.register_service("oss.publisher", ...)` 暴露预设读取、状态检测与受控 Worker 调度服务（供 `plugins/auto_pack/` 无硬导入调用）
-> - **协作提示**：请暂缓修改上述 `plugins/oss_publisher/` 文件，待本主机完成测试验证并更新本文档释放占用后再合入。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机针对 **新插件 `AutoPack（自动打包）` 与 OSS 插件改造**（[docs/DEV_PLAN_AUTOPACK.md](docs/DEV_PLAN_AUTOPACK.md)）的编码实现与离线验收已全部完成（新增 18 项单测/集成测试 + 58 项回归测试共 **76/76 全部通过**，跨插件零硬导入扫描 0 违规；真实 UE 工程真机联调待后续工程恢复编译后进行）。推送本次释放声明后当前跨主机占用即释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+0. **新插件 `AutoPack（自动打包）` 与 OSS 第 1 行新增 SVN 仓库地址 + 服务底座**（[docs/DEV_PLAN_AUTOPACK.md](docs/DEV_PLAN_AUTOPACK.md)）
+   - `plugins/oss_publisher/`：`config_store.py` 与 `page.py` 在「本地打包」第 1 行新增 `svn_url`（支持「从工程读取」与自动回填、预设导入导出兼容）；`slimming/operations.py` 增强无 `.svn` / 空目录初始化拉取并保护残留 `PakManifest.json`；新增 `service.py` 并在 `__init__.py` 注册 `oss.publisher` 服务；
+   - `plugins/engine_manager/__init__.py` 与 `plugins/vcs_manager/__init__.py`：分别补充 `discover_toolchains`、`vcs.checker` 无界面辅助方法与 `vcs.profiles` 服务；
+   - `plugins/auto_pack/`：完整实现 8+1 步自动决策引擎、9 节点自适应折行可视化流程图、异步状态机编排与步骤 8 发布前检查暂留门禁（严禁误上传），零跨插件硬导入；
+   - 已通过 `tests/test_oss_svn_url_and_services.py`、`tests/test_auto_pack_decision.py`、`tests/test_auto_pack_plugin.py`（18/18）及 58 项既有回归测试（总计 76/76）。
 
 1. **默认多吉云、远端工程移除与远端瘦身**（[docs/DEV_PLAN_OSS_REMOTE_MANAGEMENT.md](docs/DEV_PLAN_OSS_REMOTE_MANAGEMENT.md)）
    - 已合入并推送至 `origin/master`（`71a16cb`）。
