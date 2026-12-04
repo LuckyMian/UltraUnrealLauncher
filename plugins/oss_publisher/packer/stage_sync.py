@@ -471,10 +471,8 @@ def merge_ufs_manifest_entries(
         if key not in existing_seen:
             existing_seen.add(key)
             normalized_existing.append(rel)
-    effective_shader_formats = (
-        shader_formats if shader_formats is not None else _infer_shader_formats_from_rels(normalized_existing)
-    )
-    cooked_rels = collect_cooked_ufs_rels(cooked, shader_formats=effective_shader_formats, cancel_event=cancel_event)
+    effective_shader_formats = shader_formats
+    cooked_rels = collect_cooked_ufs_rels(cooked, shader_formats=None, cancel_event=cancel_event)
     resolved_project = project_name or next(
         (p.split("/", 1)[0] for p in normalized_existing + cooked_rels if p.split("/", 1)[0].lower() != "engine"),
         "",
@@ -485,9 +483,6 @@ def merge_ufs_manifest_entries(
     for rel in normalized_existing:
         _check_cancel(cancel_event)
         if prune_missing:
-            if _is_unselected_shader_rel(rel, shader_formats):
-                removed.append(rel)
-                continue
             source = _source_for(rel, cooked, cooked, engine, project, resolved_project, include_stage=False)
             if source is None:
                 removed.append(rel)
@@ -499,6 +494,14 @@ def merge_ufs_manifest_entries(
         _check_cancel(cancel_event)
         key = rel.lower()
         if key not in kept_keys:
+            # 若明确指定了 shader_formats 且磁盘文件是未选着色器，但在 guards 要求下必须纳入存在的全局着色器，
+            # 这里仍应按磁盘实际存在的 Cooked 文件如实同步，避免与 guards.check_required_global_artifacts / 基线冲突。
+            if effective_shader_formats and _is_unselected_shader_rel(rel, effective_shader_formats):
+                # 仅当不是 guards 强制要求的全局着色器（如 ShaderAssetInfo）时才跳过；
+                # GlobalShaderCache / ShaderArchive / ShaderTypeInfo 只要仍存在于 Saved/Cooked 均须保留。
+                filename = rel.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                if filename.startswith("shaderassetinfo-"):
+                    continue
             kept.append(rel)
             kept_keys.add(key)
             added.append(rel)

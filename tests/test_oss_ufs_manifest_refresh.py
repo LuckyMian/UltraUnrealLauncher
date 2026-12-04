@@ -160,11 +160,11 @@ class TestUfsManifestRefresh(unittest.TestCase):
             self.assertIn("Demo/Content/Maps/test.uexp", top_paths)
             self.assertIn("Demo/Content/Maps/main.umap", top_paths)
 
-    def test_full_cook_refresh_prunes_removed_entries_and_unselected_shaders(self):
+    def test_full_cook_refresh_prunes_removed_entries_and_keeps_existing_disk_shaders(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             project, engine, cooked, manifest_path = self._create_project(root)
-            # 在旧清单里塞入一个已被删掉的旧资产和未选中的 SM5 着色器
+            # 在旧清单里塞入一个已被删掉的旧资产和已删掉的 SM5 着色器（全量 Cook 清空后磁盘上已不存在）
             _write(
                 manifest_path,
                 (
@@ -176,7 +176,6 @@ class TestUfsManifestRefresh(unittest.TestCase):
                     "Demo/Content/OldDeleted.uasset\n"
                 ).encode("utf-8"),
             )
-            _write(cooked / "Engine" / "GlobalShaderCache-PCD3D_SM5.bin", b"stale-sm5")
 
             res = refresh_ufs_manifest(
                 [manifest_path],
@@ -193,6 +192,21 @@ class TestUfsManifestRefresh(unittest.TestCase):
             self.assertIn("Engine/Config/Base.ini", entries)
             self.assertNotIn("Demo/Content/OldDeleted.uasset", entries)
             self.assertNotIn("Engine/GlobalShaderCache-PCD3D_SM5.bin", entries)
+
+            # 若磁盘上仍存在历史 SM5 着色器（增量 Cook 未清空旧 SM5），刷新不得将其删除，防止 PATCH 触发 ERR_SHADOWED_SENSITIVE_DELETE
+            _write(cooked / "Engine" / "GlobalShaderCache-PCD3D_SM5.bin", b"existing-sm5")
+            res2 = refresh_ufs_manifest(
+                [manifest_path],
+                cooked,
+                engine_root=engine,
+                project_root=project,
+                project_name="Demo",
+                shader_formats=("SM6",),
+            )
+            self.assertTrue(res2.updated)
+            self.assertEqual(res2.added, 1)
+            self.assertEqual(res2.removed, 0)
+            self.assertIn("Engine/GlobalShaderCache-PCD3D_SM5.bin", parse_manifest(manifest_path))
 
     def test_pack_preview_fallback_merges_external_cooked_files_without_writing_disk_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
