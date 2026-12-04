@@ -10,7 +10,7 @@
 1. **默认多吉云、远端工程移除与远端瘦身**（[docs/DEV_PLAN_OSS_REMOTE_MANAGEMENT.md](docs/DEV_PLAN_OSS_REMOTE_MANAGEMENT.md)）
    - 已合入并推送至 `origin/master`（`71a16cb`）。
 2. **`bug-002`：「项目瘦身」扫描体积报错修复 & `release` 删除保护 `PakManifest.json` 与远端基线复用发布**（[docs/bug/bug-002.md](docs/bug/bug-002.md)）
-   - 已完成实现、54 项 OSS 单元测试、GUI 冒烟测试及 `BJ_JiuKeShu` 真实 `WorkerJob` 扫描验收，推送至独立分支 **`origin/fix/oss-bug-002-slimming`**（审阅后可直接合并入 `master`）。
+   - 已完成实现、54 项 OSS 单元测试、GUI 冒烟测试及 `BJ_JiuKeShu` 真实 `WorkerJob` 扫描验收，已合并并推送至 **`origin/master`**（`79333fb`）。
 
 - **通俗说明文档**：[SIMPLE_DEVDOC.MD](SIMPLE_DEVDOC.MD)
 - **备注**：历史分支 `feat/oss-multiprocess-cook` 仍暂缓合入 `master`。
