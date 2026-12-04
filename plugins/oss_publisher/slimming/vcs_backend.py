@@ -181,18 +181,6 @@ def parse_svn_info_xml(xml_text: str) -> dict[str, str]:
 PLUGIN_CACHE_DIRS = frozenset({'intermediate', 'binaries', 'saved', 'deriveddatacache'})
 
 
-def classify_svn_commit_error(error_text: str) -> str:
-    """根据 svn commit / add / cleanup 错误输出归类失败原因。"""
-    text = (error_text or '').casefold()
-    if any(token in text for token in ('e170004', 'e155011', 'e160028', 'out of date')):
-        return 'out_of_date'
-    if any(token in text for token in ('e155015', 'remains in conflict', 'conflict')):
-        return 'conflict'
-    if any(token in text for token in ('e155004', 'working copy locked', "run 'svn cleanup'")):
-        return 'locked'
-    return 'commit_failed'
-
-
 def _is_core_or_release_path(full_path: Path, project_root: Path, release_dir: Path) -> tuple[bool, bool]:
     """返回 (in_release, is_relevant_for_unversioned)。"""
     in_release = is_subpath(full_path, release_dir)
@@ -312,7 +300,7 @@ class VcsSlimBackend:
 
 
 class SvnSlimBackend(VcsSlimBackend):
-    """SVN 项目瘦身后端：预检、自动提交、Cleanup 瘦身、双模式还原。"""
+    """SVN 项目瘦身后端：只读状态门禁、Cleanup 瘦身与双模式还原（提交/更新统一复用 vcs.checker）。"""
 
     vcs_name = 'svn'
 
@@ -420,100 +408,6 @@ class SvnSlimBackend(VcsSlimBackend):
             dirty_items=dirty_items,
             release_dirty_count=release_dirty_count,
         )
-
-    def commit_dirty(
-        self,
-        report: SvnCheckReport,
-        commit_message: str,
-        *,
-        emit: Callable[[dict], None] | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> None:
-        svn_exe = self._require_svn()
-        message = (commit_message or '').strip() or 'chore(release): 瘦身前提交本地改动与 release 产物'
-
-        wc_targets: list[str] = []
-        if report.wc_root:
-            wc_targets.append(report.wc_root)
-        if report.release_wc_root and normalize_path_key(report.release_wc_root) != normalize_path_key(report.wc_root):
-            wc_targets.append(report.release_wc_root)
-
-        if report.locked:
-            for wc in wc_targets:
-                code, out, err = run_svn_command(
-                    svn_exe,
-                    ['cleanup', '--non-interactive', wc],
-                    emit=emit,
-                    cancel_event=cancel_event,
-                    stream_output=True,
-                )
-                if code != 0:
-                    err_text = err.strip() or out.strip()
-                    reason = classify_svn_commit_error(err_text)
-                    raise SlimError(
-                        f'提交前 svn cleanup 失败：{err_text}',
-                        'ERR_SVN_CLEANUP',
-                        details={
-                            'reason': reason,
-                            'needs_update': False,
-                            'wc_root': wc,
-                            'raw_error': err_text,
-                        },
-                    )
-
-        # 将未纳入版本控制的文件（特别是 release 下的新产物）先执行 svn add
-        unversioned_paths = [item.full_path for item in report.dirty_items if item.status == 'unversioned']
-        if unversioned_paths:
-            chunk_size = 40
-            for idx in range(0, len(unversioned_paths), chunk_size):
-                chunk = unversioned_paths[idx:idx + chunk_size]
-                code, out, err = run_svn_command(
-                    svn_exe,
-                    ['add', '--force', '--parents', '--non-interactive', *chunk],
-                    emit=emit,
-                    cancel_event=cancel_event,
-                    stream_output=True,
-                )
-                if code != 0:
-                    err_text = err.strip() or out.strip()
-                    reason = classify_svn_commit_error(err_text)
-                    raise SlimError(
-                        f'执行 svn add 失败：{err_text}',
-                        'ERR_SVN_ADD',
-                        details={
-                            'reason': reason,
-                            'needs_update': reason in {'out_of_date', 'conflict'},
-                            'wc_root': report.wc_root,
-                            'raw_error': err_text,
-                        },
-                    )
-
-        # 按工作副本分组提交
-        for wc in wc_targets:
-            wc_items = [item for item in report.dirty_items if is_subpath(Path(item.full_path), Path(wc))]
-            if not wc_items:
-                continue
-            code, out, err = run_svn_command(
-                svn_exe,
-                ['commit', '--non-interactive', '-m', message, wc],
-                emit=emit,
-                cancel_event=cancel_event,
-                stream_output=True,
-            )
-            if code != 0:
-                err_text = err.strip() or out.strip()
-                reason = classify_svn_commit_error(err_text)
-                err_code = 'ERR_SVN_OUT_OF_DATE' if reason == 'out_of_date' else 'ERR_SVN_COMMIT'
-                raise SlimError(
-                    f'执行 svn commit 失败：{err_text}',
-                    err_code,
-                    details={
-                        'reason': reason,
-                        'needs_update': reason in {'out_of_date', 'conflict'},
-                        'wc_root': wc,
-                        'raw_error': err_text,
-                    },
-                )
 
     def cleanup_repository(
         self,

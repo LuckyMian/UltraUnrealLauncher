@@ -1,4 +1,4 @@
-"""项目瘦身核心编排：扫描、SVN 预检/自动提交续跑、安全删除、Cleanup 与双模式还原。"""
+"""项目瘦身核心编排：扫描、SVN 只读安全门禁、安全删除、Cleanup 与双模式还原。"""
 
 from __future__ import annotations
 
@@ -247,8 +247,6 @@ def run_slim_execute(
     if not categories:
         raise SlimError('请至少勾选一个要瘦身的分类。', 'ERR_INVALID_ARGS')
 
-    auto_commit = bool(params.get('auto_commit', False))
-    commit_message = str(params.get('commit_message') or '').strip()
     project_name = str(params.get('project_name') or '').strip() or root.name
     preset_id = str(params.get('preset_id') or '')
 
@@ -262,7 +260,6 @@ def run_slim_execute(
     preserve_pak_manifest = bool(params.get('preserve_pak_manifest', True))
     needs_svn_guard = bool(set(categories) - {CAT_SAVED})
 
-    committed_before_slim = False
     report = None
 
     if needs_svn_guard:
@@ -277,26 +274,11 @@ def run_slim_execute(
                 'ERR_NO_SVN',
             )
         if not report.clean:
-            if not auto_commit:
-                raise SlimError(
-                    f'检测到 {len(report.dirty_items)} 项未提交改动（含 release {report.release_dirty_count} 项），已硬拦截瘦身操作。',
-                    'ERR_SVN_DIRTY',
-                    details=report.to_dict(),
-                )
-            if emit:
-                emit({'event': 'log', 'level': 'info', 'message': '用户确认提交改动，开始执行 SVN 自动提交…'})
-            backend.commit_dirty(report, commit_message, emit=emit, cancel_event=cancel_event)
-            committed_before_slim = True
-            # 提交完成后必须再次复检确认 100% 干净
-            if emit:
-                emit({'event': 'log', 'level': 'info', 'message': '提交完成，正在复检 SVN 工作副本状态…'})
-            report = backend.check_status(root, rel_dir, emit=emit, cancel_event=cancel_event)
-            if not report.clean:
-                raise SlimError(
-                    f'提交后复检仍存在 {len(report.dirty_items)} 项未清理/冲突改动，已中止瘦身。',
-                    'ERR_SVN_DIRTY',
-                    details=report.to_dict(),
-                )
+            raise SlimError(
+                f'检测到 {len(report.dirty_items)} 项未提交改动（含 release {report.release_dirty_count} 项），已硬拦截瘦身操作。',
+                'ERR_SVN_DIRTY',
+                details=report.to_dict(),
+            )
 
         # 强制前置落盘：删除前必须先将 SVN 仓库地址和本地路径持久化并回读校验
         if not report.svn_url:
@@ -392,7 +374,7 @@ def run_slim_execute(
         'deleted_categories': categories,
         'deleted_paths': deleted_paths,
         'freed_bytes': total_freed,
-        'committed_before_slim': committed_before_slim,
+        'committed_before_slim': False,
         'record': updated_record.to_dict(),
         'records': [r.to_dict() for r in store.records],
     }

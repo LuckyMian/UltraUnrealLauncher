@@ -1,4 +1,4 @@
-"""「OSS 发布管理」→「项目瘦身」页签与未提交改动硬拦截弹窗。"""
+"""「OSS 发布管理」→「项目瘦身」页签（SVN 仓库检查统一复用 vcs.checker 项目检查窗口）。"""
 
 from __future__ import annotations
 
@@ -9,12 +9,10 @@ from PySide6.QtCore import QStandardPaths, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QDialog,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -51,86 +49,6 @@ def _configure_interactive_table(table: QTableWidget, labels: list[str], widths:
     table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
 
 
-class DirtySvnCommitDialog(QDialog):
-    """瘦身前检测到未提交 SVN 改动时的硬拦截确认弹窗。"""
-
-    def __init__(
-        self,
-        report: SvnCheckReport,
-        *,
-        on_open_vcs_panel: Callable[[], None] | None = None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle('检测到未提交的 SVN 改动 · 已拦截瘦身')
-        self.resize(820, 480)
-        self._report = report
-
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-
-        rel_hint = (
-            f'，其中包含 {report.release_dirty_count} 项 release 产物改动/未上库文件'
-            if report.release_dirty_count > 0
-            else ''
-        )
-        intro = QLabel(
-            f'当前项目检测到 {len(report.dirty_items)} 项未提交的 SVN 改动{rel_hint}。\n'
-            '为防止误删本地改动或未提交至 SVN 的 release 产物，已硬拦截本次瘦身。\n\n'
-            '是否先将这些改动提交到 SVN，提交完成后自动继续执行瘦身清理？'
-        )
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-
-        self.table = QTableWidget()
-        _configure_interactive_table(
-            self.table,
-            ['文件路径', 'SVN 状态', '所属区域'],
-            [440, 160, 150],
-        )
-        self.table.setRowCount(len(report.dirty_items))
-        for row, item in enumerate(report.dirty_items):
-            path_item = QTableWidgetItem(item.path)
-            path_item.setToolTip(item.full_path)
-            status_item = QTableWidgetItem(item.status_label)
-            area_item = QTableWidgetItem('release 产物（需上库）' if item.in_release else '工程目录')
-            self.table.setItem(row, 0, path_item)
-            self.table.setItem(row, 1, status_item)
-            self.table.setItem(row, 2, area_item)
-        layout.addWidget(self.table, 1)
-
-        msg_row = QHBoxLayout()
-        msg_row.addWidget(QLabel('提交说明：'))
-        self.commit_msg_edit = QLineEdit('chore(release): 瘦身前提交本地改动与 release 产物')
-        msg_row.addWidget(self.commit_msg_edit, 1)
-        layout.addLayout(msg_row)
-
-        buttons = QHBoxLayout()
-        if on_open_vcs_panel is not None:
-            open_vcs_btn = QPushButton('打开 SVN 检查面板…')
-            open_vcs_btn.clicked.connect(on_open_vcs_panel)
-            buttons.addWidget(open_vcs_btn)
-        buttons.addStretch()
-        cancel_btn = QPushButton('否，取消瘦身')
-        cancel_btn.clicked.connect(self.reject)
-        commit_btn = QPushButton('是，提交并继续瘦身')
-        commit_btn.setDefault(True)
-        commit_btn.clicked.connect(self._confirm_commit)
-        buttons.addWidget(cancel_btn)
-        buttons.addWidget(commit_btn)
-        layout.addLayout(buttons)
-
-    def _confirm_commit(self) -> None:
-        if not self.commit_msg_edit.text().strip():
-            QMessageBox.warning(self, '提示', '请填写 SVN 提交说明。')
-            return
-        self.accept()
-
-    @property
-    def commit_message(self) -> str:
-        return self.commit_msg_edit.text().strip()
-
-
 class SlimmingTab(QWidget):
     """「OSS 发布管理」第 4 个页签：项目瘦身、SVN 清理与一键还原。"""
 
@@ -154,13 +72,11 @@ class SlimmingTab(QWidget):
         self.store = SlimRecordStore(self._records_path)
         self._last_scan: SlimScanResult | None = None
         self._last_report: SvnCheckReport | None = None
-        self._pending_slim_categories: list[str] = []
         self._current_op = ''
 
         self.job = worker_job_factory(self)
         self.job.event_received.connect(self._on_worker_event)
         self.job.busy_changed.connect(self._on_busy_changed)
-        self.job.completed.connect(self._on_worker_completed)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -177,12 +93,10 @@ class SlimmingTab(QWidget):
 
         top_btns = QHBoxLayout()
         self.scan_btn = QPushButton('扫描体积')
-        self.check_svn_btn = QPushButton('SVN 状态预检')
+        self.check_svn_btn = QPushButton('项目检查 (SVN)…')
         self.cleanup_svn_btn = QPushButton('清理 SVN 仓库 (Cleanup)')
         self.cleanup_svn_btn.setToolTip('执行 svn cleanup --vacuum-pristines，回收 .svn 历史冗余缓存以缩小体积')
-        self.open_vcs_btn = QPushButton('打开 SVN 面板…')
-        self.open_vcs_btn.setVisible(self._has_vcs_service())
-        for btn in (self.scan_btn, self.check_svn_btn, self.cleanup_svn_btn, self.open_vcs_btn):
+        for btn in (self.scan_btn, self.check_svn_btn, self.cleanup_svn_btn):
             top_btns.addWidget(btn)
         top_btns.addStretch()
         info_layout.addLayout(top_btns)
@@ -246,7 +160,6 @@ class SlimmingTab(QWidget):
         self.scan_btn.clicked.connect(self.start_scan)
         self.check_svn_btn.clicked.connect(self.start_check_svn)
         self.cleanup_svn_btn.clicked.connect(self.start_cleanup_svn)
-        self.open_vcs_btn.clicked.connect(self._open_vcs_panel)
         self.execute_slim_btn.clicked.connect(self.start_slim)
         self.restore_current_btn.clicked.connect(self.start_restore_current)
         self.cancel_btn.clicked.connect(self.job.cancel)
@@ -318,7 +231,12 @@ class SlimmingTab(QWidget):
             self.target_label.setText(f'当前工程：{root}\nRelease 目录：{rel}')
         else:
             self.target_label.setText('未选择 UE 工程根目录（请先在「本地打包」页签填写或选择预设）。')
-        self.open_vcs_btn.setVisible(self._has_vcs_service())
+        if self._has_vcs_service():
+            self.check_svn_btn.setText('项目检查 (SVN)…')
+            self.check_svn_btn.setToolTip('打开统一「SVN 项目检查」窗口，检查仓库状态、提交改动、拉取更新与解决冲突')
+        else:
+            self.check_svn_btn.setText('SVN 状态预检')
+            self.check_svn_btn.setToolTip('检查本地 SVN 工作副本是否存在未提交改动（未启用版本控制插件时的只读检查）')
 
     def _base_params(self) -> dict:
         info = self._get_target_info()
@@ -440,6 +358,9 @@ class SlimmingTab(QWidget):
             QMessageBox.information(self, '提示', '请先在「本地打包」页签填写或选择 UE 工程根目录。')
             return
         self.sync_context_display()
+        if self._has_vcs_service():
+            self._open_vcs_panel(target_root=params['project_root'])
+            return
         self._start_op('slim_check_svn', params, '正在检查 SVN 工作副本与 release 状态…')
 
     def start_cleanup_svn(self) -> None:
@@ -483,9 +404,7 @@ class SlimmingTab(QWidget):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self._pending_slim_categories = list(categories)
         params['categories'] = categories
-        params['auto_commit'] = False
         params['preserve_pak_manifest'] = self.preserve_pak_manifest_checkbox.isChecked()
         self._start_op('slim_execute', params, '正在执行瘦身前检查与清理…')
 
@@ -637,87 +556,44 @@ class SlimmingTab(QWidget):
             if code == 'ERR_SVN_DIRTY' and self._current_op == 'slim_execute':
                 self._handle_dirty_svn_intercept(event.get('details') or {})
                 return
-            if (
-                code in {'ERR_SVN_OUT_OF_DATE', 'ERR_SVN_COMMIT', 'ERR_SVN_ADD', 'ERR_SVN_CLEANUP'}
-                and self._current_op == 'slim_execute'
-            ):
-                self._handle_svn_commit_failed(code, message, event.get('details') or {})
-                return
             self.status_label.setText(f'失败：{message}')
             if code != 'ERR_CANCELLED':
                 QMessageBox.warning(self, '操作未完成', message)
 
-    def _handle_svn_commit_failed(self, code: str, message: str, details: dict) -> None:
-        reason = str(details.get('reason') or ('out_of_date' if code == 'ERR_SVN_OUT_OF_DATE' else 'commit_failed'))
-        wc_root = str(details.get('wc_root') or '').strip()
-        raw_error = str(details.get('raw_error') or message).strip()
-
-        if reason == 'out_of_date':
-            title = 'SVN 提交失败 · 需要先更新'
-            summary = '瘦身前自动提交失败：本地 SVN 工作副本已过期（out of date），需要先执行更新（SVN Update）后再提交。'
-            status_text = '瘦身已中止：SVN 工作副本已过期，请先更新后再重新瘦身。'
-        elif reason == 'conflict':
-            title = 'SVN 提交失败 · 存在冲突'
-            summary = '瘦身前自动提交失败：SVN 工作副本存在冲突，需要先更新并解决冲突后再提交。'
-            status_text = '瘦身已中止：SVN 存在冲突，请先在仓库检查面板中解决。'
-        elif reason == 'locked':
-            title = 'SVN 提交失败 · 工作副本已锁定'
-            summary = '瘦身前自动提交失败：SVN 工作副本处于锁定状态，需要先清理锁定或更新后再提交。'
-            status_text = '瘦身已中止：SVN 工作副本已锁定，请先清理并更新。'
-        else:
-            title = 'SVN 提交失败 · 建议更新并检查仓库'
-            summary = '瘦身前自动提交失败，可能需要先更新（SVN Update）或检查工作副本状态后再提交。'
-            status_text = '瘦身已中止：SVN 提交失败，请先更新或检查仓库后再试。'
-
-        self.status_label.setText(status_text)
-
-        if self._has_vcs_service():
-            reply = QMessageBox.question(
-                self,
-                title,
-                f'{summary}\n\n是否现在跳转到「SVN 仓库检查」面板进行更新与处理？\n\n错误详情：\n{raw_error}',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                self._open_vcs_panel(target_root=wc_root)
-            return
-
-        QMessageBox.warning(
-            self,
-            title,
-            f'{summary}\n\n请先手动执行 SVN Update 或检查仓库后再重试瘦身。\n\n错误详情：\n{raw_error}',
-        )
-
     def _handle_dirty_svn_intercept(self, details: dict) -> None:
         report = SvnCheckReport.from_dict(details)
         self._last_report = report
-        self.status_label.setText(
-            f'已硬拦截瘦身：存在 {len(report.dirty_items)} 项未提交改动（含 release {report.release_dirty_count} 项）。'
+        dirty_count = len(report.dirty_items)
+        rel_count = report.release_dirty_count
+        self.svn_label.setText(
+            f'SVN 仓库：{report.svn_url or "当前工程"}（r{report.revision or "?"}） | '
+            f'状态：有 {dirty_count} 项未提交（含 release {rel_count} 项）'
         )
-        dialog = DirtySvnCommitDialog(
-            report,
-            on_open_vcs_panel=self._open_vcs_panel if self._has_vcs_service() else None,
-            parent=self,
-        )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            params = self._base_params()
-            params['categories'] = list(self._pending_slim_categories)
-            params['auto_commit'] = True
-            params['commit_message'] = dialog.commit_message
-            if not self.job.busy:
-                self._start_op('slim_execute', params, '正在自动提交 SVN 改动并继续执行项目瘦身…')
-            else:
-                self._deferred_resume_params = params
-        else:
-            self._deferred_resume_params = None
 
-    def _on_worker_completed(self, _ok: bool) -> None:
-        resume = getattr(self, '_deferred_resume_params', None)
-        if resume is not None:
-            self._deferred_resume_params = None
-            self._start_op('slim_execute', resume, '正在自动提交 SVN 改动并继续执行项目瘦身…')
+        if self._has_vcs_service():
+            only_release_dirty = bool(
+                report.release_wc_root
+                and dirty_count > 0
+                and rel_count == dirty_count
+            )
+            target_root = report.release_wc_root if only_release_dirty else (report.wc_root or '')
+            self.status_label.setText(
+                f'已拦截瘦身：检测到 {dirty_count} 项未提交改动（含 release {rel_count} 项），'
+                '已弹出「SVN 项目检查」窗口，请先提交/更新后再执行瘦身。'
+            )
+            self._open_vcs_panel(target_root=target_root)
+            return
+
+        self.status_label.setText(
+            f'已硬拦截瘦身：存在 {dirty_count} 项未提交改动（含 release {rel_count} 项）。'
+        )
+        QMessageBox.warning(
+            self,
+            '检测到未提交的 SVN 改动 · 已拦截瘦身',
+            f'当前项目检测到 {dirty_count} 项未提交的 SVN 改动（含 release {rel_count} 项）。\n\n'
+            '为防止误删本地改动或未上库的 release 产物，已拦截本次瘦身。\n'
+            '请先完成 SVN 提交与更新后再重新执行瘦身。',
+        )
 
     def shutdown(self) -> None:
-        self._deferred_resume_params = None
         self.job.shutdown()
