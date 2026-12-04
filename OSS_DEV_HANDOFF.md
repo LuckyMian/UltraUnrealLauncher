@@ -1,7 +1,14 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者**：
-> 本主机针对 **`plugins/oss_publisher/slimming/`（项目瘦身子模块）** 的 **`bug-007`（移除重复 SVN 提交流程，统一复用 `vcs.checker`「SVN 项目检查」窗口）** 已完成代码重构与 11 项瘦身测试、76 项 OSS 单元测试、28 项插件集成测试验证，推送本次提交后当前占用即释放。
+> **致另一台开发主机 / 协作者（当前占用中）**：
+> 本主机正在执行 **新插件 `AutoPack（自动打包）` 与 OSS 插件改造**（详见 [docs/DEV_PLAN_AUTOPACK.md](docs/DEV_PLAN_AUTOPACK.md)），当前阶段：**阶段 1～2（开发与验证中）**。
+>
+> - **预计改动 `plugins/oss_publisher/` 范围**：
+>   - `plugins/oss_publisher/config_store.py`：预设字段新增 `svn_url`（默认空，兼容老预设）
+>   - `plugins/oss_publisher/page.py`：「本地打包」页签第 1 行新增「SVN 仓库地址」输入框与「从工程读取」快捷回填
+>   - `plugins/oss_publisher/slimming/operations.py` & `vcs_backend.py`：增强空目录 / 瘦身无 `.svn` 态的初始化拉取并保护 `PakManifest.json`
+>   - `plugins/oss_publisher/__init__.py`：通过 `PluginContext.register_service("oss.publisher", ...)` 暴露预设读取、状态检测与受控 Worker 调度服务（供 `plugins/auto_pack/` 无硬导入调用）
+> - **协作提示**：请暂缓修改上述 `plugins/oss_publisher/` 文件，待本主机完成测试验证并更新本文档释放占用后再合入。
 
 ---
 
