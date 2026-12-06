@@ -160,7 +160,7 @@ class HardwarePage(QWidget):
 
 
 class HardwareInfoPlugin(LauncherPlugin):
-    info = PluginInfo("hardware.info", "硬件设备信息", "读取本机硬件配置并一键复制", order=0)
+    info = PluginInfo("hardware.info", "硬件设备信息", "读取本机硬件配置并一键复制", version="1.0", order=0)
 
     def create_widget(self, context: PluginContext) -> QWidget:
         self.page = HardwarePage(context)

@@ -395,7 +395,7 @@ class ProjectPage(QWidget):
 
 
 class ProjectManagerPlugin(LauncherPlugin):
-    info = PluginInfo("project.manager", "工程管理", "发现本机 UE 工程、手动添加及管理最近工程", order=6)
+    info = PluginInfo("project.manager", "工程管理", "发现本机 UE 工程、手动添加及管理最近工程", version="1.0", order=6)
 
     def create_widget(self, context):
         self.page = ProjectPage(context)

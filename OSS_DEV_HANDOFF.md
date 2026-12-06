@@ -1,14 +1,13 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前占用中）**：
-> 本主机正在执行 **UUL 全插件版本规范落地**（[docs/DEV_PLAN_PLUGIN_VERSIONING.md](docs/DEV_PLAN_PLUGIN_VERSIONING.md)），预计改动 `plugins/oss_publisher/` 的范围仅限于：
-> - 新增 `plugins/oss_publisher/README.md`（确立 `1.0` 基线版本与更新日志）；
-> - 更新 `plugins/oss_publisher/__init__.py` 中 `PluginInfo.version` 为 `"1.0"`。
-> 不涉及业务核心逻辑改动，预计很快完成并在验证后释放占用。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机已完成 **UUL 全插件版本规范落地**（[docs/DEV_PLAN_PLUGIN_VERSIONING.md](docs/DEV_PLAN_PLUGIN_VERSIONING.md)），为 `plugins/oss_publisher/` 新增 `README.md` 并将 `PluginInfo.version` 同步为 `"1.0"`，全部验证测试通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **全插件独立版本规范与 `README.md` 基线建立**（[docs/DEV_PLAN_PLUGIN_VERSIONING.md](docs/DEV_PLAN_PLUGIN_VERSIONING.md)）：已为 `plugins/oss_publisher/` 及全部 9 个插件建立 `README.md`（基线版本 `1.0`）、同步 `PluginInfo.version` 并在 `AGENTS.md` 写入版本更新规则，新增 `tests/test_plugin_versions.py` 验证通过。
 
 - **`cooker.py` 孤立 Cooked 清理误删 `ShaderAssetInfo-*.assetinfo.json` 导致 IoStore 崩溃修复 & `AutoPack` 4 项问题修复**（[docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md](docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md)）：已完成并合入 `master`。
 

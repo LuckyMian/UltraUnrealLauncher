@@ -728,6 +728,7 @@ class VcsManagerPlugin(LauncherPlugin):
         "vcs.manager",
         "版本控制",
         "SVN 仓库全局管理、冲突解决、过滤规则初始化与工具环境设置",
+        version="1.0",
         order=8,
     )
 

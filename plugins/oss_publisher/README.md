@@ -1,0 +1,18 @@
+# OSS 发布管理（`oss_publisher`）
+
+- **插件 ID**：`oss.publisher`
+- **当前版本**：`1.0`
+- **最近更新**：`2026-12-06`
+
+## 功能简介
+
+提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
+
+## 更新日志
+
+### v1.0（2026-12-06）
+- 确立插件 `1.0` 版本基线，汇总当前核心能力：
+  - **本地构建与 Cook**：支持 Editor 目标编译与 MSVC 工具链选择、Build+Stage 无头构建、SM5/SM6 着色器格式勾选、全量 Cook 前清理与 Stage 后孤立 Cooked 清理（保护 `ShaderAssetInfo` 与增量元数据）、Cook 后自动刷新 UFS 清单与大小写同步。
+  - **分包打包与增量预览**：支持 UnrealPak / IoStore 分包（`FULL` / `COMPACT` / `PATCH` 策略）、文件级增量哈希缓存与实时进度条、变更归因与差异对比弹窗，以及 `PATCH` 模式下本地缺失基础分包自动补打（发布时复用远端不重复上传）。
+  - **云端发布与远端管理**：默认支持多吉云（兼容阿里云 OSS）、发布后自动刷新多吉云 `latest.json` CDN 缓存、多吉云批量删除 `Content-MD5` 兼容处理、远端工程移除与远端瘦身（仅保留最新版本）。
+  - **项目瘦身与配置管理**：支持多预设管理与导入导出、「本地打包」第 1 行 SVN 仓库地址配置、按目录统计与清理（保护并备份 `PakManifest.json`）、SVN 离线 `revert` / 远端 `checkout` 还原，以及联动「版本控制」统一项目检查。

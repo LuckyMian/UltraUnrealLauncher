@@ -5,7 +5,7 @@ from launcher.plugin_api import LauncherPlugin, PluginContext, PluginInfo
 
 
 class DebugActionsPlugin(LauncherPlugin):
-    info = PluginInfo("debug.actions", "Debug · 交互测试", "测试按钮、文本输入和页面状态保留", order=20)
+    info = PluginInfo("debug.actions", "Debug · 交互测试", "测试按钮、文本输入和页面状态保留", version="1.0", order=20)
 
     def create_widget(self, context: PluginContext) -> QWidget:
         page = QWidget()

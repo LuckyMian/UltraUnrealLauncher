@@ -306,7 +306,7 @@ class EnginePage(QWidget):
 
 
 class EngineManagerPlugin(LauncherPlugin):
-    info = PluginInfo("engine.manager", "引擎管理", "扫描本机 Unreal Engine 版本并管理手动路径", order=5)
+    info = PluginInfo("engine.manager", "引擎管理", "扫描本机 Unreal Engine 版本并管理手动路径", version="1.0", order=5)
 
     def create_widget(self, context):
         self.context = context

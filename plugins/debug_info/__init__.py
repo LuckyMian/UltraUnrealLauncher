@@ -8,7 +8,7 @@ from launcher.plugin_api import LauncherPlugin, PluginContext, PluginInfo
 
 
 class DebugInfoPlugin(LauncherPlugin):
-    info = PluginInfo("debug.info", "Debug · 运行信息", "查看运行环境并验证插件刷新", order=10)
+    info = PluginInfo("debug.info", "Debug · 运行信息", "查看运行环境并验证插件刷新", version="1.0", order=10)
 
     def create_widget(self, context: PluginContext) -> QWidget:
         page = QWidget()

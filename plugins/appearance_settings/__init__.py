@@ -300,7 +300,7 @@ class AppearanceSettingsPlugin(LauncherPlugin):
         "appearance.settings",
         "外观设置",
         "选择 PyDracula 风格皮肤、全局字体与自定义顶栏外观",
-        version="0.2.0",
+        version="1.0",
         order=8,
     )
 
