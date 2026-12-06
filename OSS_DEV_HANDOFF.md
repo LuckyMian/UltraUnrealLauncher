@@ -1,11 +1,16 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机针对 **`cooker.py` 孤立 Cooked 清理误删 `ShaderAssetInfo-*.assetinfo.json` 导致 IoStore 崩溃修复 & `AutoPack` 4 项问题修复**（[docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md](docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md)）的编码实现与单元测试已全部完成（103/103 通过），推送本次释放声明后当前跨主机占用即释放。
+> **致另一台开发主机 / 协作者（当前占用中）**：
+> 本主机正在执行 **UUL 全插件版本规范落地**（[docs/DEV_PLAN_PLUGIN_VERSIONING.md](docs/DEV_PLAN_PLUGIN_VERSIONING.md)），预计改动 `plugins/oss_publisher/` 的范围仅限于：
+> - 新增 `plugins/oss_publisher/README.md`（确立 `1.0` 基线版本与更新日志）；
+> - 更新 `plugins/oss_publisher/__init__.py` 中 `PluginInfo.version` 为 `"1.0"`。
+> 不涉及业务核心逻辑改动，预计很快完成并在验证后释放占用。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **`cooker.py` 孤立 Cooked 清理误删 `ShaderAssetInfo-*.assetinfo.json` 导致 IoStore 崩溃修复 & `AutoPack` 4 项问题修复**（[docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md](docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md)）：已完成并合入 `master`。
 
 - **`PATCH` 模式下本地缺失分包自动补打（不上传 OSS）与 UFS 清单大小写同步**（[docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md](docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md)）
   - `plugins/oss_publisher/packer/manifest.py`：`PakManifest` 新增可选字段 `remote_reused_artifacts` 持久化记录仅本地补打、发布强制复用远端的产物；
