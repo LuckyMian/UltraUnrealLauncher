@@ -14,14 +14,22 @@ def _plugin_class():
         )
 
         def __init__(self):
+            self.context = None
             self.page = None
+            self.service = None
 
         def create_widget(self, context):
             from .page import OssPublisherPage
+            from .service import OssPublisherService
+            self.context = context
             self.page = OssPublisherPage(context)
+            self.service = OssPublisherService(lambda: self.page)
+            context.register_service('oss.publisher', self.service, owner_id=self.info.id)
             return self.page
 
         def shutdown(self):
+            if self.context is not None:
+                self.context.unregister_owner(self.info.id)
             if self.page is not None:
                 self.page.shutdown()
 

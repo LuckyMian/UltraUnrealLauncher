@@ -55,6 +55,7 @@ class PakManifest:
     built_at: str | None = None
     build_fingerprint: str | None = None
     artifact_hashes: dict[str, dict] = field(default_factory=dict)
+    remote_reused_artifacts: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         data = {
@@ -86,6 +87,7 @@ class PakManifest:
             "built_at": self.built_at,
             "build_fingerprint": self.build_fingerprint,
             "artifact_hashes": {rel: dict(value) for rel, value in sorted(self.artifact_hashes.items())},
+            "remote_reused_artifacts": sorted({str(item).replace("\\", "/") for item in self.remote_reused_artifacts if str(item).strip()}) or None,
         }
         for key, value in optional.items():
             if value is not None and value != {}:
@@ -135,6 +137,7 @@ class PakManifest:
             built_at=data.get("built_at"),
             build_fingerprint=data.get("build_fingerprint"),
             artifact_hashes={str(rel): dict(value) for rel, value in (data.get("artifact_hashes", {}) or {}).items() if isinstance(value, dict)},
+            remote_reused_artifacts=sorted({str(item).replace("\\", "/") for item in (data.get("remote_reused_artifacts", []) or []) if str(item).strip()}),
         )
 
     @classmethod

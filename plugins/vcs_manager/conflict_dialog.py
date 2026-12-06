@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from .file_log_dialog import FileLogDialog
 from .runner import CommandResult, CommandRunner
-from .svn_client import SvnStatusEntry, build_cat_head_args, build_resolve_args
+from .svn_client import SvnStatusEntry, build_cat_head_args, prepare_resolve_command
 
 
 @dataclass
@@ -214,13 +214,21 @@ class ConflictResolveDialog(QDialog):
             QMessageBox.information(self, "提示", "请先选择一个或多个冲突文件。")
             return
         files = [self.items[r].entry.full_path for r in rows]
-        args = build_resolve_args(files, accept_mode)
+        args, cleanup_paths = prepare_resolve_command(files, accept_mode)
         self._pending_indices = rows
         self._pending_label = status_label
         self._set_busy(True)
         self.state_label.setText(f"正在解决 {len(rows)} 个冲突文件（{accept_mode}）…")
+        if cleanup_paths:
+            self._forward_log(f"待解决冲突共 {len(files)} 项，使用目标清单文件执行 svn resolve。", "LOG")
         self._forward_log(f"> {self.svn_exe} {' '.join(args)}", "LOG")
-        self.runner.run(self.svn_exe, args, self._on_resolve_finished, timeout_ms=120000)
+        self.runner.run(
+            self.svn_exe,
+            args,
+            self._on_resolve_finished,
+            timeout_ms=120000,
+            cleanup_paths=cleanup_paths,
+        )
 
     def _on_resolve_finished(self, result: CommandResult) -> None:
         self._set_busy(False)

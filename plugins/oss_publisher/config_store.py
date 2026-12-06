@@ -14,7 +14,7 @@ from .packer.cooker import normalize_shader_formats
 PRESET_FIELDS = frozenset({
     'id', 'preset_name', 'project_name', 'release_dir', 'storage_provider', 'endpoint', 'region', 'bucket',
     'prefix', 'cdn_base_url', 'channel', 'concurrency', 'latest_cache_control', 'local_store_dir',
-    'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
+    'svn_url', 'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
     'unrealpak_path', 'pack_mode', 'pack_strategy', 'split_pak_size_mb',
     'io_compression_format', 'cook_config', 'shader_formats', 'msvc_version', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
     'clean_cooked_before_full_cook', 'prune_orphan_cooked_after_stage',
@@ -22,6 +22,7 @@ PRESET_FIELDS = frozenset({
 LEGACY_PRESET_FIELDS = frozenset({'enable_local_pack'})
 MAX_CONFIG_BYTES = 1 << 20
 LOCAL_PACK_DEFAULTS = {
+    'svn_url': '',
     'project_root': '',
     'build_dir': '',
     'cooked_dir': '',

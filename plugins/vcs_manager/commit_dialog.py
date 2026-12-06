@@ -23,6 +23,7 @@ from .svn_client import SvnStatusEntry
 
 class CommitConfirmDialog(QDialog):
     ACTION_COMMIT = "commit"
+    ACTION_COMMIT_ONLY = "commit_only"
     ACTION_SKIP = "skip"
     ACTION_CANCEL = "cancel"
 
@@ -115,9 +116,11 @@ class CommitConfirmDialog(QDialog):
 
         buttons = QHBoxLayout()
         self.commit_btn = QPushButton("提交并继续拉取")
+        self.commit_only_btn = QPushButton("仅提交（不拉取）")
         self.skip_btn = QPushButton("跳过提交，直接拉取")
         self.cancel_btn = QPushButton("取消本次检查")
         buttons.addWidget(self.commit_btn)
+        buttons.addWidget(self.commit_only_btn)
         buttons.addWidget(self.skip_btn)
         buttons.addStretch()
         buttons.addWidget(self.cancel_btn)
@@ -127,6 +130,7 @@ class CommitConfirmDialog(QDialog):
         self.select_versioned_btn.clicked.connect(lambda: self._set_checks("versioned"))
         self.select_none_btn.clicked.connect(lambda: self._set_checks("none"))
         self.commit_btn.clicked.connect(self._on_commit)
+        self.commit_only_btn.clicked.connect(self._on_commit_only)
         self.skip_btn.clicked.connect(self._on_skip)
         self.cancel_btn.clicked.connect(self.reject)
 
@@ -143,7 +147,7 @@ class CommitConfirmDialog(QDialog):
                 checked = False
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
 
-    def _on_commit(self) -> None:
+    def _validate_commit_selection(self) -> bool:
         selected: list[SvnStatusEntry] = []
         for row, entry in enumerate(self.entries):
             item = self.table.item(row, 0)
@@ -151,15 +155,26 @@ class CommitConfirmDialog(QDialog):
                 selected.append(entry)
         if not selected:
             QMessageBox.information(self, "提示", "请至少勾选一个要提交的文件，或点击“跳过提交，直接拉取”。")
-            return
+            return False
         msg = self.message_edit.toPlainText().strip()
         if not msg:
             QMessageBox.information(self, "提示", "请填写提交日志（Commit Message）。")
             self.message_edit.setFocus()
-            return
+            return False
         self.selected_entries = selected
         self.commit_message = msg
+        return True
+
+    def _on_commit(self) -> None:
+        if not self._validate_commit_selection():
+            return
         self.chosen_action = self.ACTION_COMMIT
+        self.accept()
+
+    def _on_commit_only(self) -> None:
+        if not self._validate_commit_selection():
+            return
+        self.chosen_action = self.ACTION_COMMIT_ONLY
         self.accept()
 
     def _on_skip(self) -> None:

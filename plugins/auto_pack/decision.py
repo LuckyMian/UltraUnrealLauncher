@@ -1,0 +1,210 @@
+"""AutoPack 的纯函数决策引擎。
+
+函数只消费字典和基本值，服务调用及文件操作由 orchestrator 负责，因此可在无 Qt、无外部插件时独立测试。
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .models import Decision, NodeStatus, PackStrategy
+
+
+def _bool(value: Any) -> bool:
+    return bool(value)
+
+
+def _manifest_compatible(state: Mapping[str, Any], preset: Mapping[str, Any]) -> tuple[bool, str]:
+    if not state.get("manifest_exists") or not state.get("manifest_valid"):
+        return False, "缺少有效的历史 PakManifest.json，属于首次打包或历史基线损坏"
+    manifest = state.get("manifest") if isinstance(state.get("manifest"), Mapping) else {}
+    expected_mode = str(preset.get("pack_mode") or preset.get("expected_pack_mode") or "io")
+    expected_size = int(preset.get("split_pak_size_mb", preset.get("expected_split_size_mb", 256)))
+    expected_io = int(preset.get("io_response_version", state.get("expected_io_response_version", 2)))
+    if str(manifest.get("mode", "")) != expected_mode:
+        return False, "历史打包格式与当前预设不一致"
+    if int(manifest.get("split_size_mb", -1)) != expected_size:
+        return False, "历史分包大小与当前预设不一致"
+    if expected_mode == "io" and int(manifest.get("io_response_version", -1)) != expected_io:
+        return False, "IO response version 已变化"
+    return True, "历史基线与当前打包参数兼容"
+
+
+def decide_environment(
+    preset: Mapping[str, Any],
+    project_state: Mapping[str, Any],
+    *,
+    engines: list[Mapping[str, Any]] | None = None,
+    toolchains: list[Mapping[str, Any]] | None = None,
+) -> Decision:
+    """判断引擎和 MSVC 是否满足执行前提。"""
+    engine_dir = str(preset.get("engine_dir") or "").strip()
+    association = str(project_state.get("engine_association") or "").strip()
+    engine = project_state.get("engine") if isinstance(project_state.get("engine"), Mapping) else {}
+    if not engine and project_state.get("engine_version"):
+        engine = {"version": str(project_state.get("engine_version"))}
+    available_engines = list(engines or [])
+    if engine_dir and not engine:
+        return Decision(False, "error", "预设指定的引擎目录尚未通过引擎服务校验", NodeStatus.FAILED)
+    if engine_dir and engine.get("error"):
+        return Decision(False, "error", str(engine["error"]), NodeStatus.FAILED)
+    if not engine_dir and project_state.get("has_uproject") and project_state.get("engine_resolve_error"):
+        return Decision(False, "error", str(project_state["engine_resolve_error"]), NodeStatus.FAILED)
+    if not engine_dir and not project_state.get("has_uproject"):
+        if not available_engines:
+            return Decision(False, "error", "项目尚未拉取，且本机没有可用 Unreal Engine", NodeStatus.FAILED)
+        reason = "项目尚未拉取，先验证本机引擎和 MSVC，步骤 2 完成后再精确匹配 EngineAssociation"
+    else:
+        version = str(engine.get("version") or project_state.get("engine_version") or "")
+        if association and version and not (version == association or version.startswith(association + ".")):
+            return Decision(False, "error", f"工程 EngineAssociation={association} 与引擎版本 {version} 不匹配", NodeStatus.FAILED)
+        reason = f"引擎检查通过：{version or engine_dir or '已解析本机引擎'}"
+    selected_msvc = str(preset.get("msvc_version") or "").strip()
+    available_toolchains = list(toolchains or project_state.get("toolchains") or [])
+    if selected_msvc:
+        matching = [row for row in available_toolchains if selected_msvc in str(row.get("version", "")) or selected_msvc == str(row.get("family", ""))]
+        if not matching:
+            return Decision(False, "error", f"未找到预设要求的 MSVC 工具链：{selected_msvc}", NodeStatus.FAILED)
+        reason += f"，MSVC {matching[0].get('version') or matching[0].get('family')} 已就绪"
+    elif not available_toolchains and project_state.get("requires_compiler", True):
+        return Decision(False, "error", "未发现可用的完整 x64 MSVC 工具链", NodeStatus.FAILED)
+    else:
+        reason += "，存在可用的 MSVC 工具链"
+    return Decision(True, "continue", reason, NodeStatus.SUCCESS, {"engine": dict(engine), "association": association})
+
+
+def decide_project_sync(state: Mapping[str, Any]) -> Decision:
+    """判断项目是需要 checkout、还原后同步、SVN 更新还是直接通过。"""
+    root_exists = _bool(state.get("root_exists"))
+    has_svn = _bool(state.get("has_svn"))
+    has_uproject = _bool(state.get("has_uproject"))
+    svn_url = str(state.get("svn_url") or "").strip()
+    if not root_exists or bool(state.get("dir_empty")) or (not has_svn and not has_uproject):
+        if not svn_url:
+            return Decision(False, "missing_svn_url", "工程目录需要初始化，但没有可用的 SVN 地址，请在 OSS 预设第一行填写 SVN 地址", NodeStatus.FAILED)
+        return Decision(True, "slim_restore", "工程目录为空、缺少版本控制元数据或处于瘦身态，将执行安全还原并 checkout", NodeStatus.RUNNING)
+    if has_svn and not has_uproject:
+        return Decision(True, "revert_and_update", "保留 .svn 但缺少 .uproject，将先 svn revert -R 再同步远端", NodeStatus.RUNNING)
+    if not has_svn and has_uproject:
+        return Decision(True, "local_only", "当前目录有工程文件但未纳入 SVN，跳过远端同步", NodeStatus.SKIPPED)
+    if state.get("locked"):
+        return Decision(True, "cleanup_and_reinspect", "SVN 工作副本被锁定，先执行 cleanup 后重新检查", NodeStatus.RUNNING)
+    conflicts = list(state.get("conflicts") or [])
+    local_changes = list(state.get("local_changes") or [])
+    if conflicts:
+        return Decision(False, "pause", f"SVN 存在 {len(conflicts)} 个冲突文件，请处理后继续", NodeStatus.PAUSED, {"conflicts": conflicts})
+    if local_changes:
+        return Decision(False, "pause", f"SVN 存在 {len(local_changes)} 个未提交改动，请处理后继续", NodeStatus.PAUSED, {"local_changes": local_changes})
+    if state.get("remote_updates"):
+        return Decision(True, "update", "本地工作副本干净，检测到远端更新，将自动 svn update", NodeStatus.RUNNING)
+    return Decision(True, "ready", "SVN 工作副本干净且已是最新", NodeStatus.SUCCESS)
+
+
+def decide_editor_build(editor: Mapping[str, Any]) -> Decision:
+    """判断工程编译产物是否完整。"""
+    targets = list(editor.get("editor_targets") or [])
+    code_plugins = list(editor.get("code_plugins") or [])
+    if not targets and not code_plugins:
+        return Decision(True, "skip", "纯蓝图工程且没有源码插件，无需编译", NodeStatus.SKIPPED)
+    reasons: list[str] = []
+    if not editor.get("receipt_exists"):
+        reasons.append("缺少 Editor target receipt")
+    if not editor.get("modules_valid"):
+        reasons.append("Editor modules 或 DLL 不完整")
+    if editor.get("build_id_match") is False:
+        reasons.append("工程二进制 BuildId 与当前引擎不一致")
+    if editor.get("source_newer"):
+        reasons.append("Source 或源码插件更新时间晚于 receipt")
+    if editor.get("plugin_binaries_valid") is False:
+        reasons.append("源码插件二进制不完整")
+    if reasons:
+        return Decision(True, "build_editor", "；".join(reasons), NodeStatus.RUNNING, {"reasons": reasons})
+    return Decision(True, "skip", "Editor 二进制、模块 DLL、BuildId 和源码时间戳均已就绪", NodeStatus.SKIPPED)
+
+
+def decide_runtime_build(runtime: Mapping[str, Any], *, did_build_editor: bool = False, cooked_exists: bool = False) -> Decision:
+    if runtime.get("runtime_ready") and not did_build_editor:
+        return Decision(True, "skip", "Staged 运行时文件完整且无需重新编译", NodeStatus.SKIPPED)
+    if cooked_exists:
+        return Decision(True, "stage_skip_cook", "运行时缺失或 Editor 刚完成编译，将 Build+Stage 并复用现有 Cooked 目录", NodeStatus.RUNNING, {"full_cook_done_in_stage": False})
+    return Decision(True, "stage_with_cook", "运行时缺失且没有 Cooked 目录，将 Build+Stage 并在本步骤完成全量 Cook", NodeStatus.RUNNING, {"full_cook_done_in_stage": True})
+
+
+def decide_cook(
+    state: Mapping[str, Any],
+    preset: Mapping[str, Any] | None = None,
+    *,
+    full_cook_done_in_stage: bool = False,
+) -> Decision:
+    if full_cook_done_in_stage:
+        return Decision(True, "skip", "步骤 4 已完成全量 Cook，跳过重复烘焙", NodeStatus.SKIPPED, {"iterate": False})
+    reasons: list[str] = []
+    if not state.get("cooked_target_exists") and not state.get("cooked", {}).get("target_exists"):
+        reasons.append("Cooked 目录不存在或为空")
+    if not state.get("has_metadata") and not state.get("cooked", {}).get("has_metadata"):
+        reasons.append("缺少增量 Cook Metadata")
+    compatible, compatibility_reason = _manifest_compatible(state, preset or {})
+    if not compatible:
+        reasons.append(compatibility_reason)
+    if state.get("shader_mismatch") or state.get("cooked", {}).get("shader_mismatch"):
+        reasons.append(str(state.get("shader_mismatch_reason") or state.get("cooked", {}).get("shader_mismatch_reason") or "着色器产物与预设不一致"))
+    if state.get("engine_changed"):
+        reasons.append("上次 Cook 使用的引擎版本已变化")
+    if reasons:
+        return Decision(True, "full_cook", "；".join(dict.fromkeys(reasons)), NodeStatus.RUNNING, {"iterate": False, "refresh_ufs_manifest": True})
+    return Decision(True, "incremental_cook", "缓存、Metadata、历史基线和着色器配置完整，执行增量 Cook", NodeStatus.RUNNING, {"iterate": True, "refresh_ufs_manifest": True})
+
+
+def _is_full_required(state: Mapping[str, Any], preset: Mapping[str, Any]) -> tuple[bool, str]:
+    return _manifest_compatible(state, preset)
+
+
+def decide_pack_strategy(
+    state: Mapping[str, Any],
+    patch_preview: Mapping[str, Any] | None = None,
+    preset: Mapping[str, Any] | None = None,
+) -> Decision:
+    preset = preset or {}
+    compatible, reason = _is_full_required(state, preset)
+    if not compatible:
+        return Decision(True, "full", reason, NodeStatus.SUCCESS, {"strategy": PackStrategy.FULL.value})
+    preview = patch_preview or {}
+    if preview.get("no_changes"):
+        return Decision(False, "pause", "当前内容没有变化，无需重新打包", NodeStatus.PAUSED, {"strategy": PackStrategy.PATCH.value, "no_changes": True})
+    bloat = preview.get("bloat_stats") if isinstance(preview.get("bloat_stats"), Mapping) else {}
+    deleted_count = int(preview.get("deleted_count", 0) or 0)
+    sensitive_deleted = list(preview.get("sensitive_deleted") or [])
+    allow_deletes = bool(preset.get("allow_shadowed_deletes", False))
+    compact = bool(bloat.get("compact_recommended")) or (deleted_count > 0 and not allow_deletes) or bool(sensitive_deleted)
+    version = str(preview.get("version") or state.get("manifest", {}).get("version") or "")
+    # PATCH ??????????????????? 9 ??????????????
+    # ?? COMPACT ????????????????????
+    if version and preview.get("patch_rollover", False):
+        compact = True
+    else:
+        parts = version.split(".")
+        if len(parts) == 2 and parts[1].isdigit() and int(parts[1]) % 10 == 9:
+            compact = True
+    if compact:
+        return Decision(True, "compact", "补丁膨胀、删除文件或敏感删除触发 COMPACT 合包", NodeStatus.SUCCESS, {"strategy": PackStrategy.COMPACT.value})
+    return Decision(True, "patch", "历史基线兼容且变更适合增量补丁", NodeStatus.SUCCESS, {"strategy": PackStrategy.PATCH.value})
+
+
+# 兼容可能使用计划中名称的调用方。
+decide_engine_check = decide_environment
+decide_project_state = decide_project_sync
+decide_runtime = decide_runtime_build
+decide_cook_mode = decide_cook
+decide_strategy = decide_pack_strategy
+
+
+def decide_pre_publish(pack_mode: str) -> Decision:
+    if str(pack_mode) == "publish":
+        return Decision(False, "pause", "本地打包已完成，发布前检查门禁暂留未开发，未直接推送线上", NodeStatus.PAUSED)
+    return Decision(True, "skip", "本地打包模式，无需发布", NodeStatus.SKIPPED)
+
+
+def project_root_from_preset(preset: Mapping[str, Any]) -> Path | None:
+    raw = str(preset.get("project_root") or "").strip()
+    return Path(raw).expanduser() if raw else None

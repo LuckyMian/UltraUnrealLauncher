@@ -145,8 +145,27 @@ if not "%PS_RC%"=="0" (
     echo [错误] 设置 svn:global-ignores 失败，请检查上面的报错信息。
     goto END
 )
-echo       排除规则已生效，当前内容为：
+echo       递归排除规则已生效，当前内容为：
 for /f "usebackq delims=" %%P in (`svn propget svn:global-ignores "%WCROOT%" 2^>nul`) do echo           %%P
+
+echo       正在设置根目录局部排除规则 svn:ignore（Windows / Release / release / Build / build）...
+set "RIGN_FILE=%TEMP%\ue_svn_root_ignores_%RANDOM%%RANDOM%.txt"
+type nul > "%RIGN_FILE%"
+for /f "usebackq delims=" %%L in (`svn propget svn:ignore "%WCROOT%" 2^>nul`) do echo %%L>> "%RIGN_FILE%"
+findstr /x /c:"Windows" "%RIGN_FILE%" >nul 2>&1 || echo Windows>> "%RIGN_FILE%"
+findstr /x /c:"Release" "%RIGN_FILE%" >nul 2>&1 || echo Release>> "%RIGN_FILE%"
+findstr /x /c:"release" "%RIGN_FILE%" >nul 2>&1 || echo release>> "%RIGN_FILE%"
+echo Build>> "%RIGN_FILE%"
+echo build>> "%RIGN_FILE%"
+svn propset svn:ignore --file "%RIGN_FILE%" "%WCROOT%"
+set "RPS_RC=%ERRORLEVEL%"
+del /f /q "%RIGN_FILE%" >nul 2>&1
+if not "%RPS_RC%"=="0" (
+    echo [警告] 设置根目录 svn:ignore 失败，请检查上面的报错信息。
+) else (
+    echo       根目录局部排除规则已生效，当前内容为：
+    for /f "usebackq delims=" %%P in (`svn propget svn:ignore "%WCROOT%" 2^>nul`) do echo           %%P
+)
 echo.
 
 rem ================= 第 2 步：处理白名单（不排除的路径） =================
@@ -237,8 +256,9 @@ goto END
 rem  递归收集"已经在版本控制里"的目标，结果放在 VC_COUNT / VC_1..VC_n
 set /a VC_COUNT=0
 
-rem  .vsconfig 不是目录，直接按根目录路径检查
+rem  .vsconfig 及根目录打包输出目录（Windows / Release / release）直接按根目录路径检查
 call :CHECK_VER "%WCROOT%\.vsconfig"
+for /f "usebackq delims=" %%D in (`dir /b /ad "%WCROOT%" 2^>nul ^| findstr /i /x "Windows Release Build"`) do call :CHECK_VER "%WCROOT%\%%D"
 
 rem  递归扫描整棵工作副本找同名目录
 rem  先用 findstr 按目录名过滤（只看目录，含隐藏目录，名字不匹配的会被丢掉），
@@ -250,6 +270,22 @@ for /f "usebackq delims=" %%F in (`dir /s /b /a-d "%WCROOT%\*.sln" 2^>nul`) do c
 exit /b 0
 
 
+:GET_SCHED
+rem  %1 路径；兼容各版本 SVN，改用 svn status --depth=empty 检测调度状态（normal/delete/add/replace/空）
+set "SCHED="
+svn info "%~1" >nul 2>&1
+if errorlevel 1 exit /b 0
+set "SCHED=normal"
+for /f "usebackq delims=" %%L in (`svn status --depth=empty "%~1" 2^>nul`) do (
+    set "STLINE=%%L"
+    set "STCH=!STLINE:~0,1!"
+    if /i "!STCH!"=="D" set "SCHED=delete"
+    if /i "!STCH!"=="A" set "SCHED=add"
+    if /i "!STCH!"=="R" set "SCHED=replace"
+)
+exit /b 0
+
+
 :CHECK_VER
 rem  %1 可以是相对名字，也可以是完整路径；已纳入版本控制才计入列表
 set "TP=%~1"
@@ -257,8 +293,7 @@ if not "!TP:~1,1!"==":" set "TP=%WCROOT%\%~1"
 if not exist "%TP%" exit /b 0
 svn info "%TP%" >nul 2>&1
 if errorlevel 1 exit /b 0
-set "SCHED="
-for /f "usebackq delims=" %%S in (`svn info --show-item schedule "%TP%" 2^>nul`) do set "SCHED=%%S"
+call :GET_SCHED "%TP%"
 if /i "!SCHED!"=="delete" exit /b 0
 call :IS_PROT "%TP%"
 if not errorlevel 1 exit /b 0
@@ -275,8 +310,7 @@ if not exist "!TP!" (
     echo          跳过（本地已不存在）：!SHOW!
     exit /b 0
 )
-set "SCHED="
-for /f "usebackq delims=" %%S in (`svn info --show-item schedule "!TP!" 2^>nul`) do set "SCHED=%%S"
+call :GET_SCHED "!TP!"
 if /i "!SCHED!"=="delete" (
     echo          跳过（父目录已一并移出）：!SHOW!
     exit /b 0
@@ -329,8 +363,7 @@ exit /b 1
 rem  %1 目录；给它补一条 svn:ignore = *，让同级的非白名单内容继续被隐藏
 rem     只处理已纳入版本控制、且不是"待删除"状态的目录
 set "DS=%~1"
-set "SCHED="
-for /f "usebackq delims=" %%S in (`svn info --show-item schedule "!DS!" 2^>nul`) do set "SCHED=%%S"
+call :GET_SCHED "!DS!"
 if not defined SCHED exit /b 0
 if /i "!SCHED!"=="delete" exit /b 0
 set "IPF=%TEMP%\ue_svn_ignorep_%RANDOM%%RANDOM%.txt"
@@ -381,8 +414,7 @@ echo               然后重新运行本脚本。
 goto K1_HIDE
 
 :K1_SCHED
-set "SCHED="
-for /f "usebackq delims=" %%S in (`svn info --show-item schedule "!KP!" 2^>nul`) do set "SCHED=%%S"
+call :GET_SCHED "!KP!"
 if /i "!SCHED!"=="delete" goto K1_DELETED
 echo        [跳过] 已在版本控制中：!SHOW!
 goto K1_HIDE
@@ -412,8 +444,7 @@ if "!PAR:~-1!"=="\" set "PAR=!PAR:~0,-1!"
 if "!PAR:~-1!"==":" set "PAR=!PAR!\"
 if /i "!PAR!"=="!UP!" exit /b 0
 if /i "!PAR!"=="%WCROOT%" exit /b 0
-set "SCHED="
-for /f "usebackq delims=" %%S in (`svn info --show-item schedule "!PAR!" 2^>nul`) do set "SCHED=%%S"
+call :GET_SCHED "!PAR!"
 if /i not "!SCHED!"=="delete" exit /b 0
 set "DELPATH=!PAR!"
 set "UP=!PAR!"

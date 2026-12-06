@@ -14,7 +14,7 @@ from .binary_status import binary_status, editor_manifest
 from .discovery import inspect_engine, path_key, scan_engines
 from .installed_plugins import read_descriptor, resolve_project_engine
 from .plugin_dialog import EnginePluginsDialog
-from .toolchains import select_toolchain
+from .toolchains import discover_toolchains, select_toolchain
 
 PROJECT_CONTEXT_MENU_SLOT = "project_manager.project_context_menu"
 
@@ -328,7 +328,10 @@ class EngineManagerPlugin(LauncherPlugin):
         )
         context.register_service(
             "engine.toolchains",
-            {"select_toolchain": select_toolchain},
+            {
+                "select_toolchain": select_toolchain,
+                "discover_toolchains": discover_toolchains,
+            },
             owner_id=owner,
         )
         context.register_service(

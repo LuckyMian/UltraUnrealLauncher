@@ -399,6 +399,15 @@ def run_slim_restore(
     raw_release_dir = str(params.get('release_dir') or '').strip() or (record.release_dir if record else '')
     rel_dir = resolve_release_dir(root, raw_release_dir) if raw_release_dir else None
 
+    # Checkout 前先内存备份可能残留的 release/PakManifest.json，避免被覆盖或丢失导致版本号重置为 1.00
+    pre_manifest_bytes: bytes | None = None
+    pre_manifest_target = (rel_dir / 'PakManifest.json') if rel_dir is not None else None
+    if pre_manifest_target is not None and pre_manifest_target.is_file():
+        try:
+            pre_manifest_bytes = pre_manifest_target.read_bytes()
+        except OSError:
+            pre_manifest_bytes = None
+
     backend = _make_backend(params)
 
     # 双模式分流：有 .svn -> 仅本地 svn revert -R；无 .svn -> 重新 svn checkout
@@ -423,17 +432,24 @@ def run_slim_restore(
             cancel_event=cancel_event,
         )
 
-
     manifest_restored = False
     manifest_restore_message = ''
-    if record is not None and rel_dir is not None:
-        backup = Path(record.manifest_backup_path) if record.manifest_backup_path else None
+    if rel_dir is not None:
         target = rel_dir / 'PakManifest.json'
-        if backup is not None and backup.is_file() and not target.exists():
-            _atomic_copy(backup, target)
-            manifest_restored = True
-            manifest_restore_message = f'已从备份恢复 PakManifest.json（版本 {record.last_manifest_version or '未知'}）：{target}'
-            if emit:
-                emit({'event': 'log', 'level': 'info', 'message': manifest_restore_message})
+        if not target.exists():
+            backup = Path(record.manifest_backup_path) if (record is not None and record.manifest_backup_path) else None
+            if backup is not None and backup.is_file():
+                _atomic_copy(backup, target)
+                manifest_restored = True
+                manifest_restore_message = f'已从备份恢复 PakManifest.json（版本 {record.last_manifest_version or "未知"}）：{target}'
+                if emit:
+                    emit({'event': 'log', 'level': 'info', 'message': manifest_restore_message})
+            elif pre_manifest_bytes is not None:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(pre_manifest_bytes)
+                manifest_restored = True
+                manifest_restore_message = f'已保留原有 PakManifest.json：{target}'
+                if emit:
+                    emit({'event': 'log', 'level': 'info', 'message': manifest_restore_message})
 
     return {'ok': True, **result, 'manifest_restored': manifest_restored, 'manifest_restore_message': manifest_restore_message, 'records': [r.to_dict() for r in store.records]}

@@ -286,6 +286,28 @@ class TestUfsManifestRefresh(unittest.TestCase):
         self.assertEqual(captured["request"].build_dir, "C:/Out/Windows")
         self.assertFalse(captured["request"].refresh_ufs_manifest)
 
+    def test_refresh_ufs_manifest_syncs_disk_case_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project, engine, cooked, manifest_path = self._create_project(root)
+            # 模拟旧清单写的是 BIM.umap，而磁盘实际是 Bim.umap
+            _write(cooked / "Demo" / "Content" / "Maps" / "Bim.umap", b"bim-map-v1")
+            manifest_path.write_text(
+                manifest_path.read_text(encoding="utf-8") + "Demo/Content/Maps/BIM.umap\n",
+                encoding="utf-8",
+            )
+            res = refresh_ufs_manifest(
+                [manifest_path],
+                cooked,
+                engine_root=engine,
+                project_root=project,
+                project_name="Demo",
+            )
+            self.assertTrue(res.updated)
+            entries = parse_manifest(manifest_path)
+            self.assertIn("Demo/Content/Maps/Bim.umap", entries)
+            self.assertNotIn("Demo/Content/Maps/BIM.umap", entries)
+
 
 if __name__ == "__main__":
     unittest.main()

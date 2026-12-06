@@ -1,7 +1,10 @@
 """版本控制检查插件（vcs_manager）单元测试与 GUI 集成测试。"""
 
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 
 from PySide6.QtCore import QPoint
@@ -20,12 +23,20 @@ from plugins.vcs_manager.ignore_rules import (
     parse_ignore_rules,
     resolve_ignore_bat_path,
 )
+from plugins.vcs_manager.runner import CommandResult, CommandRunner
+from plugins.vcs_manager.net_monitor import NetworkSpeedMonitor, _uint32_delta, format_speed
+from plugins.vcs_manager.log_pane import VcsLogPane
 from plugins.vcs_manager.svn_client import (
     SvnStatusEntry,
+    is_out_of_date_error,
     needs_cleanup_from_error,
     parse_svn_info_xml,
     parse_svn_log_xml,
     parse_svn_status_xml,
+    prepare_add_command,
+    prepare_commit_command,
+    prepare_resolve_command,
+    write_svn_targets_file,
 )
 from plugins.vcs_manager.svn_panel import SvnRepoDialog
 
@@ -206,6 +217,30 @@ class VcsManagerGuiTests(unittest.TestCase):
             self.assertIsNotNone(eng_dlg_with_vcs.vcs_check_button)
             self.assertEqual(eng_dlg_with_vcs.vcs_check_button.text(), "检查插件状态…")
 
+    def test_commit_only_button_and_live_transfer_status(self):
+        entry = SvnStatusEntry(
+            path="Content/Hero.uasset",
+            full_path=str(ROOT / "README.md"),
+            item_status="modified",
+        )
+        commit_dlg = CommitConfirmDialog("Demo", [entry])
+        self.addCleanup(commit_dlg.close)
+        commit_dlg.commit_only_btn.click()
+        self.assertEqual(commit_dlg.chosen_action, CommitConfirmDialog.ACTION_COMMIT_ONLY)
+        self.assertEqual(commit_dlg.selected_entries, [entry])
+        self.assertEqual(commit_dlg.commit_message, "同步本地更改")
+
+        pane = VcsLogPane()
+        self.addCleanup(pane.close)
+        self.assertIsNotNone(pane.live_status_label)
+        pane.start_transfer_monitor("commit", total_files=10)
+        pane.update_transfer_progress(processed=4, transmitted=3, phase="transmit")
+        self.assertIn("正在提交（传输文件）", pane.live_status_label.text())
+        self.assertIn("剩余 7 / 10 项", pane.live_status_label.text())
+        self.assertIn("已传输 3", pane.live_status_label.text())
+        pane.stop_transfer_monitor("提交完成")
+        self.assertEqual(pane.live_status_label.text(), "提交完成")
+
     def test_dialogs_interactive_headers_and_conflict_context_menu(self):
         entry = SvnStatusEntry(
             path="Content/Hero.uasset",
@@ -258,6 +293,209 @@ class VcsManagerGuiTests(unittest.TestCase):
         self.addCleanup(batch_dlg.close)
         self.assertEqual(batch_dlg.table.horizontalHeader().sectionResizeMode(0), QHeaderView.ResizeMode.Interactive)
         self.assertFalse(batch_dlg.table.horizontalHeader().stretchLastSection())
+
+    def test_large_file_lists_use_targets_file_and_error_classification(self):
+        # 少量短路径仍保持内联，不生成临时文件
+        small_files = [r"F:\Proj\Content\A.uasset", r"F:\Proj\Content\B.uasset"]
+        args_small, cleanup_small = prepare_commit_command(small_files, "sync")
+        self.assertEqual(cleanup_small, [])
+        self.assertNotIn("--targets", args_small)
+        self.assertEqual(args_small[-2:], small_files)
+
+        # 大量长路径（总长度远超 Windows 32KB 上限）自动切换为 --targets 清单文件
+        many_files = [
+            rf"F:\UnrealProject\BJ_JiuKeShu\Content\SubDir_{i:04d}\Asset_With_Long_Name_{i:04d}@2x.uasset"
+            for i in range(600)
+        ]
+        self.assertGreater(sum(len(p) for p in many_files), 40000)
+
+        for prep_args, prep_cleanup in (
+            prepare_add_command(many_files),
+            prepare_commit_command(many_files, "batch commit"),
+            prepare_resolve_command(many_files, "theirs-full"),
+        ):
+            self.assertEqual(len(prep_cleanup), 1)
+            target_file = Path(prep_cleanup[0])
+            self.addCleanup(lambda p=target_file: p.unlink(missing_ok=True))
+            self.assertTrue(target_file.is_file())
+            self.assertIn("--targets", prep_args)
+            self.assertLess(sum(len(a) for a in prep_args), 500)
+            # 校验清单文件内容（含 @ 路径转义）
+            raw_lines = target_file.read_bytes().decode("utf-8", errors="replace").splitlines()
+            self.assertEqual(len(raw_lines), 600)
+            self.assertTrue(raw_lines[0].endswith("@2x.uasset@"))
+
+        # 错误分类：区分远端过期与进程启动失败
+        self.assertTrue(is_out_of_date_error("svn: E170004: Directory '/' is out of date"))
+        self.assertTrue(is_out_of_date_error("svn: E155011: File is out of date"))
+        self.assertFalse(is_out_of_date_error("Process failed to start: 文件名或扩展名太长。"))
+        self.assertFalse(is_out_of_date_error("svn: E170001: Authentication failed"))
+
+    def test_command_runner_line_buffer_and_transmit_progress(self):
+        runner = CommandRunner()
+        output: list[str] = []
+        chunks: list[tuple[str, int]] = []
+        runner.output_line.connect(lambda text, _level: output.append(text))
+        runner.progress_chunk.connect(lambda kind, delta: chunks.append((kind, delta)))
+        runner._consume_stream(b"prefix\nTransmitting file data ..", is_stdout=True)
+        self.assertEqual(output, ["prefix"])
+        runner._consume_stream(b"..done\nplain\n", is_stdout=True)
+        self.assertEqual(chunks, [("transmit_dots", 2), ("transmit_dots", 2)])
+        self.assertIn("文件数据传输完成（共 4 项）。", output)
+        self.assertIn("plain", output)
+        self.assertNotIn(".", output)
+
+    def test_network_speed_format_and_uint32_wraparound(self):
+        self.assertEqual(format_speed(0), "0 B/s")
+        self.assertEqual(format_speed(128.5 * 1024), "128.5 KB/s")
+        self.assertEqual(format_speed(12.4 * 1024 * 1024), "12.4 MB/s")
+        self.assertEqual(_uint32_delta(3, 0xFFFFFFFE), 5)
+        self.assertEqual(_uint32_delta(100, 40), 60)
+        self.assertEqual(NetworkSpeedMonitor().sample(), (0.0, 0.0))
+
+    def test_command_runner_cleans_up_temp_files_on_finish_and_start_failure(self):
+        # 1) 命令执行失败（FailedToStart）时自动删除临时清单文件
+        tmp_fail = Path(write_svn_targets_file([r"F:\Demo\中文路径\A.uasset"]))
+        self.assertTrue(tmp_fail.is_file())
+        runner = CommandRunner()
+        results: list[CommandResult] = []
+        runner.run(
+            "definitely_nonexistent_svn_binary_12345.exe",
+            ["--version"],
+            results.append,
+            cleanup_paths=[str(tmp_fail)],
+            timeout_ms=5000,
+        )
+        deadline = time.monotonic() + 5.0
+        while not results and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].failed_to_start)
+        self.assertFalse(tmp_fail.exists())
+
+        # 2) 命令正常完成时自动删除临时清单文件
+        tmp_ok = Path(write_svn_targets_file([r"F:\Demo\B.uasset"]))
+        self.assertTrue(tmp_ok.is_file())
+        results2: list[CommandResult] = []
+        runner.run(
+            "cmd.exe",
+            ["/d", "/c", "echo", "ok"],
+            results2.append,
+            cleanup_paths=[str(tmp_ok)],
+            timeout_ms=5000,
+        )
+        deadline = time.monotonic() + 5.0
+        while not results2 and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(len(results2), 1)
+        self.assertTrue(results2[0].ok)
+        self.assertFalse(tmp_ok.exists())
+
+    def test_ue_svn_ignore_bat_encoding_and_rules(self):
+        bat_path = ROOT / "ue_svn_ignore_v1.1.bat"
+        content = bat_path.read_text(encoding="gbk")
+        self.assertNotIn("--show-item schedule", content)
+        self.assertIn("\n:GET_SCHED\n", content)
+        self.assertIn("\n:CHECK_VER\n", content)
+        self.assertIn("svn status --depth=empty", content)
+        self.assertIn('echo Windows>> "%RIGN_FILE%"', content)
+        self.assertIn('echo Release>> "%RIGN_FILE%"', content)
+        self.assertIn('echo release>> "%RIGN_FILE%"', content)
+        self.assertIn('echo Build>> "%RIGN_FILE%"', content)
+        self.assertIn('echo build>> "%RIGN_FILE%"', content)
+        self.assertIn('findstr /i /x "Windows Release Build"', content)
+
+    def test_end_to_end_bat_fix_and_targets_commit_on_temp_svn_repo(self):
+        if not shutil.which("svn") or not shutil.which("svnadmin"):
+            self.skipTest("未安装 svn / svnadmin，跳过真实仓库端到端测试")
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            wc = base / "wc"
+            cfg = base / "cfg"
+            cfg.mkdir()
+
+            def run_cmd(cmd, cwd=None, inp=None):
+                res = subprocess.run(cmd, cwd=cwd, input=inp, capture_output=True)
+                return (
+                    res.returncode,
+                    res.stdout.decode("gbk", errors="replace"),
+                    res.stderr.decode("gbk", errors="replace"),
+                )
+
+            rc, _, err = run_cmd(["svnadmin", "create", str(repo)])
+            self.assertEqual(rc, 0, err)
+            rc, _, err = run_cmd(["svn", "checkout", "--config-dir", str(cfg), repo.as_uri(), str(wc)])
+            self.assertEqual(rc, 0, err)
+
+            # 1) 构造 30 个含 @ 符号的文件，触发 --targets 批量 add + commit
+            sub = wc / "Content" / "BatchAssets"
+            sub.mkdir(parents=True)
+            batch_files: list[str] = []
+            for i in range(30):
+                f = sub / f"Item_{i:02d}@2x.uasset"
+                f.write_text(f"payload-{i}", encoding="utf-8")
+                batch_files.append(str(f))
+
+            add_args, add_cleanup = prepare_add_command(batch_files)
+            self.assertIn("--targets", add_args)
+            rc, _, err = run_cmd(["svn", "--config-dir", str(cfg), *add_args])
+            for p in add_cleanup:
+                Path(p).unlink(missing_ok=True)
+            self.assertEqual(rc, 0, err)
+
+            commit_args, commit_cleanup = prepare_commit_command(
+                [str(wc / "Content"), str(sub), *batch_files],
+                "batch targets commit",
+            )
+            self.assertIn("--targets", commit_args)
+            rc, _, err = run_cmd(["svn", "--config-dir", str(cfg), *commit_args])
+            for p in commit_cleanup:
+                Path(p).unlink(missing_ok=True)
+            self.assertEqual(rc, 0, err)
+
+            # 2) 构造已入库的 Plugins/P1/Intermediate、子目录 Content/Windows（不应被忽略）以及误 add 的根目录 Windows & Release
+            (wc / "Plugins" / "P1" / "Intermediate").mkdir(parents=True)
+            (wc / "Plugins" / "P1" / "Intermediate" / "a.obj").write_text("obj", encoding="utf-8")
+            (wc / "Content" / "Windows").mkdir(parents=True)
+            (wc / "Content" / "Windows" / "WindowMesh.uasset").write_text("mesh", encoding="utf-8")
+            rc, _, err = run_cmd(["svn", "add", "--config-dir", str(cfg), "--force", str(wc / "Plugins"), str(wc / "Content" / "Windows")])
+            self.assertEqual(rc, 0, err)
+            rc, _, err = run_cmd(["svn", "commit", "--config-dir", str(cfg), "-m", "add plug", str(wc)])
+            self.assertEqual(rc, 0, err)
+
+            (wc / "Windows").mkdir()
+            (wc / "Windows" / "Game.exe").write_text("exe", encoding="utf-8")
+            (wc / "Release").mkdir()
+            (wc / "Release" / "PakManifest.json").write_text("{}", encoding="utf-8")
+            (wc / "Build").mkdir()
+            (wc / "Build" / "LocalBuild.txt").write_text("keep", encoding="utf-8")
+            rc, _, err = run_cmd(["svn", "add", "--config-dir", str(cfg), "--force", str(wc / "Windows"), str(wc / "Release"), str(wc / "Build")])
+            self.assertEqual(rc, 0, err)
+
+            # 3) 真实执行 ue_svn_ignore_v1.1.bat /fix
+            bat = ROOT / "ue_svn_ignore_v1.1.bat"
+            rc, out, err = run_cmd(["cmd.exe", "/d", "/c", "call", str(bat), "/path", str(wc), "/fix"], cwd=str(wc), inp=b"\r\n")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(err.strip(), "", f"bat stderr 不应有错误：{err}")
+            self.assertNotIn("GET_SCHED", out)
+
+            # 4) 根目录属性变更在混合版本下需先 update，再提交后工作副本应完全干净且本地文件完好保留
+            rc, _, err = run_cmd(["svn", "update", "--config-dir", str(cfg), str(wc)])
+            self.assertEqual(rc, 0, err)
+            rc, _, err = run_cmd(["svn", "commit", "--config-dir", str(cfg), "-m", "apply ignores", str(wc)])
+            self.assertEqual(rc, 0, err)
+            rc, st, err = run_cmd(["svn", "status", "--config-dir", str(cfg), str(wc)])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(st.strip(), "", f"提交后工作副本应干净，实际：{st}")
+            self.assertTrue((wc / "Windows" / "Game.exe").is_file())
+            self.assertTrue((wc / "Release" / "PakManifest.json").is_file())
+            self.assertTrue((wc / "Build" / "LocalBuild.txt").is_file())
+            self.assertTrue((wc / "Plugins" / "P1" / "Intermediate" / "a.obj").is_file())
+            self.assertTrue((wc / "Content" / "Windows" / "WindowMesh.uasset").is_file())
 
 
 if __name__ == "__main__":

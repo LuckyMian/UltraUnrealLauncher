@@ -573,13 +573,16 @@ def _is_preserved_cooked_rel(rel: str, shader_formats: tuple[str, ...] | None) -
     if "metadata" in parts:
         return True
     filename = parts[-1]
+    # ShaderAssetInfo-*.assetinfo.json 是 UnrealPak IoStore 转换同格式 ShaderArchive-*.ushaderbytecode
+    # 的必需伴生元数据（仅几十 KB 且不打进包），必须始终保留，避免留着 .ushaderbytecode 却删掉 .assetinfo.json
+    # 导致 UnrealPak 转换失败并触发 IoStoreWriter ChunkId 重复断言崩溃。
+    if filename.startswith("shaderassetinfo-") and filename.endswith(".assetinfo.json"):
+        return True
     if _is_unselected_shader_file(filename, shader_formats):
         return False
     if filename in _PRESERVED_COOKED_FILENAMES:
         return True
     if filename.endswith(_PRESERVED_COOKED_SUFFIXES):
-        return True
-    if filename.startswith("shaderassetinfo-") and filename.endswith(".assetinfo.json"):
         return True
     if filename.startswith(("globalshadercache-", "shaderarchive-")):
         return True
@@ -951,6 +954,7 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
     if os.name != "nt" and not os.access(run_uat, os.X_OK):
         command.insert(0, "sh")
     if not skip_cook:
+        command.append("-iostore")
         _append_additional_cooker_options(command, _shader_format_cooker_args(shader_formats, request.platform))
     if emit:
         emit({

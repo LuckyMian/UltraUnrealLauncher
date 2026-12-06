@@ -29,14 +29,15 @@ from .log_pane import VcsLogPane
 from .runner import CommandResult, CommandRunner
 from .svn_client import (
     SvnStatusSummary,
-    build_add_args,
     build_cleanup_args,
-    build_commit_args,
     build_propget_args,
     build_status_args,
     build_update_args,
+    is_out_of_date_error,
     needs_cleanup_from_error,
     parse_svn_status_xml,
+    prepare_add_command,
+    prepare_commit_command,
 )
 
 
@@ -79,6 +80,7 @@ class BatchPluginsVcsDialog(QDialog):
         self.svn_exe = ""
         self.runner = CommandRunner(self)
         self.runner.output_line.connect(self._on_runner_output)
+        self.runner.progress_chunk.connect(self._on_runner_progress)
 
         # 批量队列状态
         self._task_kind = ""  # "probe_ignores" | "check" | "cleanup" | "init_ignore"
@@ -87,6 +89,9 @@ class BatchPluginsVcsDialog(QDialog):
         self._current_summary: SvnStatusSummary | None = None
         self._current_retry_cleanup = False
         self._skip_all_commits = False
+        self._skip_update_after_commit = False
+        self._transfer_processed = 0
+        self._transfer_transmitted = 0
         self._ignore_mode = "fix"
         self._bat_path: Path | None = None
         self._global_ign_buf = ""
@@ -196,7 +201,27 @@ class BatchPluginsVcsDialog(QDialog):
             QTimer.singleShot(0, self.probe_plugins)
 
     def _on_runner_output(self, text: str, level: str) -> None:
+        self._handle_transfer_line(text)
         self.log_pane.append_log(text, level)
+
+    def _on_runner_progress(self, kind: str, delta: int) -> None:
+        if kind == "transmit_dots":
+            self._transfer_transmitted += delta
+            self.log_pane.update_transfer_progress(transmitted=self._transfer_transmitted, phase="transmit")
+
+    def _handle_transfer_line(self, text: str) -> None:
+        stripped = text.strip()
+        if stripped.startswith(("Adding", "Sending", "Deleting", "Replacing")):
+            self._transfer_processed += 1
+            self.log_pane.update_transfer_progress(processed=self._transfer_processed)
+        elif len(stripped) >= 2 and stripped[0] in "AU D G C R E" and stripped[1] in " /":
+            self._transfer_processed += 1
+            self.log_pane.update_transfer_progress(processed=self._transfer_processed)
+
+    def _start_transfer_monitor(self, mode: str, total_files: int = 0) -> None:
+        self._transfer_processed = 0
+        self._transfer_transmitted = 0
+        self.log_pane.start_transfer_monitor(mode, total_files)
 
     def _set_busy(self, busy: bool) -> None:
         for btn in (
@@ -554,6 +579,7 @@ class BatchPluginsVcsDialog(QDialog):
         row = self.rows[idx]
         wc_root = row.detection.root_path or row.path
         if not result.ok:
+            self.log_pane.stop_transfer_monitor("拉取失败")
             if needs_cleanup_from_error(result.stderr) and not self._current_retry_cleanup:
                 self._current_retry_cleanup = True
                 self.log_pane.log_warning(f"[{row.name}] 检测到工作副本锁定，自动执行 svn cleanup…")
@@ -635,23 +661,29 @@ class BatchPluginsVcsDialog(QDialog):
             if dialog.chosen_action == CommitConfirmDialog.ACTION_SKIP:
                 if dialog.skip_all_remaining:
                     self._skip_all_commits = True
+                self._skip_update_after_commit = False
                 self.log_pane.log_info(f"[{row.name}] 跳过提交，直接拉取更新…")
                 self._run_one_update()
                 return
 
+            self._skip_update_after_commit = dialog.chosen_action == CommitConfirmDialog.ACTION_COMMIT_ONLY
             unversioned = [e.full_path for e in dialog.selected_entries if e.is_unversioned]
             commit_files = [e.full_path for e in dialog.selected_entries]
             msg = dialog.commit_message
             if unversioned:
                 row.status_text = "加入版本控制中…"
                 self._update_row_cells(idx)
-                add_args = build_add_args(unversioned)
+                self._start_transfer_monitor("add", len(unversioned))
+                add_args, cleanup_paths = prepare_add_command(unversioned)
+                if cleanup_paths:
+                    self.log_pane.log_info(f"[{row.name}] 待加入版本控制共 {len(unversioned)} 项，使用目标清单文件执行 svn add。")
                 self.log_pane.log_command(self.svn_exe, add_args)
                 self.runner.run(
                     self.svn_exe,
                     add_args,
                     lambda res: self._on_one_add_done(res, commit_files, msg),
                     timeout_ms=120000,
+                    cleanup_paths=cleanup_paths,
                 )
             else:
                 self._run_one_commit(commit_files, msg)
@@ -665,7 +697,8 @@ class BatchPluginsVcsDialog(QDialog):
             return
         if not result.ok:
             row = self.rows[self._current_row_index]
-            self.log_pane.log_error(f"[{row.name}] svn add 失败：{result.stderr.strip()}")
+            err = result.stderr.strip() or result.error_message or f"退出码 {result.exit_code}"
+            self.log_pane.log_error(f"[{row.name}] svn add 失败：{err}")
             self._run_one_update()
             return
         self._run_one_commit(commit_files, msg)
@@ -675,20 +708,61 @@ class BatchPluginsVcsDialog(QDialog):
         row = self.rows[idx]
         row.status_text = "提交中…"
         self._update_row_cells(idx)
-        args = build_commit_args(commit_files, msg)
+        self._start_transfer_monitor("commit", len(commit_files))
+        args, cleanup_paths = prepare_commit_command(commit_files, msg)
+        if cleanup_paths:
+            self.log_pane.log_info(f"[{row.name}] 待提交共 {len(commit_files)} 项，使用目标清单文件执行 svn commit。")
         self.log_pane.log_command(self.svn_exe, args)
-        self.runner.run(self.svn_exe, args, self._on_one_commit_done, timeout_ms=300000)
+        self.runner.run(
+            self.svn_exe,
+            args,
+            self._on_one_commit_done,
+            timeout_ms=300000,
+            cleanup_paths=cleanup_paths,
+        )
 
     def _on_one_commit_done(self, result: CommandResult) -> None:
         if self.closing or result.cancelled:
+            self.log_pane.stop_transfer_monitor("任务已取消")
             self._set_busy(False)
             return
-        row = self.rows[self._current_row_index]
+        idx = self._current_row_index
+        row = self.rows[idx]
         if result.ok:
+            if self._skip_update_after_commit:
+                self.log_pane.log_info(f"[{row.name}] 本地提交完成（仅提交模式），正在刷新工作副本状态…")
+                self._run_one_local_status()
+                return
             self.log_pane.log_info(f"[{row.name}] 提交成功，继续拉取更新…")
         else:
-            self.log_pane.log_warning(f"[{row.name}] 提交失败，尝试先拉取更新：{result.stderr.strip()}")
+            self.log_pane.stop_transfer_monitor("提交失败")
+            err = result.stderr.strip() or result.error_message or f"退出码 {result.exit_code}"
+            row.status_text = "提交失败"
+            self._update_row_cells(idx)
+            if result.failed_to_start:
+                self.log_pane.log_error(f"[{row.name}] 无法启动 SVN 提交进程：{err}")
+                self._run_next_in_queue()
+                return
+            if self._skip_update_after_commit and not is_out_of_date_error(err):
+                self.log_pane.log_error(f"[{row.name}] 提交失败，已中止：{err}")
+                self._run_next_in_queue()
+                return
+            if is_out_of_date_error(err):
+                self.log_pane.log_warning(f"[{row.name}] 远端已有新版本导致提交失败，继续拉取更新：{err}")
+            else:
+                self.log_pane.log_warning(f"[{row.name}] 提交失败，尝试继续拉取更新：{err}")
         self._run_one_update()
+
+    def _run_one_local_status(self) -> None:
+        idx = self._current_row_index
+        row = self.rows[idx]
+        wc_root = row.detection.root_path or row.path
+        row.status_text = "刷新本地状态中…"
+        self._update_row_cells(idx)
+        self.log_pane.stop_transfer_monitor("本地提交完成，正在刷新工作副本状态…")
+        args = build_status_args(wc_root, show_updates=False)
+        self.log_pane.log_command(self.svn_exe, args)
+        self.runner.run(self.svn_exe, args, self._on_one_post_status, stream_output=False, timeout_ms=120000)
 
     def _run_one_update(self) -> None:
         idx = self._current_row_index
@@ -696,6 +770,8 @@ class BatchPluginsVcsDialog(QDialog):
         wc_root = row.detection.root_path or row.path
         row.status_text = "拉取更新中…"
         self._update_row_cells(idx)
+        total = len((self._current_summary or SvnStatusSummary()).remote_updates)
+        self._start_transfer_monitor("update", total)
         args = build_update_args(wc_root)
         self.log_pane.log_command(self.svn_exe, args)
         self.runner.run(self.svn_exe, args, self._on_one_update_done, timeout_ms=600000)
@@ -719,6 +795,7 @@ class BatchPluginsVcsDialog(QDialog):
             self._run_next_in_queue()
             return
 
+        self.log_pane.stop_transfer_monitor("拉取完成，正在刷新工作副本状态…")
         args = build_status_args(wc_root, show_updates=False)
         self.runner.run(self.svn_exe, args, self._on_one_post_status, stream_output=False, timeout_ms=120000)
 
@@ -752,6 +829,7 @@ class BatchPluginsVcsDialog(QDialog):
     def _finish_batch_task(self) -> None:
         kind = self._task_kind
         self._task_kind = ""
+        self.log_pane.stop_transfer_monitor("批量操作已完成")
         self._set_busy(False)
         if kind == "probe_ignores":
             self.state_label.setText("探测完成，请勾选插件后执行操作。")
@@ -769,6 +847,7 @@ class BatchPluginsVcsDialog(QDialog):
         self._queue.clear()
         self._task_kind = ""
         self.runner.cancel()
+        self.log_pane.stop_transfer_monitor("任务已取消")
         self._set_busy(False)
         self.state_label.setText("已取消批量任务。")
         self.log_pane.log_warning("已取消当前批量任务。")
@@ -805,6 +884,7 @@ class BatchPluginsVcsDialog(QDialog):
     def shutdown(self) -> None:
         self.closing = True
         self._queue.clear()
+        self.log_pane.stop_transfer_monitor("窗口已关闭")
         self.runner.shutdown()
 
     def done(self, result: int) -> None:

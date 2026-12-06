@@ -473,6 +473,7 @@ def merge_ufs_manifest_entries(
             normalized_existing.append(rel)
     effective_shader_formats = shader_formats
     cooked_rels = collect_cooked_ufs_rels(cooked, shader_formats=None, cancel_event=cancel_event)
+    cooked_by_lower = {rel.lower(): rel for rel in cooked_rels}
     resolved_project = project_name or next(
         (p.split("/", 1)[0] for p in normalized_existing + cooked_rels if p.split("/", 1)[0].lower() != "engine"),
         "",
@@ -480,16 +481,27 @@ def merge_ufs_manifest_entries(
     kept: list[str] = []
     kept_keys: set[str] = set()
     removed: list[str] = []
+    added: list[str] = []
     for rel in normalized_existing:
         _check_cancel(cancel_event)
+        lower_rel = rel.lower()
+        actual_cooked = cooked_by_lower.get(lower_rel)
+        if actual_cooked is not None:
+            if actual_cooked != rel:
+                removed.append(rel)
+                added.append(actual_cooked)
+                kept.append(actual_cooked)
+            else:
+                kept.append(rel)
+            kept_keys.add(lower_rel)
+            continue
         if prune_missing:
             source = _source_for(rel, cooked, cooked, engine, project, resolved_project, include_stage=False)
             if source is None:
                 removed.append(rel)
                 continue
         kept.append(rel)
-        kept_keys.add(rel.lower())
-    added: list[str] = []
+        kept_keys.add(lower_rel)
     for rel in cooked_rels:
         _check_cancel(cancel_event)
         key = rel.lower()

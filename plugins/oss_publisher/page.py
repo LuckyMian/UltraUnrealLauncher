@@ -385,6 +385,17 @@ class OssPublisherPage(QWidget):
         local_layout = QVBoxLayout(local_tab)
         local_form = QFormLayout()
 
+        self.fields['svn_url'] = QLineEdit()
+        self.fields['svn_url'].setPlaceholderText('例如 svn://... 或 https://...（为空时自动尝试从本地 .svn 读取）')
+        svn_row = QHBoxLayout()
+        svn_row.addWidget(self.fields['svn_url'], 1)
+        self.read_svn_url_button = QPushButton('从工程读取')
+        self.read_svn_url_button.setToolTip('从当前 UE 工程目录的 .svn 元数据读取 SVN 仓库地址')
+        self.read_svn_url_button.clicked.connect(lambda: self._read_svn_url_from_project(silent=False))
+        svn_row.addWidget(self.read_svn_url_button)
+        local_form.addRow('SVN 仓库地址', svn_row)
+        self.pack_fields['svn_url'] = self.fields['svn_url']
+
         self.fields['project_root'] = QLineEdit()
         project_row = QHBoxLayout()
         project_row.addWidget(self.fields['project_root'], 1)
@@ -680,6 +691,33 @@ class OssPublisherPage(QWidget):
         projects = sorted(path.glob('*.uproject'), key=lambda item: item.name.casefold()) if path.is_dir() else []
         return projects[0].stem if projects else (path.name if str(root).strip() else '')
 
+    def _read_svn_url_from_project(self, *, silent: bool = False):
+        root_text = self.fields['project_root'].text().strip() if 'project_root' in self.fields else ''
+        if not root_text:
+            if not silent:
+                self.notice.setText('请先填写 UE 工程根目录，再读取 SVN 仓库地址。')
+            return ''
+        root = Path(root_text).expanduser()
+        if not (root / '.svn').is_dir():
+            if not silent:
+                self.notice.setText('当前 UE 工程目录未检测到 .svn，无法自动读取仓库地址，请手动填写。')
+            return ''
+        try:
+            from .slimming.vcs_backend import SvnSlimBackend
+            info = SvnSlimBackend().get_info(root)
+            url = str(info.get('url') or '').strip()
+        except Exception as exc:
+            if not silent:
+                self.notice.setText(f'读取 SVN 仓库地址失败：{exc}')
+            return ''
+        if url:
+            self.fields['svn_url'].setText(url)
+            if not silent:
+                self.notice.setText(f'已从工程目录读取 SVN 仓库地址：{url}')
+        elif not silent:
+            self.notice.setText('未能从当前工程目录解析到 SVN 仓库地址，请手动填写。')
+        return url
+
     def _project_root_changed(self, text):
         root = text.strip()
         project_name = self._project_name_from_root(root)
@@ -698,6 +736,9 @@ class OssPublisherPage(QWidget):
             if not current_release or current_release == self._auto_release_dir:
                 self._auto_release_dir = auto_release
                 self.fields['release_dir'].setText(auto_release)
+            if 'svn_url' in self.fields and not self.fields['svn_url'].text().strip():
+                if (Path(root).expanduser() / '.svn').is_dir():
+                    self._read_svn_url_from_project(silent=True)
         self._match_project_engine()
         self.refresh_bloat_status()
         self.refresh_version_preview()
@@ -919,7 +960,7 @@ class OssPublisherPage(QWidget):
 
     def _local_pack_mode(self, *_):
         enabled = True
-        for key in ('project_root', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak_path', 'io_compression_format'):
+        for key in ('svn_url', 'project_root', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak_path', 'io_compression_format'):
             self.fields[key].setEnabled(enabled)
         for widget in (self.pack_mode, self.cook_config, self.shader_project, self.msvc_version,
                        self.split_pak_size_mb, self.bloat_warn_patch_count, self.bloat_warn_ratio_pct,
@@ -983,6 +1024,7 @@ class OssPublisherPage(QWidget):
             if not params['release_dir']:
                 params['release_dir'] = str(Path(values['project_root']).expanduser() / 'Release')
             params.update({
+                'svn_url': values.get('svn_url', ''),
                 'project_root': values['project_root'],
                 'build_dir': values['build_dir'] or None,
                 'cooked_dir': values['cooked_dir'] or None,

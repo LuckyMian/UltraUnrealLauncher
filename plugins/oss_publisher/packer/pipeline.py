@@ -143,6 +143,7 @@ class PackResult:
     no_changes: bool = False
     hash_skipped: bool = False
     rebuilt_ids: list[str] = field(default_factory=list)
+    local_rebuilt_ids: list[str] = field(default_factory=list)
     added_count: int = 0
     modified_count: int = 0
     deleted_count: int = 0
@@ -262,6 +263,35 @@ def _format_mib(value: int) -> str:
 
 def _artifact_paths(manifest: PakManifest) -> set[str]:
     return set(manifest.global_artifacts) | {path for entry in manifest.paks for path in entry.artifacts}
+
+
+def _is_valid_artifact_hash(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and type(value.get("size")) is int
+        and value.get("size") >= 0
+        and isinstance(value.get("sha256"), str)
+        and len(value.get("sha256")) == 64
+        and value.get("sha256") == value.get("sha256").lower()
+        and all(ch in "0123456789abcdef" for ch in value.get("sha256"))
+    )
+
+
+def _find_local_missing_entries(manifest: PakManifest, release_dir: Path, exclude_ids: set[str]) -> set[str]:
+    missing_ids: set[str] = set()
+    for entry in manifest.paks:
+        if entry.id in exclude_ids:
+            continue
+        for rel in entry.artifacts:
+            candidate = release_dir / rel.replace("\\", "/")
+            try:
+                if not candidate.is_file() or candidate.stat().st_size <= 0:
+                    missing_ids.add(entry.id)
+                    break
+            except OSError:
+                missing_ids.add(entry.id)
+                break
+    return missing_ids
 
 
 def _physical_bytes(manifest: PakManifest, temp_root: Path, release_root: Path) -> int:
@@ -494,6 +524,16 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                                   effective_strategy=plan.effective_strategy,
                                   no_changes=plan.no_changes, override=request.version)
         rebuilt_set = set(plan.rebuilt_ids)
+        local_missing_ids = _find_local_missing_entries(plan.manifest, release_dir, rebuilt_set)
+        if local_missing_ids:
+            _emit(emit, {
+                "event": "log",
+                "level": "INFO",
+                "message": (
+                    f"[本地补打] 检测到 {len(local_missing_ids)} 个基线分包在本地 Release 缺失，"
+                    "将在本地补打以支持直接启动测试（发布到 OSS 时自动复用远端对象，不会重新上传）"
+                ),
+            })
         change_summary = _change_summary(sources, plan, previous, hash_stats, hash_skipped)
         shader_bytes = change_summary["by_category"]["shader_archive"]["bytes"]
         changed_bytes = change_summary["changed_bytes"]
@@ -525,6 +565,8 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                 "rebuilt": entry.id in rebuilt_set,
                 "files": file_rows,
             }
+            if entry.id in local_missing_ids:
+                summary["local_rebuild_only"] = True
             if entry.id in rebuilt_set:
                 summary["trigger_files"] = trigger_files
                 summary["trigger_count"] = len(trigger_files)
@@ -540,6 +582,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             no_changes=plan.no_changes,
             hash_skipped=hash_skipped,
             rebuilt_ids=sorted(plan.rebuilt_ids),
+            local_rebuilt_ids=sorted(local_missing_ids),
             added_count=len(plan.added),
             modified_count=len(plan.modified),
             deleted_count=len(plan.deleted),
@@ -556,7 +599,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             return result
         _emit(emit, {"event": "phase", "phase": "unrealpak", "message": "正在执行 UnrealPak"})
         output = None
-        if not plan.no_changes and plan.rebuilt_ids:
+        if (not plan.no_changes and plan.rebuilt_ids) or local_missing_ids:
             _check_cancel(cancel_event)
             executable = find_unrealpak(
                 request.engine_dir or (resolved_engine if resolved_engine != project_root else None),
@@ -572,42 +615,111 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
                 io_compression_format=config.io_compression_format,
                 emit=emit,
                 cancel_event=cancel_event,
+                extra_entry_ids=local_missing_ids,
+                preserve_manifest_entry_ids=local_missing_ids,
             )
         _emit(emit, {"event": "phase", "phase": "guard_verify", "message": "正在核对构建产物"})
         _check_cancel(cancel_event)
         manifest = plan.manifest
         manifest.version = version
         manifest.previous_version = previous_version
+        all_manifest_artifacts = _artifact_paths(manifest)
+        previous_hashes = previous.artifact_hashes if previous is not None and isinstance(previous.artifact_hashes, dict) else {}
+        previous_remote_reused = {
+            _normal_rel(rel)
+            for rel in (previous.remote_reused_artifacts if previous is not None else [])
+            if _normal_rel(rel) in all_manifest_artifacts
+        }
+        true_rebuilt_artifacts = {
+            _normal_rel(rel)
+            for entry in manifest.paks
+            if entry.id in rebuilt_set
+            for rel in entry.artifacts
+        }
+        if rebuilt_set and output is not None and "__global__" in output.artifacts:
+            true_rebuilt_artifacts.update(_normal_rel(rel) for rel in manifest.global_artifacts)
+        local_only_artifacts = {
+            _normal_rel(rel)
+            for entry in manifest.paks
+            if entry.id in local_missing_ids
+            for rel in entry.artifacts
+        }
+        if not rebuilt_set and output is not None and "__global__" in output.artifacts:
+            local_only_artifacts.update(_normal_rel(rel) for rel in manifest.global_artifacts)
+        remote_reused_set: set[str] = set()
         complete_previous = bool(previous and previous.version and previous.built_at and previous.build_fingerprint)
         if plan.no_changes and complete_previous:
             manifest.version = previous.version
             manifest.built_at = previous.built_at
             manifest.build_fingerprint = previous.build_fingerprint
+            artifact_hashes = dict(previous_hashes)
+            for rel in sorted(all_manifest_artifacts):
+                norm_rel = _normal_rel(rel)
+                if norm_rel in local_only_artifacts or norm_rel in previous_remote_reused:
+                    inherited = previous_hashes.get(rel)
+                    if _is_valid_artifact_hash(inherited):
+                        artifact_hashes[rel] = {"size": inherited["size"], "sha256": inherited["sha256"]}
+                        remote_reused_set.add(norm_rel)
+                    else:
+                        candidate = temp_root / norm_rel
+                        if not candidate.is_file():
+                            candidate = release_dir / norm_rel
+                        if candidate.is_file():
+                            artifact_hashes[rel] = {"size": candidate.stat().st_size, "sha256": _sha256_file(candidate)}
+                            result.warnings.append(f"本地补打分包 {rel} 缺少远端哈希记录，发布时将按内容寻址处理")
+            manifest.artifact_hashes = artifact_hashes
+            manifest.remote_reused_artifacts = sorted(remote_reused_set)
         else:
             manifest.built_at = _utc()
             logical_files = [(source.rel, source.size, source.sha1) for source in sources]
             artifact_records = []
             artifact_hashes = {}
-            previous_hashes = previous.artifact_hashes if previous is not None else {}
-            for rel in sorted(_artifact_paths(manifest)):
-                candidate = temp_root / rel.replace("\\", "/")
-                if not candidate.is_file():
-                    candidate = release_dir / rel.replace("\\", "/")
-                if candidate.is_file():
-                    size = candidate.stat().st_size
-                    sha256 = _sha256_file(candidate)
-                else:
-                    inherited = previous_hashes.get(rel) if isinstance(previous_hashes, dict) else None
-                    valid_inherited = (isinstance(inherited, dict) and type(inherited.get("size")) is int and inherited.get("size") >= 0 and isinstance(inherited.get("sha256"), str) and len(inherited.get("sha256")) == 64 and inherited.get("sha256") == inherited.get("sha256").lower() and all(ch in "0123456789abcdef" for ch in inherited.get("sha256")))
-                    if valid_inherited:
-                        size = inherited["size"]
-                        sha256 = inherited["sha256"]
+            for rel in sorted(all_manifest_artifacts):
+                norm_rel = _normal_rel(rel)
+                if norm_rel in true_rebuilt_artifacts:
+                    candidate = temp_root / norm_rel
+                    if not candidate.is_file():
+                        candidate = release_dir / norm_rel
+                    if candidate.is_file():
+                        size = candidate.stat().st_size
+                        sha256 = _sha256_file(candidate)
                     else:
                         size, sha256 = 0, ""
+                elif norm_rel in local_only_artifacts or norm_rel in previous_remote_reused:
+                    inherited = previous_hashes.get(rel)
+                    if _is_valid_artifact_hash(inherited):
+                        size = inherited["size"]
+                        sha256 = inherited["sha256"]
+                        remote_reused_set.add(norm_rel)
+                    else:
+                        candidate = temp_root / norm_rel
+                        if not candidate.is_file():
+                            candidate = release_dir / norm_rel
+                        if candidate.is_file():
+                            size = candidate.stat().st_size
+                            sha256 = _sha256_file(candidate)
+                            result.warnings.append(f"本地补打分包 {rel} 缺少远端哈希记录，发布时将按内容寻址处理")
+                        else:
+                            size, sha256 = 0, ""
+                else:
+                    candidate = temp_root / norm_rel
+                    if not candidate.is_file():
+                        candidate = release_dir / norm_rel
+                    if candidate.is_file():
+                        size = candidate.stat().st_size
+                        sha256 = _sha256_file(candidate)
+                    else:
+                        inherited = previous_hashes.get(rel)
+                        if _is_valid_artifact_hash(inherited):
+                            size = inherited["size"]
+                            sha256 = inherited["sha256"]
+                        else:
+                            size, sha256 = 0, ""
                 if sha256:
                     artifact_hashes[rel] = {"size": size, "sha256": sha256}
                 artifact_records.append((rel, size, sha256))
             manifest.artifact_hashes = artifact_hashes
+            manifest.remote_reused_artifacts = sorted(remote_reused_set)
             manifest.build_fingerprint = compute_build_fingerprint(
                 requested_project, config.pack_mode, config.split_size_mb,
                 plan.effective_strategy, final_artifacts=artifact_records,

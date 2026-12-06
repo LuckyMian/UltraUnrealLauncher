@@ -36,6 +36,7 @@ def _scan(root, opts):
     root = root.resolve()
     c.latest_key_for_channel(opts.channel)
     artifact_hashes = {}
+    forced_remote_reused = set()
     virtual_missing = set()
     if opts.allow_remote_reused_artifacts:
         raw_manifest = c.load_json((root / "PakManifest.json").read_bytes())
@@ -49,6 +50,15 @@ def _scan(root, opts):
                 except c.ContractValidationError:
                     continue
                 artifact_hashes[normalized] = value
+        raw_reused = raw_manifest.get("remote_reused_artifacts", [])
+        if isinstance(raw_reused, list):
+            for raw_rel in raw_reused:
+                if not isinstance(raw_rel, str):
+                    continue
+                try:
+                    forced_remote_reused.add(c.normalize_relative_path(raw_rel))
+                except c.ContractValidationError:
+                    continue
         declared = set()
         for raw_entry in (raw_manifest.get("paks", []) or []):
             if isinstance(raw_entry, dict):
@@ -132,13 +142,19 @@ def _scan(root, opts):
             else:
                 raise ScanValidationError(f'不允许非常规文件: {rel}', 'ERR_UNSAFE_PATH')
     discover(root)
-    missing_declared = sorted(set(metadata.path_to_pak) - discovered)
+    declared_paks = set(metadata.path_to_pak)
+    forced_reused_present = sorted((forced_remote_reused & declared_paks) & discovered) if opts.allow_remote_reused_artifacts else []
+    if forced_reused_present:
+        forced_set = set(forced_reused_present)
+        files = [item for item in files if item[0] not in forced_set]
+    missing_declared = sorted(declared_paks - discovered)
+    remote_reused_targets = sorted(set(missing_declared) | set(forced_reused_present))
     remote_reused_records = []
-    if missing_declared:
-        if not opts.allow_remote_reused_artifacts:
+    if remote_reused_targets:
+        if missing_declared and not opts.allow_remote_reused_artifacts:
             raise ScanValidationError("排除规则移除了声明分包产物", "ERR_MISSING_ARTIFACT", missing_declared)
         invalid = []
-        for rel in missing_declared:
+        for rel in remote_reused_targets:
             value = artifact_hashes.get(rel)
             valid = (isinstance(value, dict) and type(value.get("size")) is int and value.get("size") >= 0 and isinstance(value.get("sha256"), str) and len(value.get("sha256")) == 64 and value.get("sha256") == value.get("sha256").lower() and all(ch in "0123456789abcdef" for ch in value.get("sha256")))
             if not valid:

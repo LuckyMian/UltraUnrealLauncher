@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,8 +33,23 @@ from .detector import (
     save_tool_config,
     verify_executable,
 )
-from .ignore_rules import resolve_ignore_bat_path
+from .git_client import (
+    build_git_fetch_args,
+    build_git_pull_args,
+    build_git_status_args,
+    parse_git_status_porcelain_v2,
+)
+from .git_panel import GitRepoDialog
+from .ignore_rules import resolve_git_ignore_bat_path, resolve_ignore_bat_path
+from .repo_store import SvnRepoStore, repo_path_key
+from .svn_client import (
+    build_cleanup_args,
+    build_status_args,
+    build_update_args,
+    parse_svn_status_xml,
+)
 from .svn_panel import SvnRepoDialog
+from .svn_repo_manager_tab import SvnRepoManagerTab
 from .tool_install_dialog import ToolInstallDialog
 
 
@@ -40,16 +57,246 @@ def _path_key(path: str | Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
+def _run_cli_sync(exe: str, args: list[str], *, cwd: str | None = None, timeout: int = 300) -> tuple[int, str, str]:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        completed = subprocess.run(
+            [exe, *args],
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            creationflags=creationflags,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, "", str(exc)
+
+    def _dec(raw: bytes) -> str:
+        for enc in ("utf-8", "gbk", "mbcs"):
+            try:
+                return raw.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return raw.decode("utf-8", errors="replace")
+
+    return completed.returncode, _dec(completed.stdout), _dec(completed.stderr)
+
+
+def _is_same_or_nested(path_a: str, path_b: str) -> bool:
+    key_a = repo_path_key(path_a).rstrip("\\/")
+    key_b = repo_path_key(path_b).rstrip("\\/")
+    if not key_a or not key_b:
+        return False
+    if key_a == key_b:
+        return True
+    sep = os.sep.lower()
+    return key_a.startswith(key_b + sep) or key_b.startswith(key_a + sep)
+
+
 class VcsCheckerService:
-    """暴露给工程管理与引擎管理的版本控制检查服务。"""
+    """暴露给工程管理、引擎管理与自动打包的版本控制检查服务。"""
 
     def __init__(self, context: PluginContext) -> None:
         self.context = context
         self._svn_dialogs: dict[str, SvnRepoDialog] = {}
+        self._git_dialogs: dict[str, GitRepoDialog] = {}
         self._batch_dialogs: dict[str, BatchPluginsVcsDialog] = {}
 
     def detect_repo(self, target_path: str, *, allow_parent_search: bool = True) -> RepoDetectionResult:
         return detect_repo(target_path, allow_parent_search=allow_parent_search)
+
+    def get_svn_executable(self) -> str:
+        cfg = load_tool_config()
+        return find_svn_executable(cfg.get("svn_path", ""))
+
+    def get_git_executable(self) -> str:
+        cfg = load_tool_config()
+        return find_git_executable(cfg.get("git_path", ""))
+
+    def inspect_svn_repo(self, target_path: str, *, include_remote: bool = True) -> dict:
+        svn_exe = self.get_svn_executable()
+        if not svn_exe:
+            return {
+                "ok": False,
+                "svn_exe": "",
+                "repo_root": str(target_path),
+                "locked": False,
+                "local_changes": [],
+                "remote_updates": [],
+                "conflicts": [],
+                "clean": False,
+                "error": "未检测到 svn.exe 命令行工具",
+                "entries": [],
+            }
+        args = build_status_args(target_path, show_updates=include_remote)
+        code, stdout, stderr = _run_cli_sync(svn_exe, args)
+        if code != 0:
+            return {
+                "ok": False,
+                "svn_exe": svn_exe,
+                "repo_root": str(target_path),
+                "locked": ("cleanup" in stderr.lower() or "e155004" in stderr.lower()),
+                "local_changes": [],
+                "remote_updates": [],
+                "conflicts": [],
+                "clean": False,
+                "error": stderr.strip() or stdout.strip() or f"svn status 退出码 {code}",
+                "entries": [],
+            }
+        try:
+            summary = parse_svn_status_xml(stdout, target_path)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "svn_exe": svn_exe,
+                "repo_root": str(target_path),
+                "locked": False,
+                "local_changes": [],
+                "remote_updates": [],
+                "conflicts": [],
+                "clean": False,
+                "error": f"解析 SVN 状态失败：{exc}",
+                "entries": [],
+            }
+        local_list = [
+            {"path": e.path, "full_path": e.full_path, "status": e.item_status, "label": e.local_label}
+            for e in summary.committable
+        ]
+        remote_list = [
+            {"path": e.path, "full_path": e.full_path, "status": e.repos_item_status, "label": e.remote_label}
+            for e in summary.remote_updates
+        ]
+        conflict_list = [
+            {"path": e.path, "full_path": e.full_path, "label": e.conflict_label}
+            for e in summary.conflicts
+        ]
+        return {
+            "ok": True,
+            "svn_exe": svn_exe,
+            "repo_root": str(target_path),
+            "locked": summary.locked,
+            "local_changes": local_list,
+            "remote_updates": remote_list,
+            "conflicts": conflict_list,
+            "clean": not summary.has_local_changes and not summary.conflicts and not summary.locked,
+            "error": "",
+            "entries": local_list,
+        }
+
+    def cleanup_svn_repo(self, target_path: str) -> dict:
+        svn_exe = self.get_svn_executable()
+        if not svn_exe:
+            return {"ok": False, "stdout": "", "stderr": "", "error": "未检测到 svn.exe 命令行工具"}
+        code, stdout, stderr = _run_cli_sync(svn_exe, build_cleanup_args(target_path))
+        return {
+            "ok": code == 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "error": "" if code == 0 else (stderr.strip() or stdout.strip() or f"svn cleanup 退出码 {code}"),
+        }
+
+    def update_svn_repo(self, target_path: str) -> dict:
+        svn_exe = self.get_svn_executable()
+        if not svn_exe:
+            return {"ok": False, "updated": False, "conflicts": [], "stdout": "", "stderr": "", "error": "未检测到 svn.exe"}
+        code, stdout, stderr = _run_cli_sync(svn_exe, build_update_args(target_path), timeout=1800)
+        if code != 0:
+            return {
+                "ok": False,
+                "updated": False,
+                "conflicts": [],
+                "stdout": stdout,
+                "stderr": stderr,
+                "error": stderr.strip() or stdout.strip() or f"svn update 退出码 {code}",
+            }
+        after = self.inspect_svn_repo(target_path, include_remote=False)
+        conflicts = after.get("conflicts", []) if after.get("ok") else []
+        return {
+            "ok": len(conflicts) == 0,
+            "updated": True,
+            "conflicts": conflicts,
+            "stdout": stdout,
+            "stderr": stderr,
+            "error": f"拉取后存在 {len(conflicts)} 个冲突文件" if conflicts else "",
+        }
+
+    def sync_single_repo(self, repo_path: str, *, allow_pull: bool = True) -> dict:
+        path = Path(repo_path)
+        if not path.is_dir():
+            return {"path": str(repo_path), "vcs_type": "none", "status": "missing", "message": "目录不存在"}
+        det = self.detect_repo(str(path), allow_parent_search=False)
+        if det.vcs_type == "svn":
+            info = self.inspect_svn_repo(str(path), include_remote=True)
+            if not info["ok"] and info.get("locked"):
+                self.cleanup_svn_repo(str(path))
+                info = self.inspect_svn_repo(str(path), include_remote=True)
+            if not info["ok"]:
+                return {"path": str(path), "vcs_type": "svn", "status": "error", "message": info["error"]}
+            if info["conflicts"]:
+                return {
+                    "path": str(path),
+                    "vcs_type": "svn",
+                    "status": "conflict",
+                    "message": f"存在 {len(info['conflicts'])} 个冲突",
+                    "conflicts": info["conflicts"],
+                }
+            if info["local_changes"]:
+                return {
+                    "path": str(path),
+                    "vcs_type": "svn",
+                    "status": "dirty",
+                    "message": f"存在 {len(info['local_changes'])} 项本地未提交改动",
+                    "local_changes": info["local_changes"],
+                }
+            if not info["remote_updates"]:
+                return {"path": str(path), "vcs_type": "svn", "status": "up_to_date", "message": "已是最新"}
+            if not allow_pull:
+                return {
+                    "path": str(path),
+                    "vcs_type": "svn",
+                    "status": "outdated",
+                    "message": f"远端有 {len(info['remote_updates'])} 项更新待拉取",
+                }
+            upd = self.update_svn_repo(str(path))
+            if not upd["ok"]:
+                status = "conflict" if upd.get("conflicts") else "error"
+                return {"path": str(path), "vcs_type": "svn", "status": status, "message": upd["error"]}
+            return {
+                "path": str(path),
+                "vcs_type": "svn",
+                "status": "updated",
+                "message": f"已拉取 {len(info['remote_updates'])} 项远端更新",
+            }
+
+        if det.vcs_type == "git":
+            git_exe = self.get_git_executable()
+            if not git_exe:
+                return {"path": str(path), "vcs_type": "git", "status": "error", "message": "未检测到 git.exe"}
+            _run_cli_sync(git_exe, build_git_fetch_args(str(path)), timeout=300)
+            code, stdout, stderr = _run_cli_sync(git_exe, build_git_status_args(str(path)), timeout=120)
+            if code != 0:
+                return {"path": str(path), "vcs_type": "git", "status": "error", "message": stderr.strip() or f"git status 退出码 {code}"}
+            summary = parse_git_status_porcelain_v2(stdout, str(path))
+            if summary.conflicts or summary.merging or summary.rebasing:
+                return {"path": str(path), "vcs_type": "git", "status": "conflict", "message": "Git 仓库存在冲突或未完成合并"}
+            if summary.has_local_changes:
+                return {
+                    "path": str(path),
+                    "vcs_type": "git",
+                    "status": "dirty",
+                    "message": f"存在 {len(summary.local_changes)} 项本地未提交改动",
+                }
+            if summary.behind <= 0:
+                return {"path": str(path), "vcs_type": "git", "status": "up_to_date", "message": "已是最新"}
+            if not allow_pull:
+                return {"path": str(path), "vcs_type": "git", "status": "outdated", "message": f"落后远端 {summary.behind} 个提交"}
+            p_code, p_out, p_err = _run_cli_sync(git_exe, build_git_pull_args(str(path)) + ["--ff-only"], timeout=600)
+            if p_code != 0:
+                return {"path": str(path), "vcs_type": "git", "status": "error", "message": p_err.strip() or p_out.strip() or f"git pull 退出码 {p_code}"}
+            return {"path": str(path), "vcs_type": "git", "status": "updated", "message": f"已拉取 {summary.behind} 个远端提交"}
+
+        return {"path": str(path), "vcs_type": "none", "status": "skipped", "message": "未检测到 SVN/Git 仓库"}
 
     def ensure_svn_cli(
         self,
@@ -70,6 +317,16 @@ class VcsCheckerService:
             return dialog.resolved_path
         return ""
 
+    def ensure_git_cli(self, *, parent: QWidget | None = None) -> str:
+        cfg = load_tool_config()
+        exe = find_git_executable(cfg.get("git_path", ""))
+        if exe:
+            return exe
+        dialog = ToolInstallDialog("git", parent=parent)
+        if dialog.exec() == ToolInstallDialog.DialogCode.Accepted and dialog.resolved_path:
+            return dialog.resolved_path
+        return ""
+
     def open_repo_checker(
         self,
         target_path: str,
@@ -77,7 +334,7 @@ class VcsCheckerService:
         *,
         allow_parent_search: bool = True,
         parent: QWidget | None = None,
-    ) -> SvnRepoDialog | None:
+    ) -> SvnRepoDialog | GitRepoDialog | None:
         result = self.detect_repo(target_path, allow_parent_search=allow_parent_search)
         if result.vcs_type == "none":
             QMessageBox.information(
@@ -87,12 +344,29 @@ class VcsCheckerService:
             )
             return None
         if result.vcs_type == "git":
-            QMessageBox.information(
-                parent,
-                "Git 检查开发中",
-                f"检测到当前项目为 Git 仓库：\n{result.root_path}\n\nGit 检查面板正在开发中，敬请期待。",
+            git_exe = result.cli_path or self.ensure_git_cli(parent=parent)
+            if not git_exe:
+                return None
+            repo_root = result.root_path or result.target_path
+            key = _path_key(repo_root)
+            existing = self._git_dialogs.get(key)
+            if existing is not None:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+            dialog = GitRepoDialog(
+                repo_root,
+                display_name or Path(repo_root).name,
+                git_exe,
+                project_root=self.context.project_root,
+                parent=parent,
             )
-            return None
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self._git_dialogs[key] = dialog
+            dialog.finished.connect(lambda _res, k=key: self._release_git_dialog(k))
+            dialog.show()
+            return dialog
 
         # SVN 分支
         svn_exe = result.cli_path
@@ -160,6 +434,11 @@ class VcsCheckerService:
         if dialog is not None:
             dialog.setParent(None)
 
+    def _release_git_dialog(self, key: str) -> None:
+        dialog = self._git_dialogs.pop(key, None)
+        if dialog is not None:
+            dialog.setParent(None)
+
     def _release_batch_dialog(self, key: str) -> None:
         dialog = self._batch_dialogs.pop(key, None)
         if dialog is not None:
@@ -169,59 +448,65 @@ class VcsCheckerService:
         for dialog in list(self._svn_dialogs.values()):
             dialog.close()
         self._svn_dialogs.clear()
+        for dialog in list(self._git_dialogs.values()):
+            dialog.close()
+        self._git_dialogs.clear()
         for dialog in list(self._batch_dialogs.values()):
             dialog.close()
         self._batch_dialogs.clear()
 
 
-class VcsSettingsPage(QWidget):
-    """版本控制工具环境状态与设置页。"""
+class VcsEnvironmentTab(QWidget):
+    """\u300c\u73af\u5883\u8bbe\u7f6e\u300d\u9009\u9879\u5361\uff1a\u7ba1\u7406\u672c\u673a SVN / Git \u547d\u4ee4\u884c\u5de5\u5177\u53ca UE \u8fc7\u6ee4\u89c4\u5219\u811a\u672c\u3002"""
 
     def __init__(self, context: PluginContext, service: VcsCheckerService) -> None:
         super().__init__()
         self.context = context
         self.service = service
-
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(36, 32, 36, 32)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(16)
-
-        title = QLabel("版本控制（SVN / Git）")
-        title.setObjectName("title")
-        layout.addWidget(title)
-
         desc = QLabel(
-            "管理本机 SVN / Git 命令行工具及 UE SVN 过滤规则脚本。"
-            "可在「工程管理」右键点击「检查项目…」，或在「引擎管理 → 已安装插件」点击「检查插件状态…」使用完整检查功能。"
+            "\u7ba1\u7406\u672c\u673a SVN / Git \u547d\u4ee4\u884c\u5de5\u5177\u53ca UE \u8fc7\u6ee4\u89c4\u5219\u811a\u672c\u3002"
+            "\u53ef\u5728\u300c\u5de5\u7a0b\u7ba1\u7406\u300d\u53f3\u952e\u70b9\u51fb\u300c\u68c0\u67e5\u9879\u76ee\u2026\u300d\uff0c\u6216\u5728\u300c\u5f15\u64ce\u7ba1\u7406 \u2192 \u5df2\u5b89\u88c5\u63d2\u4ef6\u300d\u70b9\u51fb\u300c\u68c0\u67e5\u63d2\u4ef6\u72b6\u6001\u2026\u300d\u4f7f\u7528\u5b8c\u6574\u68c0\u67e5\u529f\u80fd\u3002"
         )
         desc.setObjectName("description")
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        svn_group = QGroupBox("SVN 命令行客户端（svn.exe）")
+        svn_group = QGroupBox("SVN \u547d\u4ee4\u884c\u5ba2\u6237\u7aef\uff08svn.exe\uff09")
         svn_layout = QVBoxLayout(svn_group)
         self.svn_status = QLabel()
         self.svn_status.setWordWrap(True)
         svn_layout.addWidget(self.svn_status)
         svn_row = QHBoxLayout()
         self.svn_input = QLineEdit()
-        self.svn_input.setPlaceholderText("留空自动探测，或手动指定 svn.exe 路径")
-        self.svn_browse_btn = QPushButton("浏览…")
-        self.svn_save_btn = QPushButton("保存并校验")
-        self.svn_install_btn = QPushButton("安装 / 配置向导…")
-        for w in (self.svn_input, self.svn_browse_btn, self.svn_save_btn, self.svn_install_btn):
-            svn_row.addWidget(w, 1 if w is self.svn_input else 0)
+        self.svn_input.setPlaceholderText("\u7559\u7a7a\u81ea\u52a8\u63a2\u6d4b\uff0c\u6216\u624b\u52a8\u6307\u5b9a svn.exe \u8def\u5f84")
+        self.svn_browse_btn = QPushButton("\u6d4f\u89c8\u2026")
+        self.svn_save_btn = QPushButton("\u4fdd\u5b58\u5e76\u6821\u9a8c")
+        self.svn_install_btn = QPushButton("\u5b89\u88c5 / \u914d\u7f6e\u5411\u5bfc\u2026")
+        for widget in (self.svn_input, self.svn_browse_btn, self.svn_save_btn, self.svn_install_btn):
+            svn_row.addWidget(widget, 1 if widget is self.svn_input else 0)
         svn_layout.addLayout(svn_row)
         layout.addWidget(svn_group)
 
-        git_group = QGroupBox("Git 命令行客户端（git.exe · 检查面板开发中）")
+        git_group = QGroupBox("Git \u547d\u4ee4\u884c\u5ba2\u6237\u7aef\uff08git.exe\uff09")
         git_layout = QVBoxLayout(git_group)
         self.git_status = QLabel()
         self.git_status.setWordWrap(True)
         git_layout.addWidget(self.git_status)
+        git_row = QHBoxLayout()
+        self.git_input = QLineEdit()
+        self.git_input.setPlaceholderText("\u7559\u7a7a\u81ea\u52a8\u63a2\u6d4b\uff0c\u6216\u624b\u52a8\u6307\u5b9a git.exe \u8def\u5f84")
+        self.git_browse_btn = QPushButton("\u6d4f\u89c8\u2026")
+        self.git_save_btn = QPushButton("\u4fdd\u5b58\u5e76\u6821\u9a8c")
+        self.git_install_btn = QPushButton("\u5b89\u88c5 / \u914d\u7f6e\u5411\u5bfc\u2026")
+        for widget in (self.git_input, self.git_browse_btn, self.git_save_btn, self.git_install_btn):
+            git_row.addWidget(widget, 1 if widget is self.git_input else 0)
+        git_layout.addLayout(git_row)
         layout.addWidget(git_group)
 
-        bat_group = QGroupBox("UE SVN 过滤规则初始化脚本")
+        bat_group = QGroupBox("UE \u8fc7\u6ee4\u89c4\u5219\u521d\u59cb\u5316\u811a\u672c")
         bat_layout = QVBoxLayout(bat_group)
         self.bat_status = QLabel()
         self.bat_status.setWordWrap(True)
@@ -229,17 +514,18 @@ class VcsSettingsPage(QWidget):
         layout.addWidget(bat_group)
 
         bottom = QHBoxLayout()
-        self.refresh_btn = QPushButton("重新检测环境")
+        self.refresh_btn = QPushButton("\u91cd\u65b0\u68c0\u6d4b\u73af\u5883")
         bottom.addWidget(self.refresh_btn)
         bottom.addStretch()
         layout.addLayout(bottom)
         layout.addStretch()
-
         self.svn_browse_btn.clicked.connect(self._browse_svn)
         self.svn_save_btn.clicked.connect(self._save_svn_path)
         self.svn_install_btn.clicked.connect(self._open_install_wizard)
+        self.git_browse_btn.clicked.connect(self._browse_git)
+        self.git_save_btn.clicked.connect(self._save_git_path)
+        self.git_install_btn.clicked.connect(self._open_git_install_wizard)
         self.refresh_btn.clicked.connect(self.refresh_status)
-
         self.refresh_status()
 
     def refresh_status(self) -> None:
@@ -247,26 +533,20 @@ class VcsSettingsPage(QWidget):
         self.svn_input.setText(cfg.get("svn_path", ""))
         svn_exe = find_svn_executable(cfg.get("svn_path", ""))
         if svn_exe:
-            self.svn_status.setText(f"状态：已就绪（{svn_exe}）")
+            self.svn_status.setText(f"\u72b6\u6001\uff1a\u5df2\u5c31\u7eea\uff08{svn_exe}\uff09")
         elif has_tortoise_svn_gui():
-            self.svn_status.setText(
-                "状态：未找到 svn.exe（检测到 TortoiseSVN 但缺少命令行工具，可点击“安装 / 配置向导…”一键安装 SlikSVN）。"
-            )
+            self.svn_status.setText("\u72b6\u6001\uff1a\u672a\u627e\u5230 svn.exe\uff08\u68c0\u6d4b\u5230 TortoiseSVN \u4f46\u7f3a\u5c11\u547d\u4ee4\u884c\u5de5\u5177\uff0c\u53ef\u70b9\u51fb\u5b89\u88c5 / \u914d\u7f6e\u5411\u5bfc\uff09\u3002")
         else:
-            self.svn_status.setText("状态：未安装（可点击“安装 / 配置向导…”自动安装或指定路径）。")
-
+            self.svn_status.setText("\u72b6\u6001\uff1a\u672a\u5b89\u88c5\uff08\u53ef\u70b9\u51fb\u5b89\u88c5 / \u914d\u7f6e\u5411\u5bfc\u6216\u6307\u5b9a\u8def\u5f84\uff09\u3002")
+        self.git_input.setText(cfg.get("git_path", ""))
         git_exe = find_git_executable(cfg.get("git_path", ""))
-        self.git_status.setText(
-            f"状态：已检测到 {git_exe}（Git 检查面板正在开发中）" if git_exe else "状态：未检测到 git.exe（Git 检查面板正在开发中）"
-        )
-
-        bat = resolve_ignore_bat_path(self.context.project_root)
-        self.bat_status.setText(
-            f"已就绪：{bat}" if bat else "未在工作区根目录找到 ue_svn_ignore_v1.1.bat。"
-        )
+        self.git_status.setText(f"\u72b6\u6001\uff1a\u5df2\u5c31\u7eea\uff08{git_exe}\uff09" if git_exe else "\u72b6\u6001\uff1a\u672a\u68c0\u6d4b\u5230 git.exe\uff08\u53ef\u70b9\u51fb\u5b89\u88c5 / \u914d\u7f6e\u5411\u5bfc\uff09")
+        svn_bat = resolve_ignore_bat_path(self.context.project_root)
+        git_bat = resolve_git_ignore_bat_path(self.context.project_root)
+        self.bat_status.setText(f"SVN\uff1a{'\u5df2\u5c31\u7eea' if svn_bat else '\u7f3a\u5931'}\nGit\uff1a{'\u5df2\u5c31\u7eea' if git_bat else '\u7f3a\u5931'}")
 
     def _browse_svn(self) -> None:
-        selected, _ = QFileDialog.getOpenFileName(self, "选择 svn.exe", self.svn_input.text().strip(), "svn.exe (svn.exe);;所有文件 (*.*)")
+        selected, _ = QFileDialog.getOpenFileName(self, "\u9009\u62e9 svn.exe", self.svn_input.text().strip(), "svn.exe (svn.exe);;\u6240\u6709\u6587\u4ef6 (*.*)")
         if selected:
             self.svn_input.setText(selected)
 
@@ -276,33 +556,187 @@ class VcsSettingsPage(QWidget):
         if raw:
             ok, detail = verify_executable(raw)
             if not ok:
-                QMessageBox.warning(self, "校验失败", f"所选 svn.exe 无法运行：\n{detail}")
+                QMessageBox.warning(self, "\u6821\u9a8c\u5931\u8d25", f"\u6240\u9009 svn.exe \u65e0\u6cd5\u8fd0\u884c\uff1a\n{detail}")
                 return
             cfg["svn_path"] = str(Path(raw))
         else:
             cfg["svn_path"] = ""
         save_tool_config(cfg)
         self.refresh_status()
-        self.context.show_status("已保存 SVN 工具路径配置。")
+        self.context.show_status("\u5df2\u4fdd\u5b58 SVN \u5de5\u5177\u8def\u5f84\u914d\u7f6e\u3002")
 
     def _open_install_wizard(self) -> None:
         dialog = ToolInstallDialog("svn", tortoise_without_cli=has_tortoise_svn_gui(), parent=self)
         dialog.exec()
         self.refresh_status()
 
+    def _browse_git(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(self, "\u9009\u62e9 git.exe", self.git_input.text().strip(), "git.exe (git.exe);;\u6240\u6709\u6587\u4ef6 (*.*)")
+        if selected:
+            self.git_input.setText(selected)
+
+    def _save_git_path(self) -> None:
+        raw = self.git_input.text().strip().strip('"')
+        cfg = load_tool_config()
+        if raw:
+            ok, detail = verify_executable(raw)
+            if not ok:
+                QMessageBox.warning(self, "\u6821\u9a8c\u5931\u8d25", f"\u6240\u9009 git.exe \u65e0\u6cd5\u8fd0\u884c\uff1a\n{detail}")
+                return
+            cfg["git_path"] = str(Path(raw))
+        else:
+            cfg["git_path"] = ""
+        save_tool_config(cfg)
+        self.refresh_status()
+        self.context.show_status("\u5df2\u4fdd\u5b58 Git \u5de5\u5177\u8def\u5f84\u914d\u7f6e\u3002")
+
+    def _open_git_install_wizard(self) -> None:
+        dialog = ToolInstallDialog("git", parent=self)
+        dialog.exec()
+        self.refresh_status()
+
+
+class VcsSettingsPage(QWidget):
+    """版本控制主页面：包含「SVN 仓库管理」与「环境设置」两个选项卡。"""
+
+    def __init__(
+        self,
+        context: PluginContext,
+        service: VcsCheckerService,
+        repo_store: SvnRepoStore | None = None,
+    ) -> None:
+        super().__init__()
+        self.context = context
+        self.service = service
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(36, 32, 36, 32)
+        layout.setSpacing(14)
+
+        title = QLabel("版本控制（SVN / Git）")
+        title.setObjectName("title")
+        layout.addWidget(title)
+
+        self.tabs = QTabWidget(self)
+        self.repo_manager_tab = SvnRepoManagerTab(context, service, store=repo_store, parent=self)
+        self.env_tab = VcsEnvironmentTab(context, service)
+        self.tabs.addTab(self.repo_manager_tab, "\u4ed3\u5e93\u7ba1\u7406")
+        self.tabs.addTab(self.env_tab, "环境设置")
+        layout.addWidget(self.tabs, 1)
+
+        # 兼容外部访问原属性
+        self.svn_status = self.env_tab.svn_status
+        self.svn_input = self.env_tab.svn_input
+        self.git_status = self.env_tab.git_status
+        self.git_input = self.env_tab.git_input
+        self.bat_status = self.env_tab.bat_status
+
+    def refresh_status(self) -> None:
+        self.env_tab.refresh_status()
+
+    def shutdown(self) -> None:
+        self.repo_manager_tab.shutdown()
+
+
+class VcsProfileService:
+    """暴露给 AutoPack 等外部插件的版本控制配置方案与批量同步服务。"""
+
+    def __init__(self, checker: VcsCheckerService, storage: Path | None = None) -> None:
+        self._checker = checker
+        self._storage = storage
+
+    def _store(self) -> SvnRepoStore:
+        return SvnRepoStore(self._storage)
+
+    def list_profiles(self) -> list[dict]:
+        store = self._store()
+        return [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "repos": [dict(r) for r in p.get("repos", [])],
+            }
+            for p in store.profiles
+        ]
+
+    def get_profile(self, profile_id: str) -> dict | None:
+        target = (profile_id or "").strip()
+        if not target:
+            return None
+        for profile in self.list_profiles():
+            if profile["id"] == target:
+                return profile
+        return None
+
+    def get_last_profile_id(self) -> str:
+        return self._store().resolve_initial_profile_id()
+
+    def sync_profile_repos(
+        self,
+        profile_id: str,
+        *,
+        exclude_paths: list[str] | None = None,
+        allow_pull: bool = True,
+        on_progress=None,
+        cancel_event=None,
+    ) -> dict:
+        profile = self.get_profile(profile_id)
+        if profile is None:
+            return {
+                "ok": False,
+                "profile_name": "",
+                "total": 0,
+                "results": [],
+                "blocked": [],
+                "cancelled": False,
+                "error": f"未找到版本控制配置：{profile_id}",
+            }
+        excludes = [p for p in (exclude_paths or []) if str(p or "").strip()]
+        targets = [
+            repo for repo in profile.get("repos", [])
+            if repo.get("enabled", True)
+            and not any(_is_same_or_nested(repo["path"], ex) for ex in excludes)
+        ]
+        results: list[dict] = []
+        blocked: list[dict] = []
+        cancelled = False
+        total = len(targets)
+        for idx, repo in enumerate(targets, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if callable(on_progress):
+                on_progress(idx, total, repo["name"], repo["path"])
+            res = self._checker.sync_single_repo(repo["path"], allow_pull=allow_pull)
+            row = {"name": repo["name"], **res}
+            results.append(row)
+            if row["status"] in {"dirty", "conflict", "error", "missing"}:
+                blocked.append(row)
+        return {
+            "ok": (not cancelled) and len(blocked) == 0,
+            "profile_name": profile["name"],
+            "total": total,
+            "results": results,
+            "blocked": blocked,
+            "cancelled": cancelled,
+            "error": "" if not blocked else f"{len(blocked)} 个外部仓库需要处理或同步失败",
+        }
+
 
 class VcsManagerPlugin(LauncherPlugin):
     info = PluginInfo(
         "vcs.manager",
         "版本控制",
-        "SVN / Git 仓库检查、冲突解决、过滤规则初始化与插件批量检查",
+        "SVN 仓库全局管理、冲突解决、过滤规则初始化与工具环境设置",
         order=8,
     )
 
     def create_widget(self, context: PluginContext) -> QWidget:
         self.context = context
         self.service = VcsCheckerService(context)
+        self.profile_service = VcsProfileService(self.service)
         context.register_service("vcs.checker", self.service, owner_id=self.info.id)
+        context.register_service("vcs.profiles", self.profile_service, owner_id=self.info.id)
         context.register_menu_contributor(
             "project_manager.project_context_menu",
             self._contribute_project_menu,
@@ -333,6 +767,10 @@ class VcsManagerPlugin(LauncherPlugin):
         ]
 
     def shutdown(self) -> None:
+        if hasattr(self, "context"):
+            self.context.unregister_owner(self.info.id)
+        if hasattr(self, "page"):
+            self.page.shutdown()
         if hasattr(self, "service"):
             self.service.shutdown()
 

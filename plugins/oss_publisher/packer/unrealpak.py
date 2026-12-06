@@ -14,6 +14,7 @@ from .config import (
     FAT32_MAX_SIZE,
     IO_COMPRESSION_MIN_BYTES_SAVED,
     IO_COMPRESSION_MIN_PERCENT_SAVED,
+    IO_CONTAINER_EXTS,
     PackError,
 )
 
@@ -178,7 +179,8 @@ class UnrealPakExecutor:
             raise PackError(f"产物超过 FAT32 上限: {path}", "ERR_FILE_TOO_LARGE", [str(path)])
 
     def _build_classic(self, entry, rels: list[str], source_by_rel: dict[str, object], out_root: Path, output: BuildOutput) -> list[Path]:
-        artifact = out_root / entry.artifacts[0].replace("\\", "/")
+        pak_rel = next((rel for rel in entry.artifacts if rel.lower().endswith(".pak")), entry.artifacts[0])
+        artifact = out_root / pak_rel.replace("\\", "/")
         response = out_root / f"{entry.id}.resp.txt"
         self._write_response(response, rels, source_by_rel)
         output.responses.append(response)
@@ -187,80 +189,147 @@ class UnrealPakExecutor:
         self._check_file(artifact, f"PAK {entry.id}")
         return [artifact]
 
-    def build(self, *, plan, sources, out_root: str | Path, cooked_root: str | Path, project_name: str, io_compression_format: str = "Zlib") -> BuildOutput:
+    @staticmethod
+    def _entry_response_rels(plan, entry) -> list[str]:
+        if entry.id in plan.responses:
+            return list(plan.responses.get(entry.id, []))
+        if plan.manifest.mode == "io" and entry.is_container:
+            return sorted(
+                (rel for rel in entry.files if Path(rel).suffix.lower() in IO_CONTAINER_EXTS),
+                key=str.lower,
+            )
+        return sorted(entry.files, key=str.lower)
+
+    @staticmethod
+    def _entry_sibling_rels(plan, entry) -> list[str]:
+        if entry.id in plan.sibling_rels:
+            return list(plan.sibling_rels.get(entry.id, []))
+        if plan.manifest.mode != "io":
+            return []
+        if entry.is_container:
+            return sorted(
+                (
+                    rel
+                    for rel in entry.files
+                    if Path(rel).suffix.lower() not in IO_CONTAINER_EXTS and Path(rel).suffix.lower() != ".uexp"
+                ),
+                key=str.lower,
+            )
+        return sorted(entry.files, key=str.lower)
+
+    def build(
+        self,
+        *,
+        plan,
+        sources,
+        out_root: str | Path,
+        cooked_root: str | Path,
+        project_name: str,
+        io_compression_format: str = "Zlib",
+        extra_entry_ids: set[str] | None = None,
+        preserve_manifest_entry_ids: set[str] | None = None,
+    ) -> BuildOutput:
         out_root = Path(out_root).absolute()
         out_root.mkdir(parents=True, exist_ok=True)
         source_by_rel = _source_map(sources)
         output = BuildOutput()
-        entries = [entry for entry in plan.manifest.paks if entry.id in plan.rebuilt_ids]
+        selected_ids = set(plan.rebuilt_ids) | set(extra_entry_ids or ())
+        preserve_set = set(preserve_manifest_entry_ids or ())
+        entries = [entry for entry in plan.manifest.paks if entry.id in selected_ids]
         containers = [entry for entry in entries if entry.is_container]
         companions = [entry for entry in entries if not entry.is_container]
 
         if plan.manifest.mode == "io" and containers:
-            package_manifest, script_objects = find_io_metadata(cooked_root)
-            max_entry = max((record.size for entry in containers for record in entry.files.values()), default=0)
-            if max_entry > FAT32_MAX_SIZE:
-                raise PackError("IoStore 单文件超过 FAT32 上限", "ERR_FILE_TOO_LARGE")
-            split_limit = int(plan.manifest.split_size_mb) * 1024 * 1024 or FAT32_MAX_SIZE
-            partition_limit = max(split_limit, max_entry)
-            global_utoc = out_root / f"{project_name}/Content/Paks/global.utoc"
-            commands = out_root / "IoStoreCommands.txt"
-            command_lines: list[str] = []
-            container_responses: dict[str, Path] = {}
+            active_containers = []
+            skipped_empty_containers = []
+            container_active_rels: dict[str, list[str]] = {}
             for entry in containers:
-                response = out_root / f"{entry.id}.ioresp.txt"
-                self._write_response(response, plan.responses.get(entry.id, []), source_by_rel)
-                output.responses.append(response)
-                container_responses[entry.id] = response
-                utoc = out_root / entry.artifacts[1].replace("\\", "/")
-                utoc.parent.mkdir(parents=True, exist_ok=True)
-                command_lines.append(
-                    f"-Output={_forward(utoc)} -ContainerName={entry.id} -ResponseFile={_forward(response)}"
+                rels = self._entry_response_rels(plan, entry)
+                present_rels = [rel for rel in rels if rel in source_by_rel]
+                if entry.id in preserve_set and not present_rels:
+                    skipped_empty_containers.append(entry)
+                    output.warnings.append(f"本地补打跳过空容器分包 {entry.id}（原包内容器资产均已移除）")
+                    continue
+                active_containers.append(entry)
+                container_active_rels[entry.id] = present_rels if entry.id in preserve_set else rels
+
+            if active_containers:
+                package_manifest, script_objects = find_io_metadata(cooked_root)
+                max_entry = max((record.size for entry in active_containers for record in entry.files.values()), default=0)
+                if max_entry > FAT32_MAX_SIZE:
+                    raise PackError("IoStore 单文件超过 FAT32 上限", "ERR_FILE_TOO_LARGE")
+                split_limit = int(plan.manifest.split_size_mb) * 1024 * 1024 or FAT32_MAX_SIZE
+                partition_limit = max(split_limit, max_entry)
+                global_utoc = out_root / f"{project_name}/Content/Paks/global.utoc"
+                commands = out_root / "IoStoreCommands.txt"
+                command_lines: list[str] = []
+                container_responses: dict[str, Path] = {}
+                container_utocs: dict[str, Path] = {}
+                for entry in active_containers:
+                    response = out_root / f"{entry.id}.ioresp.txt"
+                    self._write_response(response, container_active_rels[entry.id], source_by_rel)
+                    output.responses.append(response)
+                    container_responses[entry.id] = response
+                    utoc_rel = next(
+                        (rel for rel in entry.artifacts if rel.lower().endswith(".utoc")),
+                        f"{project_name}/Content/Paks/{entry.id}.utoc",
+                    )
+                    utoc = out_root / utoc_rel.replace("\\", "/")
+                    utoc.parent.mkdir(parents=True, exist_ok=True)
+                    container_utocs[entry.id] = utoc
+                    command_lines.append(
+                        f"-Output={_forward(utoc)} -ContainerName={entry.id} -ResponseFile={_forward(response)}"
+                    )
+                commands.write_text("\n".join(command_lines) + ("\n" if command_lines else ""), encoding="utf-8", newline="\n")
+                output.commands.append(commands)
+                args = [
+                    f"-CreateGlobalContainer={_forward(global_utoc)}",
+                    f"-CookedDirectory={_forward(Path(cooked_root).absolute())}",
+                    f"-PackageStoreManifest={_forward(package_manifest)}",
+                    f"-ScriptObjects={_forward(script_objects)}",
+                    f"-Commands={_forward(commands)}",
+                    f"-compressionformats={io_compression_format}",
+                    f"-maxPartitionSize={partition_limit}",
+                    f"-compressionMinBytesSaved={IO_COMPRESSION_MIN_BYTES_SAVED}",
+                    f"-compressionMinPercentSaved={IO_COMPRESSION_MIN_PERCENT_SAVED}",
+                ]
+                self.run(args)
+                self._check_file(global_utoc, "Global UTOC")
+                global_ucas = sorted(global_utoc.parent.glob("global.ucas")) + sorted(global_utoc.parent.glob("global_s*.ucas"))
+                if not global_ucas:
+                    raise PackError("未生成 global.ucas", "ERR_UNREALPAK_OUTPUT")
+                global_rel = sorted(
+                    [str(path.relative_to(out_root)).replace("\\", "/") for path in [global_utoc, *global_ucas]],
+                    key=str.lower,
                 )
-            commands.write_text("\n".join(command_lines) + ("\n" if command_lines else ""), encoding="utf-8", newline="\n")
-            output.commands.append(commands)
-            args = [
-                f"-CreateGlobalContainer={_forward(global_utoc)}",
-                f"-CookedDirectory={_forward(Path(cooked_root).absolute())}",
-                f"-PackageStoreManifest={_forward(package_manifest)}",
-                f"-ScriptObjects={_forward(script_objects)}",
-                f"-Commands={_forward(commands)}",
-                f"-compressionformats={io_compression_format}",
-                f"-maxPartitionSize={partition_limit}",
-                f"-compressionMinBytesSaved={IO_COMPRESSION_MIN_BYTES_SAVED}",
-                f"-compressionMinPercentSaved={IO_COMPRESSION_MIN_PERCENT_SAVED}",
-            ]
-            self.run(args)
-            self._check_file(global_utoc, "Global UTOC")
-            global_ucas = sorted(global_utoc.parent.glob("global.ucas")) + sorted(global_utoc.parent.glob("global_s*.ucas"))
-            if not global_ucas:
-                raise PackError("未生成 global.ucas", "ERR_UNREALPAK_OUTPUT")
-            global_rel = sorted(
-                [str(path.relative_to(out_root)).replace("\\", "/") for path in [global_utoc, *global_ucas]],
-                key=str.lower,
-            )
-            plan.manifest.global_artifacts = global_rel
-            output.artifacts["__global__"] = [global_utoc, *global_ucas]
-            for entry in containers:
-                utoc = out_root / entry.artifacts[1].replace("\\", "/")
-                self._check_file(utoc, f"UTOC {entry.id}")
-                ucas = sorted(utoc.parent.glob(f"{utoc.stem}.ucas")) + sorted(utoc.parent.glob(f"{utoc.stem}_s*.ucas"))
-                if not ucas:
-                    raise PackError(f"IoStore 容器未生成 .ucas: {entry.id}", "ERR_UNREALPAK_OUTPUT")
-                rels = [str(path.relative_to(out_root)).replace("\\", "/") for path in [utoc, *ucas]]
-                entry.artifacts = sorted([
-                    f"{project_name}/Content/Paks/{entry.id}.pak",
-                    *rels,
-                ], key=str.lower)
-                output.artifacts[entry.id] = [utoc, *ucas]
-                sibling = self._build_classic(entry, plan.sibling_rels.get(entry.id, []), source_by_rel, out_root, output)
-                output.artifacts[entry.id].extend(sibling)
+                if plan.rebuilt_ids or not plan.manifest.global_artifacts:
+                    plan.manifest.global_artifacts = global_rel
+                output.artifacts["__global__"] = [global_utoc, *global_ucas]
+                for entry in active_containers:
+                    utoc = container_utocs[entry.id]
+                    self._check_file(utoc, f"UTOC {entry.id}")
+                    ucas = sorted(utoc.parent.glob(f"{utoc.stem}.ucas")) + sorted(utoc.parent.glob(f"{utoc.stem}_s*.ucas"))
+                    if not ucas:
+                        raise PackError(f"IoStore 容器未生成 .ucas: {entry.id}", "ERR_UNREALPAK_OUTPUT")
+                    rels = [str(path.relative_to(out_root)).replace("\\", "/") for path in [utoc, *ucas]]
+                    if entry.id not in preserve_set:
+                        entry.artifacts = sorted([
+                            f"{project_name}/Content/Paks/{entry.id}.pak",
+                            *rels,
+                        ], key=str.lower)
+                    output.artifacts[entry.id] = [utoc, *ucas]
+                    sibling = self._build_classic(entry, self._entry_sibling_rels(plan, entry), source_by_rel, out_root, output)
+                    output.artifacts[entry.id].extend(sibling)
+            for entry in skipped_empty_containers:
+                sibling_rels = [rel for rel in self._entry_sibling_rels(plan, entry) if rel in source_by_rel]
+                if sibling_rels:
+                    output.artifacts[entry.id] = self._build_classic(entry, sibling_rels, source_by_rel, out_root, output)
         for entry in companions:
-            output.artifacts[entry.id] = self._build_classic(entry, plan.responses.get(entry.id, []), source_by_rel, out_root, output)
+            output.artifacts[entry.id] = self._build_classic(entry, self._entry_response_rels(plan, entry), source_by_rel, out_root, output)
         if plan.manifest.mode == "pak":
             for entry in entries:
                 if entry.id not in output.artifacts:
-                    output.artifacts[entry.id] = self._build_classic(entry, plan.responses.get(entry.id, []), source_by_rel, out_root, output)
+                    output.artifacts[entry.id] = self._build_classic(entry, self._entry_response_rels(plan, entry), source_by_rel, out_root, output)
         limit = int(plan.manifest.split_size_mb) * 1024 * 1024
         if limit:
             for entry_id, paths in output.artifacts.items():
@@ -276,7 +345,20 @@ class UnrealPakExecutor:
         return output
 
 
-def build_plan(plan, sources, *, unrealpak, out_root, cooked_root, project_name, io_compression_format="Zlib", emit=None, cancel_event=None) -> BuildOutput:
+def build_plan(
+    plan,
+    sources,
+    *,
+    unrealpak,
+    out_root,
+    cooked_root,
+    project_name,
+    io_compression_format="Zlib",
+    emit=None,
+    cancel_event=None,
+    extra_entry_ids: set[str] | None = None,
+    preserve_manifest_entry_ids: set[str] | None = None,
+) -> BuildOutput:
     return UnrealPakExecutor(unrealpak, emit=emit, cancel_event=cancel_event).build(
         plan=plan,
         sources=sources,
@@ -284,6 +366,8 @@ def build_plan(plan, sources, *, unrealpak, out_root, cooked_root, project_name,
         cooked_root=cooked_root,
         project_name=project_name,
         io_compression_format=io_compression_format,
+        extra_entry_ids=extra_entry_ids,
+        preserve_manifest_entry_ids=preserve_manifest_entry_ids,
     )
 
 

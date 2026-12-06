@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import locale
 from pathlib import Path
+import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 
 BEIJING_TIME = timezone(timedelta(hours=8))
+SVN_TARGETS_COUNT_THRESHOLD = 10
+SVN_TARGETS_CHAR_THRESHOLD = 2000
 
 LOCAL_STATUS_LABELS = {
     "normal": "正常",
@@ -332,6 +337,51 @@ def needs_cleanup_from_error(stderr_text: str) -> bool:
     )
 
 
+def is_out_of_date_error(stderr_text: str) -> bool:
+    lower = (stderr_text or "").lower()
+    return (
+        "out of date" in lower
+        or "e155011" in lower
+        or "e160028" in lower
+        or "e170004" in lower
+        or "过期" in (stderr_text or "")
+    )
+
+
+def _escape_svn_peg_path(path: str) -> str:
+    text = str(path).strip()
+    if "@" in text and not text.endswith("@"):
+        return f"{text}@"
+    return text
+
+
+def _should_use_targets_file(file_paths: list[str]) -> bool:
+    if len(file_paths) > SVN_TARGETS_COUNT_THRESHOLD:
+        return True
+    total_chars = sum(len(str(p)) + 3 for p in file_paths)
+    return total_chars > SVN_TARGETS_CHAR_THRESHOLD
+
+
+def write_svn_targets_file(file_paths: list[str]) -> str:
+    """将目标路径写入临时文件供 SVN `--targets` 读取，规避 Windows 命令行长度限制。"""
+    lines = [_escape_svn_peg_path(p) for p in file_paths if str(p).strip()]
+    payload_text = "\n".join(lines) + ("\n" if lines else "")
+    # Windows 下 svn.exe 按系统 ANSI 代码页（GetACP -> mbcs）解析 --targets，不受 PYTHONUTF8 影响
+    encoding = "mbcs" if sys.platform == "win32" else (locale.getpreferredencoding(False) or "utf-8")
+    try:
+        payload_bytes = payload_text.encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        payload_bytes = payload_text.encode("utf-8")
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        prefix="uul_svn_targets_",
+        suffix=".txt",
+        delete=False,
+    ) as fp:
+        fp.write(payload_bytes)
+        return fp.name
+
+
 def build_info_args(target_path: str) -> list[str]:
     return ["info", "--xml", "--non-interactive", target_path]
 
@@ -348,11 +398,20 @@ def build_cleanup_args(target_path: str) -> list[str]:
     return ["cleanup", "--non-interactive", target_path]
 
 
-def build_add_args(file_paths: list[str]) -> list[str]:
+def build_add_args(file_paths: list[str], *, targets_file: str | None = None) -> list[str]:
+    if targets_file:
+        return ["add", "--parents", "--force", "--non-interactive", "--targets", targets_file]
     return ["add", "--parents", "--force", "--non-interactive", *file_paths]
 
 
-def build_commit_args(file_paths: list[str], message: str) -> list[str]:
+def build_commit_args(
+    file_paths: list[str],
+    message: str,
+    *,
+    targets_file: str | None = None,
+) -> list[str]:
+    if targets_file:
+        return ["commit", "--non-interactive", "-m", message, "--targets", targets_file]
     return ["commit", "--non-interactive", "-m", message, *file_paths]
 
 
@@ -360,10 +419,40 @@ def build_update_args(target_path: str) -> list[str]:
     return ["update", "--non-interactive", "--accept", "postpone", target_path]
 
 
-def build_resolve_args(file_paths: list[str], accept_mode: str) -> list[str]:
+def build_resolve_args(
+    file_paths: list[str],
+    accept_mode: str,
+    *,
+    targets_file: str | None = None,
+) -> list[str]:
     if accept_mode not in {"theirs-full", "mine-full", "working", "base"}:
         raise ValueError(f"不支持的冲突解决策略：{accept_mode}")
+    if targets_file:
+        return ["resolve", "--non-interactive", "--accept", accept_mode, "--targets", targets_file]
     return ["resolve", "--non-interactive", "--accept", accept_mode, *file_paths]
+
+
+def prepare_add_command(file_paths: list[str]) -> tuple[list[str], list[str]]:
+    if _should_use_targets_file(file_paths):
+        targets_file = write_svn_targets_file(file_paths)
+        return build_add_args(file_paths, targets_file=targets_file), [targets_file]
+    return build_add_args(file_paths), []
+
+
+def prepare_commit_command(file_paths: list[str], message: str) -> tuple[list[str], list[str]]:
+    if _should_use_targets_file(file_paths):
+        targets_file = write_svn_targets_file(file_paths)
+        return build_commit_args(file_paths, message, targets_file=targets_file), [targets_file]
+    return build_commit_args(file_paths, message), []
+
+
+def prepare_resolve_command(file_paths: list[str], accept_mode: str) -> tuple[list[str], list[str]]:
+    if accept_mode not in {"theirs-full", "mine-full", "working", "base"}:
+        raise ValueError(f"不支持的冲突解决策略：{accept_mode}")
+    if _should_use_targets_file(file_paths):
+        targets_file = write_svn_targets_file(file_paths)
+        return build_resolve_args(file_paths, accept_mode, targets_file=targets_file), [targets_file]
+    return build_resolve_args(file_paths, accept_mode), []
 
 
 def build_log_args(file_path: str, limit: int = 50) -> list[str]:

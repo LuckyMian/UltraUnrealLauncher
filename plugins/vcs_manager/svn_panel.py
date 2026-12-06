@@ -42,18 +42,19 @@ from .svn_client import (
     SvnRepoInfo,
     SvnStatusEntry,
     SvnStatusSummary,
-    build_add_args,
     build_cat_head_args,
     build_cleanup_args,
-    build_commit_args,
     build_info_args,
     build_propget_args,
     build_resolve_args,
     build_status_args,
     build_update_args,
+    is_out_of_date_error,
     needs_cleanup_from_error,
     parse_svn_info_xml,
     parse_svn_status_xml,
+    prepare_add_command,
+    prepare_commit_command,
 )
 
 
@@ -83,9 +84,14 @@ class SvnRepoDialog(QDialog):
         self._workflow_active = False
         self._retry_cleanup_done = False
         self._export_target = ""
+        self._skip_update_after_commit = False
+        self._transfer_processed = 0
+        self._transfer_transmitted = 0
+        self._transfer_total = 0
 
         self.runner = CommandRunner(self)
         self.runner.output_line.connect(self._on_runner_output)
+        self.runner.progress_chunk.connect(self._on_runner_progress)
 
         self.setWindowTitle(f"SVN 项目检查 · {self.display_name}")
         self.resize(1220, 740)
@@ -198,7 +204,34 @@ class SvnRepoDialog(QDialog):
             QTimer.singleShot(0, self.refresh_all)
 
     def _on_runner_output(self, text: str, level: str) -> None:
+        self._handle_transfer_line(text)
         self.log_pane.append_log(text, level)
+
+    def _on_runner_progress(self, kind: str, delta: int) -> None:
+        if kind == "transmit_dots":
+            self._transfer_transmitted += delta
+            self.log_pane.update_transfer_progress(
+                transmitted=self._transfer_transmitted,
+                phase="transmit",
+            )
+
+    def _handle_transfer_line(self, text: str) -> None:
+        if not text:
+            return
+        stripped = text.strip()
+        if stripped.startswith(("Adding", "Sending", "Deleting", "Replacing")):
+            self._transfer_processed += 1
+            self.log_pane.update_transfer_progress(processed=self._transfer_processed)
+            return
+        if len(stripped) >= 2 and stripped[0] in "AU D G C R E" and stripped[1] in " /":
+            self._transfer_processed += 1
+            self.log_pane.update_transfer_progress(processed=self._transfer_processed)
+
+    def _start_transfer_monitor(self, mode: str, total_files: int = 0) -> None:
+        self._transfer_processed = 0
+        self._transfer_transmitted = 0
+        self._transfer_total = max(0, total_files)
+        self.log_pane.start_transfer_monitor(mode, total_files)
 
     def _set_busy(self, busy: bool) -> None:
         for btn in (self.check_btn, self.refresh_btn, self.cleanup_btn, self.init_ignore_btn):
@@ -353,6 +386,7 @@ class SvnRepoDialog(QDialog):
             return
         self._workflow_active = True
         self._retry_cleanup_done = False
+        self._skip_update_after_commit = False
         self._set_busy(True)
         self.log_pane.log_info(f"========== 开始检查项目：{self.display_name} ==========")
         self.state_label.setText("步骤 1/4：正在检查本地状态与远端更新…")
@@ -436,9 +470,12 @@ class SvnRepoDialog(QDialog):
             self._set_busy(False)
             return
         if dialog.chosen_action == CommitConfirmDialog.ACTION_SKIP:
+            self._skip_update_after_commit = False
             self.log_pane.log_info("用户选择跳过提交，直接拉取远端更新…")
             self._wf_run_update()
             return
+
+        self._skip_update_after_commit = dialog.chosen_action == CommitConfirmDialog.ACTION_COMMIT_ONLY
 
         # 提交选中的项：如有未版本化文件先 svn add
         unversioned_files = [e.full_path for e in dialog.selected_entries if e.is_unversioned]
@@ -446,13 +483,17 @@ class SvnRepoDialog(QDialog):
         message = dialog.commit_message
         if unversioned_files:
             self.state_label.setText(f"正在将 {len(unversioned_files)} 个新增文件加入版本控制…")
-            add_args = build_add_args(unversioned_files)
+            self._start_transfer_monitor("add", len(unversioned_files))
+            add_args, cleanup_paths = prepare_add_command(unversioned_files)
+            if cleanup_paths:
+                self.log_pane.log_info(f"待加入版本控制共 {len(unversioned_files)} 项，使用目标清单文件执行 svn add。")
             self.log_pane.log_command(self.svn_exe, add_args)
             self.runner.run(
                 self.svn_exe,
                 add_args,
                 lambda res: self._wf_after_add(res, commit_files, message),
                 timeout_ms=120000,
+                cleanup_paths=cleanup_paths,
             )
         else:
             self._wf_run_commit(commit_files, message)
@@ -473,57 +514,95 @@ class SvnRepoDialog(QDialog):
 
     def _wf_run_commit(self, commit_files: list[str], message: str) -> None:
         self.state_label.setText(f"步骤 2/4：正在提交 {len(commit_files)} 项本地改动…")
-        args = build_commit_args(commit_files, message)
+        self._start_transfer_monitor("commit", len(commit_files))
+        args, cleanup_paths = prepare_commit_command(commit_files, message)
+        if cleanup_paths:
+            self.log_pane.log_info(f"待提交共 {len(commit_files)} 项，使用目标清单文件执行 svn commit。")
         self.log_pane.log_command(self.svn_exe, args)
-        self.runner.run(self.svn_exe, args, self._wf_after_commit, timeout_ms=300000)
+        self.runner.run(
+            self.svn_exe,
+            args,
+            self._wf_after_commit,
+            timeout_ms=300000,
+            cleanup_paths=cleanup_paths,
+        )
 
     def _wf_after_commit(self, result: CommandResult) -> None:
         if self.closing or not self._workflow_active or result.cancelled:
+            self.log_pane.stop_transfer_monitor("任务已取消")
             self._set_busy(False)
             return
         if not result.ok:
+            self.log_pane.stop_transfer_monitor("提交失败")
             err = result.stderr.strip() or result.error_message or f"退出码 {result.exit_code}"
             self.log_pane.log_error(f"svn commit 失败：{err}")
-            answer = QMessageBox.question(
-                self,
-                "提交失败",
-                f"提交失败（常见原因：远端已有新版本需要先拉取更新）：\n\n{err}\n\n是否继续执行拉取更新（svn update）？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
+            if result.failed_to_start:
+                self.state_label.setText(f"提交失败（进程未能启动）：{err}")
+                self._workflow_active = False
+                self._set_busy(False)
+                QMessageBox.warning(self, "提交失败", f"无法启动 SVN 提交进程（本次未执行提交）：\n\n{err}")
+                return
+            if self._skip_update_after_commit and not is_out_of_date_error(err):
+                self.state_label.setText("提交失败，已中止。")
+                self._workflow_active = False
+                self._set_busy(False)
+                QMessageBox.warning(self, "提交失败", f"提交失败：\n\n{err}")
+                return
+            if is_out_of_date_error(err):
+                prompt = f"提交失败：远端已有新版本，需要先拉取更新（svn update）后再重新提交。\n\n{err}\n\n是否立即执行拉取更新（svn update）？"
+                default_btn = QMessageBox.StandardButton.Yes
+            else:
+                prompt = f"提交失败，原因如下：\n\n{err}\n\n是否仍继续执行拉取更新（svn update）？"
+                default_btn = QMessageBox.StandardButton.No
+            answer = QMessageBox.question(self, "提交失败", prompt, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, default_btn)
             if answer != QMessageBox.StandardButton.Yes:
                 self.state_label.setText("提交失败，已中止。")
                 self._workflow_active = False
                 self._set_busy(False)
                 return
         else:
+            if self._skip_update_after_commit:
+                self.log_pane.log_info("本地提交完成（仅提交模式），正在刷新工作副本状态…")
+                self._wf_run_final_status_after_commit_only()
+                return
             self.log_pane.log_info("本地提交完成，开始拉取远端更新…")
         self._wf_run_update()
 
+    def _wf_run_final_status_after_commit_only(self) -> None:
+        self.state_label.setText("仅提交完成，正在刷新工作副本状态…")
+        args = build_status_args(self.wc_root, show_updates=False)
+        self.log_pane.log_command(self.svn_exe, args)
+        self.runner.run(self.svn_exe, args, self._wf_after_final_status, stream_output=False, timeout_ms=120000)
+
     def _wf_run_update(self) -> None:
         self.state_label.setText("步骤 3/4：正在拉取远端更新（svn update --accept postpone）…")
+        total = len(self.status_summary.remote_updates)
+        self._start_transfer_monitor("update", total)
         args = build_update_args(self.wc_root)
         self.log_pane.log_command(self.svn_exe, args)
         self.runner.run(self.svn_exe, args, self._wf_after_update, timeout_ms=600000)
 
     def _wf_after_update(self, result: CommandResult) -> None:
         if self.closing or not self._workflow_active or result.cancelled:
+            self.log_pane.stop_transfer_monitor("任务已取消")
             self._set_busy(False)
             return
         if not result.ok:
+            self.log_pane.stop_transfer_monitor("拉取失败")
             if needs_cleanup_from_error(result.stderr) and not self._retry_cleanup_done:
                 self._retry_cleanup_done = True
                 self.log_pane.log_warning("拉取时检测到工作副本锁定，自动执行 svn cleanup 后重试拉取…")
                 self._wf_run_cleanup(next_step=self._wf_run_update)
                 return
-            err = result.stderr.strip() or result.error_message or f"退出码 {result.exit_code}"
-            self.log_pane.log_error(f"svn update 失败：{err}")
-            self.state_label.setText(f"拉取失败：{err}")
+            err = result.stderr.strip() or result.error_message or f'退出码 {result.exit_code}'
+            self.log_pane.log_error(f'svn update 失败：{err}')
+            self.state_label.setText(f'拉取失败：{err}')
             self._workflow_active = False
             self._set_busy(False)
             QMessageBox.warning(self, "拉取更新失败", err)
             return
 
+        self.log_pane.stop_transfer_monitor("拉取完成，正在复查工作副本状态…")
         self.log_pane.log_info("拉取完成，正在复查工作副本状态与冲突…")
         self.state_label.setText("步骤 4/4：正在检查拉取后的冲突状态…")
         args = build_status_args(self.wc_root, show_updates=False)
@@ -774,6 +853,7 @@ class SvnRepoDialog(QDialog):
     def shutdown(self) -> None:
         self.closing = True
         self._workflow_active = False
+        self.log_pane.stop_transfer_monitor("窗口已关闭")
         self.runner.shutdown()
 
     def done(self, result: int) -> None:
