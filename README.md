@@ -74,15 +74,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -SmokeTest
 
 插件可以使用包内相对导入。页面创建一次，切换菜单保留当前页面状态。后续 SVN、Git、登录、UE 启动等功能均应放到各自插件中，主程序不导入具体业务插件。耗时任务应在插件后台线程执行。
 
-当前包含工程管理、引擎管理、硬件信息和两个测试插件：
+当前包含 9 个独立插件，每个插件目录均维护独立版本号与 `README.md`（启动器内各插件标题下方也可直接点击版本号查看更新日志）：
 
-| 插件 | 功能 |
-| --- | --- |
-| 硬件设备信息 | 首次读取 CPU、显卡、内存、磁盘、主板、BIOS、UUID 和物理网卡并保存，后续使用缓存，支持手动刷新和一键复制全部报告 |
-| 引擎管理 | 自动扫描 Unreal Engine 版本和安装路径，支持手动添加、持久保存及移除手动记录，双击引擎查看额外安装的插件 |
-| 工程管理 | 合并 UE / Epic 本机记录和已知目录中的工程，支持搜索、手动添加、持久移除、恢复及打开目录 |
-| Debug · 运行信息 | 查看并刷新 Python、PySide6、操作系统和项目路径 |
-| Debug · 交互测试 | 测试消息输入、发送计数、重置以及切换后的状态保留 |
+| 插件 | 当前版本 | 功能 | 详细说明 |
+| --- | --- | --- | --- |
+| 硬件设备信息 | `v1.0` | 首次读取 CPU、显卡、内存、磁盘、主板、BIOS、UUID 和物理网卡并保存，后续使用缓存，支持手动刷新和一键复制全部报告 | [README.md](plugins/hardware_info/README.md) |
+| 引擎管理 | `v1.0` | 自动扫描 Unreal Engine 版本和安装路径，支持手动添加、持久保存及移除手动记录，双击引擎查看、安装、备份、还原和编译额外插件 | [README.md](plugins/engine_manager/README.md) |
+| 工程管理 | `v1.0` | 合并 UE / Epic 本机记录和已知目录中的工程，支持搜索、手动添加、持久移除、恢复、编译工程、清理二进制、管理工程插件及检查项目 SVN | [README.md](plugins/project_manager/README.md) |
+| 自动打包（AutoPack） | `v1.2` | 8+1 步自动化打包编排与 9 节点可视化流程图，支持一键初始化预设、自动决策全量/增量 Cook、打包预览（敏感非资产删除自动切 `COMPACT`）与本地分包 | [README.md](plugins/auto_pack/README.md) |
+| OSS 发布管理 | `v1.2` | UE 本地构建/Cook/分包（UnrealPak/IoStore，`FULL`/`COMPACT`/`PATCH`）、自定义工程名兼容、本地与云端（多吉云/阿里云 OSS）双选并行存储发布及项目空间瘦身 | [README.md](plugins/oss_publisher/README.md) |
+| 版本控制 | `v1.0` | 统一管理本机 SVN/Git 工具环境、混管 SVN/Git 仓库清单、一键检查状态与同步拉取、独立 SVN/Git 管理面板及 `.gitignore`/`svn:ignore` 规则初始化 | [README.md](plugins/vcs_manager/README.md) |
+| 外观设置 | `v1.0` | 切换启动器深色/浅色主题皮肤、自定义字体与右侧可折叠日志 CMD 面板配色 | [README.md](plugins/appearance_settings/README.md) |
+| Debug · 运行信息 | `v1.0` | 查看并刷新 Python、PySide6、操作系统和项目路径 | [README.md](plugins/debug_info/README.md) |
+| Debug · 交互测试 | `v1.0` | 测试消息输入、发送计数、重置以及切换后的状态保留 | [README.md](plugins/debug_actions/README.md) |
 
 加载失败的插件不会进入菜单，错误会显示在左下角悬浮提示，并写入 `logs/launcher.log`。插件是本地 Python 代码，仅安装可信插件；异常隔离不提供进程级沙箱。当前只支持启动时加载，增删插件后需重启。
 
