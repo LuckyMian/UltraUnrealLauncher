@@ -1,7 +1,14 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **UUL 全插件版本规范落地**（[docs/DEV_PLAN_PLUGIN_VERSIONING.md](docs/DEV_PLAN_PLUGIN_VERSIONING.md)），为 `plugins/oss_publisher/` 新增 `README.md` 并将 `PluginInfo.version` 同步为 `"1.0"`，全部验证测试通过，当前跨主机占用已释放。
+> **致另一台开发主机 / 协作者（当前占用中）**：
+> 本主机正在推进 **PakManifest.json 纳入版本控制、OSS 本地/云端双选并行存储与 AutoPack 一键初始化**（[docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)）。
+> - **当前阶段**：开发计划已编写，待确认后按阶段 1（bat 规则修改与本地 SVN 全删/还原真机测试）→ 阶段 2（OSS 本地/云端双选并行模式）→ 阶段 3（AutoPack 一键初始化）依次实施。
+> - **预计改动文件**：
+>   - `ue_svn_ignore_v1.1.bat`、`ue_git_ignore_v1.1.bat`
+>   - `plugins/oss_publisher/`：`config_store.py`、`worker.py`、`service.py`、`page.py`、`cli.py`、`__init__.py`、`README.md`
+>   - `plugins/auto_pack/`：`page.py`、`__init__.py`、`README.md`
+>   - `tests/test_oss_dual_store_and_quick_init.py`、`SIMPLE_DEVDOC.MD`、`OSS_DEV_HANDOFF.md`
+> - 请另一台主机暂勿修改上述文件，待本主机完成验证并推送释放占用后再同步拉取。
 
 ---
 
