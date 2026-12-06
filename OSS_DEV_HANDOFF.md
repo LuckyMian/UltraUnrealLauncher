@@ -1,9 +1,7 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前已占用）**：
-> - **正在做什么**：修复 `cooker.py` 孤立 Cooked 清理误删 `ShaderAssetInfo-*.assetinfo.json` 导致 IoStore 崩溃的问题，并同步修复 `AutoPack` 4 项问题（[docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md](docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md)）。
-> - **预计改动文件范围**：`plugins/oss_publisher/packer/cooker.py`、`plugins/auto_pack/`、`launcher/themes/skins/*.qss`。
-> - **当前阶段**：代码修复与真机验证中，完成后将更新本文件释放占用并推送。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机针对 **`cooker.py` 孤立 Cooked 清理误删 `ShaderAssetInfo-*.assetinfo.json` 导致 IoStore 崩溃修复 & `AutoPack` 4 项问题修复**（[docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md](docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md)）的编码实现与单元测试已全部完成（103/103 通过），推送本次释放声明后当前跨主机占用即释放。
 
 ---
 
