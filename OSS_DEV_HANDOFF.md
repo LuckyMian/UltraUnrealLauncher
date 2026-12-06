@@ -1,19 +1,18 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前已占用）**：
-> - **正在做什么**：实施 **`PATCH` 模式下本地缺失分包自动补打（仅本地运行测试，不上传 OSS）与 UFS 清单大小写同步**（[docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md](docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md)）。
-> - **预计改动文件范围**：
->   - `plugins/oss_publisher/packer/manifest.py`
->   - `plugins/oss_publisher/packer/stage_sync.py`
->   - `plugins/oss_publisher/packer/unrealpak.py`
->   - `plugins/oss_publisher/packer/pipeline.py`
->   - `plugins/oss_publisher/core/scanner.py`
->   - `tests/test_oss_manifest_preserve_and_remote_reuse.py`、`tests/test_oss_ufs_manifest_refresh.py`
-> - **当前阶段**：代码实现中，请暂缓修改上述文件，完成后将更新本文件释放占用并推送。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机针对 **`PATCH` 模式下本地缺失分包自动补打（仅本地运行测试，不上传 OSS）与 UFS 清单大小写同步**（[docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md](docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md)）的编码实现与单元测试已全部完成（83/83 OSS 单元测试通过），推送本次释放声明后当前跨主机占用即释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **`PATCH` 模式下本地缺失分包自动补打（不上传 OSS）与 UFS 清单大小写同步**（[docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md](docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md)）
+  - `plugins/oss_publisher/packer/manifest.py`：`PakManifest` 新增可选字段 `remote_reused_artifacts` 持久化记录仅本地补打、发布强制复用远端的产物；
+  - `plugins/oss_publisher/packer/stage_sync.py`：`merge_ufs_manifest_entries()` 在命中 `Saved/Cooked` 磁盘文件时同步更新为磁盘真实大小写，保持全链路大小写敏感一致；
+  - `plugins/oss_publisher/packer/unrealpak.py` 与 `plugins/oss_publisher/packer/pipeline.py`：检测本地 `Release` 缺失的未变更基线分包并自动在本地补打（含无资产变更场景与空容器保护），同时保留远端基线 `artifact_hashes` 与 `remote_reused_artifacts`；
+  - `plugins/oss_publisher/core/scanner.py`：识别 `remote_reused_artifacts`，跳过本地补打包的哈希计算与上传，直接复用远端对象；
+  - 补充 `tests/test_oss_manifest_preserve_and_remote_reuse.py` 与 `tests/test_oss_ufs_manifest_refresh.py` 端到端测试，83/83 OSS 测试全部通过。
 
 0. **新插件 `AutoPack（自动打包）` 与 OSS 第 1 行新增 SVN 仓库地址 + 服务底座**（[docs/DEV_PLAN_AUTOPACK.md](docs/DEV_PLAN_AUTOPACK.md)）
    - `plugins/oss_publisher/`：`config_store.py` 与 `page.py` 在「本地打包」第 1 行新增 `svn_url`（支持「从工程读取」与自动回填、预设导入导出兼容）；`slimming/operations.py` 增强无 `.svn` / 空目录初始化拉取并保护残留 `PakManifest.json`；新增 `service.py` 并在 `__init__.py` 注册 `oss.publisher` 服务；
