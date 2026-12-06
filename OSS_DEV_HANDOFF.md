@@ -1,7 +1,9 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机针对 **`PATCH` 模式下本地缺失分包自动补打（仅本地运行测试，不上传 OSS）与 UFS 清单大小写同步**（[docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md](docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md)）的编码实现与单元测试已全部完成（83/83 OSS 单元测试通过），推送本次释放声明后当前跨主机占用即释放。
+> **致另一台开发主机 / 协作者（当前已占用）**：
+> - **正在做什么**：修复 `cooker.py` 孤立 Cooked 清理误删 `ShaderAssetInfo-*.assetinfo.json` 导致 IoStore 崩溃的问题，并同步修复 `AutoPack` 4 项问题（[docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md](docs/DEV_PLAN_AUTOPACK_AND_SHADER_FIX.md)）。
+> - **预计改动文件范围**：`plugins/oss_publisher/packer/cooker.py`、`plugins/auto_pack/`、`launcher/themes/skins/*.qss`。
+> - **当前阶段**：代码修复与真机验证中，完成后将更新本文件释放占用并推送。
 
 ---
 
