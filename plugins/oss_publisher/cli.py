@@ -43,6 +43,8 @@ def parser():
                              default=argparse.SUPPRESS,
                              help='存储服务商（默认 dogecloud，也可通过环境变量 STORAGE_PROVIDER 指定）')
         command.add_argument('--local-store')
+        command.add_argument('--enable-local-store', dest='enable_local_store', action='store_true', default=argparse.SUPPRESS)
+        command.add_argument('--enable-cloud-store', dest='enable_cloud_store', action='store_true', default=argparse.SUPPRESS)
         if include_prefix:
             command.add_argument('--prefix', default=argparse.SUPPRESS)
         command.add_argument('--concurrency', type=int, default=4)

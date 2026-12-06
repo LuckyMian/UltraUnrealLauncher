@@ -1,18 +1,17 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前占用中）**：
-> 本主机正在推进 **PakManifest.json 纳入版本控制、OSS 本地/云端双选并行存储与 AutoPack 一键初始化**（[docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)）。
-> - **当前阶段**：开发计划已编写，待确认后按阶段 1（bat 规则修改与本地 SVN 全删/还原真机测试）→ 阶段 2（OSS 本地/云端双选并行模式）→ 阶段 3（AutoPack 一键初始化）依次实施。
-> - **预计改动文件**：
->   - `ue_svn_ignore_v1.1.bat`、`ue_git_ignore_v1.1.bat`
->   - `plugins/oss_publisher/`：`config_store.py`、`worker.py`、`service.py`、`page.py`、`cli.py`、`__init__.py`、`README.md`
->   - `plugins/auto_pack/`：`page.py`、`__init__.py`、`README.md`
->   - `tests/test_oss_dual_store_and_quick_init.py`、`SIMPLE_DEVDOC.MD`、`OSS_DEV_HANDOFF.md`
-> - 请另一台主机暂勿修改上述文件，待本主机完成验证并推送释放占用后再同步拉取。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机已完成 **PakManifest.json 纳入版本控制、OSS 本地/云端双选并行存储与 AutoPack 一键初始化**（[docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)），`oss_publisher` 与 `auto_pack` 已按规范升级至 `v1.1` 并更新各自 `README.md`，107 项自动化测试与 `F:\UnrealProject\TEST` 全删/还原真机验证全部通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **PakManifest.json 纳入版本控制、OSS 本地/云端双选并行与 AutoPack 一键初始化**（[docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)）：
+  - `ue_svn_ignore_v1.1.bat` / `ue_git_ignore_v1.1.bat`（GBK 编码）：将 `Release\PakManifest.json` 加入白名单并在 `:IS_EXCLUDED_NAME` 补充 `Release` 以自动保护目录与设置 `svn:ignore = *`；已在 `F:\UnrealProject\TEST`（`https://desktop-s1pa6na:8443/svn/TEST`）实测本地打包生成 `v1.0.0`、提交、完全移除（52.3 GiB）并 `svn checkout` 还原，SHA-256 100% 一致且工作副本干净；
+  - `plugins/oss_publisher/`（`v1.1`）：`config_store.py`、`worker.py`、`service.py`、`page.py`、`cli.py` 支持「本地存储（FSStore）」与「云端存储（多吉云 / 阿里云 OSS）」独立勾选与并行发布/核验，勾选本地但未填目录立即报错，向后兼容旧预设且取消勾选保留本地目录；`OssPublisherService` 新增 `get_default_local_store_dir()`（读取环境变量 `LOCAPACHPATH`，Windows 回退读注册表）与 `create_quick_preset()`；
+  - `plugins/auto_pack/`（`v1.1`）：`page.py` 新增「一键初始化自动打包…」弹窗，输入 SVN 地址与本地工程地址即可松耦合生成并选中标准 OSS 预设（仅 SM6 / IoStore / 256M / Zlib / PATCH / 仅本地存储 + `LOCAPACHPATH`）；
+  - 新增 `tests/test_oss_dual_store_and_quick_init.py`，全量 OSS（90/90）、AutoPack（14/14）与插件版本一致性（3/3）测试全部通过。
 
 - **全插件独立版本规范与 `README.md` 基线建立**（[docs/DEV_PLAN_PLUGIN_VERSIONING.md](docs/DEV_PLAN_PLUGIN_VERSIONING.md)）：已为 `plugins/oss_publisher/` 及全部 9 个插件建立 `README.md`（基线版本 `1.0`）、同步 `PluginInfo.version` 并在 `AGENTS.md` 写入版本更新规则，新增 `tests/test_plugin_versions.py` 验证通过。
 

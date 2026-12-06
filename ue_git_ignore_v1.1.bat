@@ -102,8 +102,10 @@ if exist "%GITIGNORE%" (
 >>"%TEMP_IGNORE%" echo(.vsconfig
 >>"%TEMP_IGNORE%" echo(*.sln
 >>"%TEMP_IGNORE%" echo(/Windows/
->>"%TEMP_IGNORE%" echo(/Release/
->>"%TEMP_IGNORE%" echo(/release/
+>>"%TEMP_IGNORE%" echo(/Release/*
+>>"%TEMP_IGNORE%" echo(!/Release/PakManifest.json
+>>"%TEMP_IGNORE%" echo(/release/*
+>>"%TEMP_IGNORE%" echo(!/release/PakManifest.json
 >>"%TEMP_IGNORE%" echo(
 >>"%TEMP_IGNORE%" echo(# UE Git ?????????? DLL
 >>"%TEMP_IGNORE%" echo(!/Plugins/
@@ -125,5 +127,6 @@ pushd "%REPO%" >nul
 for %%P in (".vsconfig" "*.sln" "Binaries" "DerivedDataCache" "Intermediate" "Saved" ".vs") do git rm -r --cached --ignore-unmatch -- "%%~P" >nul 2>&1
 for %%P in (":(glob)**/Binaries/**" ":(glob)**/DerivedDataCache/**" ":(glob)**/Intermediate/**" ":(glob)**/Saved/**" ":(glob)**/.vs/**" ":(top)Windows/**" ":(top)Release/**" ":(top)release/**") do git rm -r --cached --ignore-unmatch -- "%%~P" >nul 2>&1
 git add -f -- "Plugins/UnrealPackTimeVerification/Binaries/ThirdParty/Win64/TimeVerificationCrypto.dll" >nul 2>&1
+if exist "%REPO%\Release\PakManifest.json" git add -f -- "Release/PakManifest.json" >nul 2>&1
 popd >nul
 exit /b 0

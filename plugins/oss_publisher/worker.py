@@ -86,9 +86,21 @@ class EventWriter:
             self._log.close()
 
 
-def make_store(params):
-    if params.get('local_store'):
-        return FSStore(params['local_store'])
+def resolve_storage_targets(params) -> tuple[bool, bool]:
+    """解析 (enable_local_store, enable_cloud_store)，兼容旧版仅传 local_store 的调用方式。"""
+    has_local_flag = 'enable_local_store' in params and params['enable_local_store'] is not None
+    has_cloud_flag = 'enable_cloud_store' in params and params['enable_cloud_store'] is not None
+    local_dir = str(params.get('local_store') or params.get('local_store_dir') or '').strip()
+    if not has_local_flag and not has_cloud_flag:
+        if local_dir:
+            return True, False
+        return False, True
+    enable_local = bool(params.get('enable_local_store')) if has_local_flag else bool(local_dir)
+    enable_cloud = bool(params.get('enable_cloud_store')) if has_cloud_flag else (not enable_local)
+    return enable_local, enable_cloud
+
+
+def make_cloud_store(params):
     provider = params.get('storage_provider') or os.environ.get('STORAGE_PROVIDER') or 'dogecloud'
     if not isinstance(provider, str):
         raise ValueError('存储服务商必须为字符串')
@@ -112,6 +124,85 @@ def make_store(params):
     return OSSStore(config)
 
 
+def make_stores(params):
+    enable_local, enable_cloud = resolve_storage_targets(params)
+    if not enable_local and not enable_cloud:
+        raise ValueError('请至少启用本地存储或云端存储')
+    stores = []
+    if enable_local:
+        local_dir = str(params.get('local_store') or params.get('local_store_dir') or '').strip()
+        if not local_dir:
+            raise ValueError('已启用本地存储，但未填写本地存储目录')
+        stores.append(('local', FSStore(local_dir)))
+    if enable_cloud:
+        stores.append(('cloud', make_cloud_store(params)))
+    return stores
+
+
+def make_store(params):
+    stores = make_stores(params)
+    for name, store in stores:
+        if name == 'cloud':
+            return store
+    return stores[0][1]
+
+
+def _publish_to_stores(params, config, emit, cancel_event):
+    stores = make_stores(params)
+    if len(stores) == 1:
+        target_name, store = stores[0]
+        res = publish_release(store, config, emit, cancel_event).to_dict()
+        res['targets'] = [target_name]
+        res['target_results'] = {target_name: dict(res)}
+        return res
+
+    target_labels = {'local': '本地存储', 'cloud': '云端存储'}
+    target_results = {}
+    for idx, (target_name, store) in enumerate(stores, start=1):
+        label = target_labels.get(target_name, target_name)
+        emit({'event': 'phase', 'phase': f'publish_{target_name}', 'message': f'[{idx}/{len(stores)}] 正在发布到{label}…'})
+        try:
+            res = publish_release(store, config, emit, cancel_event).to_dict()
+        except Exception as exc:
+            completed = [target_labels.get(k, k) for k in target_results]
+            prefix = f'（已完成：{", ".join(completed)}）' if completed else ''
+            raise type(exc)(f'{label}发布失败{prefix}：{exc}') from exc
+        target_results[target_name] = res
+        emit({'event': 'log', 'level': 'INFO', 'message': f'[{idx}/{len(stores)}] {label}发布完成（上传 {res.get("uploaded_objects", 0)} 个对象，复用 {res.get("reused_objects", 0)} 个对象）'})
+
+    primary = dict(target_results.get('cloud') or next(iter(target_results.values())))
+    primary['targets'] = [name for name, _ in stores]
+    primary['target_results'] = target_results
+    return primary
+
+
+def _verify_stores(params, channel, version, emit, cancel_event):
+    stores = make_stores(params)
+    prefix = params.get('prefix', '')
+    concurrency = params.get('concurrency', 4)
+    if len(stores) == 1:
+        target_name, store = stores[0]
+        res = verify_remote(store, channel, version, emit, prefix=prefix, concurrency=concurrency, cancel_event=cancel_event).to_dict()
+        res['targets'] = [target_name]
+        res['target_results'] = {target_name: dict(res)}
+        return res
+
+    target_labels = {'local': '本地存储', 'cloud': '云端存储'}
+    target_results = {}
+    all_ok = True
+    for idx, (target_name, store) in enumerate(stores, start=1):
+        label = target_labels.get(target_name, target_name)
+        emit({'event': 'phase', 'phase': f'verify_{target_name}', 'message': f'[{idx}/{len(stores)}] 正在核验{label}…'})
+        res = verify_remote(store, channel, version, emit, prefix=prefix, concurrency=concurrency, cancel_event=cancel_event).to_dict()
+        target_results[target_name] = res
+        all_ok = all_ok and bool(res.get('ok', True))
+    primary = dict(target_results.get('cloud') or next(iter(target_results.values())))
+    primary['ok'] = all_ok
+    primary['targets'] = [name for name, _ in stores]
+    primary['target_results'] = target_results
+    return primary
+
+
 def _normal_params(params):
     if not isinstance(params, dict):
         raise ValueError('params 必须是 JSON 对象')
@@ -122,7 +213,8 @@ def _normal_params(params):
                 raise ValueError(f'不能同时指定 {source} 和 {dest}')
             values[dest] = values.pop(source)
     for name in ('dry_run', 'skip_latest', 'force', 'include_readme', 'markdown', 'follow_symlinks',
-                 'allow_shadowed_deletes', 'force_full_hash', 'verify_after_publish'):
+                 'allow_shadowed_deletes', 'force_full_hash', 'verify_after_publish',
+                 'enable_local_store', 'enable_cloud_store'):
         if name in values and type(values[name]) is not bool:
             raise ValueError(f'{name} 必须是布尔值')
     for name in ('workers', 'concurrency', 'max_attempts', 'split_size_mb'):
@@ -184,15 +276,13 @@ def execute(operation, params, emit, cancel_event):
         publish_params.setdefault('release_dir', packed.get('release_dir', str(request.release_dir or '')))
         if not publish_params.get('version'):
             publish_params['version'] = packed.get('version', '')
-        published = publish_release(make_store(params), PublishConfig(**publish_params), emit, cancel_event)
-        result = {'pack': packed, 'publish': published.to_dict()}
+        published = _publish_to_stores(params, PublishConfig(**publish_params), emit, cancel_event)
+        result = {'pack': packed, 'publish': published}
         if params.get('verify_after_publish'):
             verify_channel = None if params.get('skip_latest') else params.get('channel', 'stable')
             verify_version = params.get('version') if params.get('skip_latest') else None
-            verified = verify_remote(make_store(params), verify_channel, verify_version, emit,
-                                     prefix=params.get('prefix', ''), concurrency=params.get('concurrency', 4),
-                                     cancel_event=cancel_event)
-            result['verify'] = verified.to_dict()
+            verified = _verify_stores(params, verify_channel, verify_version, emit, cancel_event)
+            result['verify'] = verified
         return result
     if operation == 'scan':
         manifest = _scan(params, emit, cancel_event)
@@ -242,7 +332,7 @@ def execute(operation, params, emit, cancel_event):
     if operation == 'publish':
         allowed = {f.name for f in fields(PublishConfig)}
         config = PublishConfig(**{k: v for k, v in params.items() if k in allowed})
-        return publish_release(make_store(params), config, emit, cancel_event).to_dict()
+        return _publish_to_stores(params, config, emit, cancel_event)
     if operation == 'build_editor':
         if not params.get('project_root'):
             raise PackError('缺少参数: project_root', 'ERR_INVALID_ARGS')
@@ -310,8 +400,7 @@ def execute(operation, params, emit, cancel_event):
             cancel_event=cancel_event,
         ).to_dict()
     if operation == 'verify':
-        return verify_remote(make_store(params), params.get('channel'), params.get('version'), emit,
-            prefix=params['prefix'], concurrency=params.get('concurrency', 4), cancel_event=cancel_event).to_dict()
+        return _verify_stores(params, params.get('channel'), params.get('version'), emit, cancel_event)
     if operation == 'remote_delete_plan':
         return plan_remote_delete(make_store(params), params.get('project_prefix') or params.get('prefix', ''),
                                   cancel_event=cancel_event).to_dict()

@@ -14,6 +14,7 @@ from .packer.cooker import normalize_shader_formats
 PRESET_FIELDS = frozenset({
     'id', 'preset_name', 'project_name', 'release_dir', 'storage_provider', 'endpoint', 'region', 'bucket',
     'prefix', 'cdn_base_url', 'channel', 'concurrency', 'latest_cache_control', 'local_store_dir',
+    'enable_local_store', 'enable_cloud_store',
     'svn_url', 'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
     'unrealpak_path', 'pack_mode', 'pack_strategy', 'split_pak_size_mb',
     'io_compression_format', 'cook_config', 'shader_formats', 'msvc_version', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
@@ -71,7 +72,13 @@ class ConfigStore:
                 if key == 'concurrency':
                     if type(value) is not int or not 1 <= value <= 64:
                         raise ValueError('并发数必须为 1 到 64')
-                elif key in {'enable_local_pack', 'clean_cooked_before_full_cook', 'prune_orphan_cooked_after_stage'}:
+                elif key in {
+                    'enable_local_pack',
+                    'enable_local_store',
+                    'enable_cloud_store',
+                    'clean_cooked_before_full_cook',
+                    'prune_orphan_cooked_after_stage',
+                }:
                     if type(value) is not bool:
                         raise ValueError(f'{key} 必须为布尔值')
                 elif key in {'split_pak_size_mb', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct'}:
@@ -102,6 +109,13 @@ class ConfigStore:
                 elif not isinstance(value, str):
                     raise ValueError('预设字段类型无效')
             item.pop('enable_local_pack', None)
+            has_local_dir = bool(str(item.get('local_store_dir') or '').strip())
+            if 'enable_local_store' not in item and 'enable_cloud_store' not in item:
+                item['enable_local_store'] = has_local_dir
+                item['enable_cloud_store'] = not has_local_dir
+            else:
+                item.setdefault('enable_local_store', has_local_dir)
+                item.setdefault('enable_cloud_store', True)
             cleaned.append(item)
         return cleaned
 

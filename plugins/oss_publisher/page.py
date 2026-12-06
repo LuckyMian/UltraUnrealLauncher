@@ -559,8 +559,14 @@ class OssPublisherPage(QWidget):
         storage_tab = QWidget()
         storage_tab.setObjectName('moduleCard')
         storage_form = QGridLayout(storage_tab)
-        self.local_mode = QCheckBox('本地测试存储（FSStore，无需云端凭证）')
-        storage_form.addWidget(self.local_mode, 0, 0, 1, 4)
+        storage_mode_row = QHBoxLayout()
+        self.local_mode = QCheckBox('本地存储（FSStore）')
+        self.cloud_mode = QCheckBox('云端存储（多吉云 / 阿里云 OSS）')
+        self.cloud_mode.setChecked(True)
+        storage_mode_row.addWidget(self.local_mode)
+        storage_mode_row.addWidget(self.cloud_mode)
+        storage_mode_row.addStretch(1)
+        storage_form.addLayout(storage_mode_row, 0, 0, 1, 4)
         self.storage_provider = QComboBox()
         self.storage_provider.addItem('多吉云 (DogeCloud)', 'dogecloud')
         self.storage_provider.addItem('阿里云 OSS', 'aliyun_oss')
@@ -666,6 +672,7 @@ class OssPublisherPage(QWidget):
 
         self.fields['latest_cache_control'].setText('public, max-age=30, must-revalidate')
         self.local_mode.toggled.connect(self._storage_mode)
+        self.cloud_mode.toggled.connect(self._storage_mode)
         self.storage_provider.currentIndexChanged.connect(self._storage_mode)
         self.fields['project_root'].textChanged.connect(self._project_root_changed)
         self.fields['release_dir'].textChanged.connect(self._release_dir_changed)
@@ -971,30 +978,36 @@ class OssPublisherPage(QWidget):
 
     def _storage_mode(self, *_):
         local = self.local_mode.isChecked()
+        cloud = self.cloud_mode.isChecked()
         provider = self.storage_provider.currentData() or 'dogecloud'
         dogecloud = provider == 'dogecloud'
         names = CREDENTIAL_NAMES[provider]
-        self.storage_provider.setEnabled(not local)
+        self.storage_provider.setEnabled(cloud)
         for key in ('endpoint', 'region'):
-            self.fields[key].setEnabled(not local and not dogecloud)
+            self.fields[key].setEnabled(cloud and not dogecloud)
             self.fields[key].setPlaceholderText('多吉云自动获取，无需填写' if dogecloud else '')
-        self.fields['bucket'].setEnabled(not local)
+        self.fields['bucket'].setEnabled(cloud)
         self.fields['bucket'].setPlaceholderText('多吉云标准型空间名称' if dogecloud else '')
+        self.fields['cdn_base_url'].setEnabled(cloud)
         self.fields['cdn_base_url'].setPlaceholderText(
             '如 http://unpak.iyunwu.cn（填写后发布自动刷新 latest.json 缓存）' if dogecloud else '')
         self.fields['local_store_dir'].setEnabled(local)
         for key, edit in self.credential_fields.items():
             active = key in names
-            edit.setEnabled(not local and active)
+            edit.setEnabled(cloud and active)
             edit.setVisible(active)
             self.credential_labels[key].setVisible(active)
         label = self.storage_provider.currentText()
-        if local:
-            hint = '本地测试存储无需云端凭证'
-        elif all(os.environ.get(key) for key in names[:2]):
-            hint = f'{label} 凭证来源：已检测到环境变量'
+        has_env_cred = all(os.environ.get(key) for key in names[:2])
+        cred_source = '已检测到环境变量' if has_env_cred else '未检测到完整环境变量，可输入仅本次有效的凭证'
+        if not local and not cloud:
+            hint = '请至少勾选一种存储目标（本地存储或云端存储）'
+        elif local and not cloud:
+            hint = '当前模式：仅本地存储（FSStore，无需云端凭证）'
+        elif cloud and not local:
+            hint = f'当前模式：仅云端存储 · {label} 凭证来源：{cred_source}'
         else:
-            hint = f'{label} 凭证来源：未检测到完整环境变量，可输入仅本次有效的凭证'
+            hint = f'当前模式：并行发布（本地存储 + {label}） · 凭证来源：{cred_source}'
         self.credential_hint.setText(hint)
 
     def _confirm_force(self, checked):
@@ -1015,10 +1028,12 @@ class OssPublisherPage(QWidget):
             params.pop('project_name')
         params.update(channel=self.channel.currentText().strip(), concurrency=self.concurrency.value(),
                       workers=self.concurrency.value(), skip_latest=self.skip_latest.isChecked(), force=self.force.isChecked(),
-                      storage_provider=self.storage_provider.currentData() or 'dogecloud')
+                      storage_provider=self.storage_provider.currentData() or 'dogecloud',
+                      enable_local_store=self.local_mode.isChecked(),
+                      enable_cloud_store=self.cloud_mode.isChecked())
         if self.local_mode.isChecked():
             if not values['local_store_dir']:
-                raise ValueError('请选择本地存储目录')
+                raise ValueError('已勾选本地存储，请填写本地存储目录')
             params['local_store'] = values['local_store_dir']
         if values.get('project_root'):
             if not params['release_dir']:
@@ -1097,12 +1112,15 @@ class OssPublisherPage(QWidget):
             if operation in ('pack_dry_run', 'pack', 'pack_and_publish', 'build_editor', 'cook', 'stage',
                              'cook_full', 'cook_incremental', 'inspect_cooked', 'clean_cooked') and not params.get('project_root'):
                 raise ValueError('请填写 UE 工程根目录')
-            if operation == 'pack_and_publish' and not self.local_mode.isChecked():
+            if operation in ('dry_run', 'publish', 'pack_and_publish', 'verify'):
+                if not params.get('enable_local_store') and not params.get('enable_cloud_store'):
+                    raise ValueError('请至少勾选本地存储或云端存储')
+            if operation in ('publish', 'pack_and_publish') and params.get('enable_cloud_store'):
                 if params['storage_provider'] == 'dogecloud':
                     if not params['bucket']:
                         raise ValueError('请填写多吉云标准型空间名称')
                 elif not all(params.get(key) for key in ('endpoint', 'region', 'bucket')):
-                    raise ValueError('打包并发布需要完整的目标存储参数')
+                    raise ValueError('发布到云端需要完整的目标存储参数')
             if operation == 'verify':
                 params.pop('version', None)
                 if self.skip_latest.isChecked():
@@ -1540,6 +1558,7 @@ class OssPublisherPage(QWidget):
         self.channel.setCurrentText('stable')
         self.concurrency.setValue(4)
         self.local_mode.setChecked(False)
+        self.cloud_mode.setChecked(True)
         self.storage_provider.setCurrentIndex(self.storage_provider.findData('dogecloud'))
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
@@ -1567,7 +1586,13 @@ class OssPublisherPage(QWidget):
                 edit.setText(str(preset.get(key, default)))
         self.channel.setCurrentText(preset.get('channel', 'stable'))
         self.concurrency.setValue(preset.get('concurrency', 4))
-        self.local_mode.setChecked(bool(preset.get('local_store_dir')))
+        has_local_dir = bool(str(preset.get('local_store_dir') or '').strip())
+        if 'enable_local_store' in preset or 'enable_cloud_store' in preset:
+            self.local_mode.setChecked(bool(preset.get('enable_local_store', has_local_dir)))
+            self.cloud_mode.setChecked(bool(preset.get('enable_cloud_store', True)))
+        else:
+            self.local_mode.setChecked(has_local_dir)
+            self.cloud_mode.setChecked(not has_local_dir)
         self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
         self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
         self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
@@ -1608,6 +1633,8 @@ class OssPublisherPage(QWidget):
             channel=self.channel.currentText(),
             concurrency=self.concurrency.value(),
             storage_provider=self.storage_provider.currentData() or 'dogecloud',
+            enable_local_store=self.local_mode.isChecked(),
+            enable_cloud_store=self.cloud_mode.isChecked(),
             pack_mode=self.pack_mode.currentData(),
             pack_strategy=self.pack_strategy.currentData(),
             cook_config=self.cook_config.currentText(),
@@ -1619,9 +1646,11 @@ class OssPublisherPage(QWidget):
             clean_cooked_before_full_cook=self.clean_cooked_before_full_cook.isChecked(),
             prune_orphan_cooked_after_stage=self.prune_orphan_cooked_after_stage.isChecked(),
         )
-        if not self.local_mode.isChecked():
-            preset['local_store_dir'] = ''
         return preset
+
+    def reload_presets_from_store(self, select_id=''):
+        self.config.load()
+        self._refresh_presets(select_id or self.config.last_preset_id)
 
     def export_preset(self):
         project_name = self.fields['project_name'].text().strip() or self.fields['preset_name'].text().strip() or 'oss_preset'
@@ -1647,7 +1676,13 @@ class OssPublisherPage(QWidget):
                     self.fields[key].setText(str(value))
             self.channel.setCurrentText(preset.get('channel', 'stable'))
             self.concurrency.setValue(preset.get('concurrency', 4))
-            self.local_mode.setChecked(bool(preset.get('local_store_dir')))
+            has_local_dir = bool(str(preset.get('local_store_dir') or '').strip())
+            if 'enable_local_store' in preset or 'enable_cloud_store' in preset:
+                self.local_mode.setChecked(bool(preset.get('enable_local_store', has_local_dir)))
+                self.cloud_mode.setChecked(bool(preset.get('enable_cloud_store', True)))
+            else:
+                self.local_mode.setChecked(has_local_dir)
+                self.cloud_mode.setChecked(not has_local_dir)
             self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
             self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
             self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))

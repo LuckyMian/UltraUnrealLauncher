@@ -431,10 +431,10 @@
 
 ---
 
-### 规划中功能 H：PakManifest.json 纳入版本控制、OSS 本地/云端双选并行与 AutoPack 一键初始化
+### 已完成功能 H：PakManifest.json 纳入版本控制、OSS 本地/云端双选并行与 AutoPack 一键初始化
 > 详细技术方案见 [docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)。
 
-- **要解决什么问题**：
+- **解决了什么问题**：
   1. **全删项目或新目录重新拉取时保留打包版本基线**：以前 `Release` 整个文件夹被 SVN 忽略，如果把整个工程目录连同 `.svn` 全部删掉（或者换个新目录重新拉取），就拿不到之前的 `Release/PakManifest.json`，版本号和分包基线会断掉。现在要把 `Release/PakManifest.json` 加进排除脚本的白名单，让它跟着 SVN 一起提交，同时继续忽略 `Release` 里的其他大体积 `.pak/.utoc/.ucas` 文件。
   2. **本地存储和云端存储可以同时开启**：以前「存储与凭证」里勾选“本地测试存储”就会关掉云端上传，没法既在本地留档又同步发到云端。现在拆成「本地存储」和「云端存储」两个独立勾选项，可以单选也可以同时勾选并行提交；如果勾了本地存储但没填目录就直接报错提醒。
   3. **自动打包一键初始化配置**：以前新建一个项目跑自动打包，要自己去 OSS 页面一项一项填十几个参数。现在在「AutoPack（自动打包）」里加一个 **「一键初始化自动打包…」** 按钮，只要填 SVN 地址和本地工程目录，就会自动生成一套标准 OSS 打包预设（仅 SM6、IoStore 打包、256M 分包、Zlib 压缩、PATCH 模式、仅开启本地存储，本地存储目录自动读取环境变量 `LOCAPACHPATH`）。

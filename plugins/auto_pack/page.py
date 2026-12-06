@@ -8,10 +8,15 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -29,6 +34,85 @@ from .config_store import AutoPackConfigStore
 from .flowchart_widget import FlowchartWidget
 from .models import NodeStatus, PackMode, PipelineConfig, StepId
 from .orchestrator import AutoPackOrchestrator
+
+
+class QuickInitAutoPackDialog(QDialog):
+    """一键初始化自动打包：输入 SVN 地址与本地工程地址，自动生成标准 OSS 打包配置。"""
+
+    def __init__(self, default_local_store_dir: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("一键初始化自动打包")
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        self.svn_url_edit = QLineEdit()
+        self.svn_url_edit.setPlaceholderText("例如：https://server:8443/svn/MyProject")
+        form.addRow("SVN 仓库地址 *", self.svn_url_edit)
+
+        root_row = QHBoxLayout()
+        self.project_root_edit = QLineEdit()
+        self.project_root_edit.setPlaceholderText(r"例如：F:\UnrealProject\MyProject")
+        self.browse_button = QPushButton("浏览…")
+        self.browse_button.clicked.connect(self._browse_project_root)
+        root_row.addWidget(self.project_root_edit, 1)
+        root_row.addWidget(self.browse_button)
+        form.addRow("本地工程地址 *", root_row)
+
+        self.preset_name_edit = QLineEdit()
+        self.preset_name_edit.setPlaceholderText("留空则自动按工程名或目录名命名")
+        form.addRow("配置名称（可选）", self.preset_name_edit)
+        layout.addLayout(form)
+
+        defaults_box = QGroupBox("将自动写入的 OSS 打包默认配置")
+        defaults_layout = QVBoxLayout(defaults_box)
+        env_text = (
+            default_local_store_dir
+            if default_local_store_dir
+            else "未检测到环境变量 LOCAPACHPATH（请确认已在系统环境变量中保存，或创建后在 OSS 页面补填）"
+        )
+        summary = QLabel(
+            "• 着色器格式：仅 SM6\n"
+            "• 打包格式与分包：IoStore 打包 · 分包 256 MB · Zlib 压缩 · 打包模式 PATCH\n"
+            "• 存储与凭证：默认仅开启本地存储（不勾选云端存储）\n"
+            f"• 本地存储目录（环境变量 LOCAPACHPATH）：{env_text}"
+        )
+        summary.setWordWrap(True)
+        defaults_layout.addWidget(summary)
+        layout.addWidget(defaults_box)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("生成并选中配置")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_project_root(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择本地工程目录", self.project_root_edit.text().strip())
+        if chosen:
+            self.project_root_edit.setText(chosen)
+
+    def _validate_and_accept(self) -> None:
+        if not self.svn_url_edit.text().strip():
+            QMessageBox.warning(self, "缺少必填项", "请填写 SVN 仓库地址。")
+            self.svn_url_edit.setFocus()
+            return
+        if not self.project_root_edit.text().strip():
+            QMessageBox.warning(self, "缺少必填项", "请填写本地工程地址。")
+            self.project_root_edit.setFocus()
+            return
+        self.accept()
+
+    def values(self) -> dict[str, str]:
+        return {
+            "svn_url": self.svn_url_edit.text().strip(),
+            "project_root": self.project_root_edit.text().strip(),
+            "preset_name": self.preset_name_edit.text().strip(),
+        }
 
 
 class AutoPackPage(QWidget):
@@ -55,9 +139,11 @@ class AutoPackPage(QWidget):
         form = QFormLayout(config_box)
 
         self.preset_combo = QComboBox()
+        self.quick_init_button = QPushButton("一键初始化自动打包…")
         self.preset_refresh = QPushButton("刷新")
         preset_row = QHBoxLayout()
         preset_row.addWidget(self.preset_combo, 1)
+        preset_row.addWidget(self.quick_init_button)
         preset_row.addWidget(self.preset_refresh)
         form.addRow("OSS 打包配置（预设）", preset_row)
         self.preset_summary = QLabel("未选择预设")
@@ -148,6 +234,7 @@ class AutoPackPage(QWidget):
         root_layout.addWidget(splitter, 1)
 
     def _connect_signals(self) -> None:
+        self.quick_init_button.clicked.connect(self.quick_init_preset)
         self.preset_refresh.clicked.connect(self.refresh_presets)
         self.profile_refresh.clicked.connect(self.refresh_profiles)
         self.preset_combo.currentIndexChanged.connect(self._preset_changed)
@@ -199,13 +286,53 @@ class AutoPackPage(QWidget):
         self.preset_combo.blockSignals(False)
         if service is None:
             self.service_notice.setText("未检测到 OSS 发布管理插件，无法执行一键打包")
+            self.quick_init_button.setEnabled(False)
             self.start_button.setEnabled(False)
             self.diagnostic_button.setEnabled(False)
         else:
             self.service_notice.setText("")
+            self.quick_init_button.setEnabled(not self.orchestrator.running)
             self.start_button.setEnabled(bool(self._presets))
             self.diagnostic_button.setEnabled(bool(self._presets))
         self._update_preset_summary()
+
+    @Slot()
+    def quick_init_preset(self) -> None:
+        service = self._service("oss.publisher")
+        if service is None:
+            QMessageBox.warning(self, "无法初始化", "未检测到 OSS 发布管理插件，无法生成打包配置。")
+            return
+        default_local_dir = str(self._call(service, "get_default_local_store_dir") or "")
+        dialog = QuickInitAutoPackDialog(default_local_dir, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        data = dialog.values()
+        try:
+            creator = service.get("create_quick_preset") if isinstance(service, dict) else getattr(service, "create_quick_preset", None)
+            if not callable(creator):
+                raise RuntimeError("当前 OSS 发布管理服务不支持一键初始化预设")
+            created = creator(
+                data["svn_url"],
+                data["project_root"],
+                preset_name=data["preset_name"],
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "初始化失败", f"生成 OSS 打包配置失败：{exc}")
+            return
+        preset = created.get("preset") if isinstance(created, dict) else None
+        preset_id = str(preset.get("id") or "") if isinstance(preset, dict) else ""
+        if preset_id:
+            self.store.save(last_preset_id=preset_id)
+        self.refresh_presets()
+        if preset_id:
+            idx = self.preset_combo.findData(preset_id)
+            if idx >= 0:
+                self.preset_combo.setCurrentIndex(idx)
+        local_dir = str((created or {}).get("local_store_dir") or "") if isinstance(created, dict) else ""
+        if local_dir:
+            self._set_status_text(f"已一键初始化配置「{(preset or {}).get('preset_name', '')}」（本地存储：{local_dir}）")
+        else:
+            self._set_status_text(f"已一键初始化配置「{(preset or {}).get('preset_name', '')}」（提示：未检测到 LOCAPACHPATH）")
 
     def refresh_profiles(self) -> None:
         service = self._service("vcs.profiles")
@@ -352,6 +479,7 @@ class AutoPackPage(QWidget):
 
     @Slot(bool)
     def _running_changed(self, running: bool) -> None:
+        self.quick_init_button.setEnabled(not running and self._service("oss.publisher") is not None)
         self.start_button.setEnabled(not running and bool(self._presets))
         self.diagnostic_button.setEnabled(not running and bool(self._presets))
         self.cancel_button.setEnabled(running)

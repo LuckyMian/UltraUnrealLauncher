@@ -70,6 +70,7 @@ rem        恢复后把新文件覆盖回来再提交。
 rem ================================================================
 set /a KEEP_COUNT=0
 call :KEEP_ADD "Plugins\UnrealPackTimeVerification\Binaries\ThirdParty\Win64\TimeVerificationCrypto.dll"
+call :KEEP_ADD "Release\PakManifest.json"
 
 :PARSE
 if "%~1"=="" goto PARSE_DONE
@@ -155,8 +156,8 @@ for /f "usebackq delims=" %%L in (`svn propget svn:ignore "%WCROOT%" 2^>nul`) do
 findstr /x /c:"Windows" "%RIGN_FILE%" >nul 2>&1 || echo Windows>> "%RIGN_FILE%"
 findstr /x /c:"Release" "%RIGN_FILE%" >nul 2>&1 || echo Release>> "%RIGN_FILE%"
 findstr /x /c:"release" "%RIGN_FILE%" >nul 2>&1 || echo release>> "%RIGN_FILE%"
-echo Build>> "%RIGN_FILE%"
-echo build>> "%RIGN_FILE%"
+findstr /x /c:"Build" "%RIGN_FILE%" >nul 2>&1 || echo Build>> "%RIGN_FILE%"
+findstr /x /c:"build" "%RIGN_FILE%" >nul 2>&1 || echo build>> "%RIGN_FILE%"
 svn propset svn:ignore --file "%RIGN_FILE%" "%WCROOT%"
 set "RPS_RC=%ERRORLEVEL%"
 del /f /q "%RIGN_FILE%" >nul 2>&1
@@ -356,6 +357,7 @@ if /i "!NM!"=="DerivedDataCache" exit /b 0
 if /i "!NM!"=="Intermediate" exit /b 0
 if /i "!NM!"=="Saved" exit /b 0
 if /i "!NM!"==".vs" exit /b 0
+if /i "!NM!"=="Release" exit /b 0
 exit /b 1
 
 

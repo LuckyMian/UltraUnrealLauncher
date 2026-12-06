@@ -3,15 +3,47 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
+from urllib.parse import urlparse
+from uuid import uuid4
 
 from .config_store import ConfigStore, LOCAL_PACK_DEFAULTS
 from .packer.config import IO_RESPONSE_VERSION, MANIFEST_SCHEMA
 from .packer.cooker import _resolve_staging_dirs, inspect_cooked_dir, normalize_shader_formats
 from .packer.manifest import PakManifest
 from .slimming.store import SlimRecordStore
+
+
+LOCAL_PATCH_ENV_VAR = 'LOCAPACHPATH'
+
+
+def resolve_local_patch_path(env_var: str = LOCAL_PATCH_ENV_VAR) -> str:
+    """读取本地打包存储目录环境变量（优先进程环境，Windows 下回退查询用户与系统注册表）。"""
+    direct = str(os.environ.get(env_var) or '').strip()
+    if direct:
+        return direct
+    if os.name == 'nt':
+        try:
+            import winreg
+            locations = (
+                (winreg.HKEY_CURRENT_USER, r'Environment'),
+                (winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'),
+            )
+            for root_key, subkey in locations:
+                try:
+                    with winreg.OpenKey(root_key, subkey) as key:
+                        value, _ = winreg.QueryValueEx(key, env_var)
+                        cleaned = str(value or '').strip()
+                        if cleaned:
+                            return cleaned
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+    return ''
 
 
 def _newest_source_mtime(root: Path) -> float:
@@ -209,6 +241,98 @@ class OssPublisherService:
     def get_last_preset_id(self) -> str:
         return self._store().last_preset_id
 
+    def get_default_local_store_dir(self) -> str:
+        return resolve_local_patch_path()
+
+    def create_quick_preset(
+        self,
+        svn_url: str,
+        project_root: str,
+        *,
+        preset_name: str = '',
+        local_store_dir: str | None = None,
+    ) -> dict[str, Any]:
+        clean_svn = str(svn_url or '').strip()
+        clean_root = str(project_root or '').strip()
+        if not clean_svn:
+            raise ValueError('请填写 SVN 仓库地址')
+        if not clean_root:
+            raise ValueError('请填写本地工程目录')
+
+        root_path = Path(clean_root).expanduser()
+        uprojects = (
+            sorted(root_path.glob('*.uproject'), key=lambda p: p.name.casefold())
+            if root_path.is_dir()
+            else []
+        )
+        if uprojects:
+            project_name = uprojects[0].stem
+        elif root_path.name:
+            project_name = root_path.name
+        else:
+            parsed_path = urlparse(clean_svn).path.rstrip('/')
+            project_name = parsed_path.rsplit('/', 1)[-1] if parsed_path else 'UnrealProject'
+
+        env_local_dir = resolve_local_patch_path()
+        resolved_local_dir = (
+            str(local_store_dir).strip()
+            if local_store_dir is not None and str(local_store_dir).strip()
+            else env_local_dir
+        )
+
+        store = self._store()
+        base_name = str(preset_name or '').strip() or project_name
+        existing_names = {str(item.get('preset_name') or '').strip().casefold() for item in store.presets}
+        final_name = base_name
+        suffix = 2
+        while final_name.casefold() in existing_names:
+            final_name = f'{base_name} ({suffix})'
+            suffix += 1
+
+        preset = {
+            **LOCAL_PACK_DEFAULTS,
+            'id': uuid4().hex,
+            'preset_name': final_name,
+            'project_name': project_name,
+            'svn_url': clean_svn,
+            'project_root': str(root_path),
+            'release_dir': str(root_path / 'Release'),
+            'storage_provider': 'dogecloud',
+            'endpoint': '',
+            'region': '',
+            'bucket': '',
+            'prefix': project_name,
+            'cdn_base_url': '',
+            'channel': 'stable',
+            'concurrency': 4,
+            'latest_cache_control': 'public, max-age=30, must-revalidate',
+            'enable_local_store': True,
+            'enable_cloud_store': False,
+            'local_store_dir': resolved_local_dir,
+            'pack_mode': 'io',
+            'pack_strategy': 'patch',
+            'split_pak_size_mb': 256,
+            'io_compression_format': 'Zlib',
+            'cook_config': 'Shipping',
+            'shader_formats': ['SM6'],
+        }
+        store.presets.append(preset)
+        store.last_preset_id = preset['id']
+        store.save()
+
+        page = self._page_getter() if callable(self._page_getter) else None
+        if page is not None and hasattr(page, 'reload_presets_from_store'):
+            try:
+                page.reload_presets_from_store(select_id=preset['id'])
+            except Exception:
+                pass
+        return {
+            'preset': dict(preset),
+            'env_var': LOCAL_PATCH_ENV_VAR,
+            'env_value': env_local_dir,
+            'local_store_dir': resolved_local_dir,
+        }
+
     def get_active_credentials(self, preset: dict[str, Any] | None = None) -> dict[str, str]:
         page = self._page_getter() if callable(self._page_getter) else None
         if page is None or not hasattr(page, 'credentials'):
@@ -283,6 +407,16 @@ class OssPublisherService:
         if project_name:
             params['project_name'] = project_name
         local_store_dir = str(merged.get('local_store_dir') or '').strip()
+        has_local_flag = 'enable_local_store' in merged
+        has_cloud_flag = 'enable_cloud_store' in merged
+        if not has_local_flag and not has_cloud_flag:
+            enable_local = bool(local_store_dir)
+            enable_cloud = not enable_local
+        else:
+            enable_local = bool(merged.get('enable_local_store', bool(local_store_dir)))
+            enable_cloud = bool(merged.get('enable_cloud_store', True))
+        params['enable_local_store'] = enable_local
+        params['enable_cloud_store'] = enable_cloud
         if local_store_dir:
             params['local_store'] = local_store_dir
 
