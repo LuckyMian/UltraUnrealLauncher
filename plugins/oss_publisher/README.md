@@ -1,14 +1,19 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.1`
-- **最近更新**：`2026-12-06`
+- **当前版本**：`1.2`
+- **最近更新**：`2026-12-07`
 
 ## 功能简介
 
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.2（2026-12-07）
+- **支持 `pack_dry_run` 操作**：`worker.execute()` 正式识别 `operation == "pack_dry_run"` 并自动归一化为 `pack` 预览模式（`dry_run=True`），修复自动打包预览步骤报 `ERR_INVALID_ARGS`。
+- **兼容真实工程名与自定义工程名打包**：`packer/pipeline.py` 新增 `_resolve_ue_project_name()`，本地 Stage 路径映射、插件一致性校验与 `Release/<工程名>/Content/Paks` 输出优先使用磁盘 `.uproject` 或 UFS 清单中的真实 UE 工程名，避免预设自定义名称导致 `ERR_MISSING_SOURCE_FILES`（同时保留自定义名称用于发布元数据与远端/本地存储前缀）。
+- **修复着色器残留误触发反复全量 Cook**：`service.py` 的 `_inspect_cooked_shader_mismatch()` 跳过 `Metadata/` 目录，且仅在缺少已勾选着色器格式时才判定不匹配；当已勾选格式齐全但额外存在未选着色器（如工程配置同时启用 DX11 SM5）时不再强制全量 Cook。
 
 ### v1.1（2026-12-06）
 - **本地存储 + 云端存储双选并行模式**：「存储与凭证」页签拆分为独立的「本地存储（FSStore）」与「云端存储（多吉云 / 阿里云 OSS）」两个勾选项，支持单选或同时勾选并行提交与核验；勾选本地存储但未填写目录时立即报错拦截；向后兼容旧预设格式，且取消勾选时保留已填本地目录不丢失。

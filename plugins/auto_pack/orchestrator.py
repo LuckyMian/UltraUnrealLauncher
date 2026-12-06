@@ -16,7 +16,7 @@ from .decision import (
     decide_pack_strategy,
     decide_runtime_build,
 )
-from .models import NodeStatus, PipelineConfig, PipelineContext, PipelineResult, StepId
+from .models import Decision, NodeStatus, PipelineConfig, PipelineContext, PipelineResult, StepId
 
 
 SOURCE = "自动打包"
@@ -95,6 +95,11 @@ class _PipelineTask(QObject):
             if isinstance(event, dict):
                 if event.get("event") in {"log", "phase"} and event.get("message"):
                     self._log(str(event["message"]), str(event.get("level") or "LOG"))
+                if event.get("event") == "error" and event.get("message"):
+                    result["error"] = str(event["message"])
+                    if event.get("code"):
+                        result["code"] = str(event["code"])
+                    self._log(str(event["message"]), "ERROR")
                 if event.get("event") == "result":
                     result.update(event.get("data") or {})
 
@@ -308,9 +313,26 @@ class _PipelineTask(QObject):
             preview = self._run_worker("pack_dry_run", {"strategy": "full"}) or {}
         else:
             preview = self._run_worker("pack_dry_run", {"strategy": "patch"}) or {}
-            compatible_decision = decide_pack_strategy(state, preview, preset)
-            if compatible_decision.action == "compact":
-                preview = self._run_worker("pack_dry_run", {"strategy": "compact"}) or preview
+            if preview and preview.get("ok") is False and preview.get("code") == "ERR_SHADOWED_SENSITIVE_DELETE":
+                self._log("PATCH 预览检测到敏感非资产删除，自动切换为 COMPACT 策略重新预览…", "LOG")
+                preview = self._run_worker("pack_dry_run", {"strategy": "compact"}) or {}
+                if preview and preview.get("ok") is not False:
+                    compatible_decision = Decision(
+                        True,
+                        "compact",
+                        "检测到敏感非资产删除，自动切换为 COMPACT 合包",
+                        NodeStatus.SUCCESS,
+                        {"strategy": "compact"},
+                    )
+            elif preview and preview.get("ok") is not False:
+                compatible_decision = decide_pack_strategy(state, preview, preset)
+                if compatible_decision.action == "compact":
+                    preview = self._run_worker("pack_dry_run", {"strategy": "compact"}) or preview
+        if not preview or preview.get("ok") is False:
+            err_msg = str((preview or {}).get("error") or "打包预览失败")
+            self._set_step(StepId.PREVIEW, NodeStatus.FAILED, err_msg, preview=preview or {})
+            self._finish(False, NodeStatus.FAILED, err_msg)
+            return
         if compatible_decision.status == NodeStatus.PAUSED:
             self._set_step(StepId.PREVIEW, NodeStatus.PAUSED, compatible_decision.reason, preview=preview)
             self.pipeline.preview = preview
@@ -331,8 +353,9 @@ class _PipelineTask(QObject):
         self._set_step(StepId.PACK, NodeStatus.RUNNING, "正在执行本地打包")
         packed = self._run_worker("pack", {"strategy": self.pipeline.effective_strategy})
         if not packed or packed.get("ok") is False:
-            self._set_step(StepId.PACK, NodeStatus.FAILED, "本地打包失败", result=packed or {})
-            self._finish(False, NodeStatus.FAILED, "本地打包失败")
+            err_msg = str((packed or {}).get("error") or "本地打包失败")
+            self._set_step(StepId.PACK, NodeStatus.FAILED, err_msg, result=packed or {})
+            self._finish(False, NodeStatus.FAILED, err_msg)
             return
         version = str(packed.get("version") or preview.get("version") or "")
         self._set_step(StepId.PACK, NodeStatus.SUCCESS, f"本地打包完成（版本 {version or '未知'}）", result=packed)

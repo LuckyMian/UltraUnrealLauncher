@@ -86,6 +86,46 @@ def _infer_project(project_root: Path, build_dir: Path, manifest_path: Path | No
     return project_root.name
 
 
+def _resolve_ue_project_name(
+    project_root: Path,
+    build_dir: Path,
+    manifest_path: Path | None,
+    requested_name: str = "",
+) -> str:
+    """解析用于 UFS Stage 映射、Cook 校验与 Release 目录结构的真实 UE 工程名。
+
+    当预设中填写了自定义工程名（例如目录名或发布代号）时，仍优先以磁盘上的
+    `.uproject` 文件名或 UFS 清单中的非 Engine 顶级目录名为准，确保真实工程名与
+    自定义名称均可正常打包。
+    """
+    requested = str(requested_name or "").strip()
+    uprojects = sorted(project_root.glob("*.uproject"), key=lambda p: p.name.lower())
+    if uprojects:
+        if requested:
+            for item in uprojects:
+                if item.stem.casefold() == requested.casefold():
+                    return item.stem
+        return uprojects[0].stem
+    if manifest_path and manifest_path.is_file():
+        manifest_projects: list[str] = []
+        seen: set[str] = set()
+        for rel in parse_manifest(manifest_path):
+            first = rel.split("/", 1)[0]
+            low = first.casefold()
+            if low != "engine" and low not in seen:
+                seen.add(low)
+                manifest_projects.append(first)
+        if manifest_projects:
+            if requested:
+                for item in manifest_projects:
+                    if item.casefold() == requested.casefold():
+                        return item
+            return manifest_projects[0]
+    if requested:
+        return requested
+    return _infer_project(project_root, build_dir, manifest_path)
+
+
 def _find_manifest(project_root: Path, build_dir: Path) -> Path | None:
     preferred = build_dir / "Manifest_UFSFiles_Win64.txt"
     fallback = project_root / "Saved" / "StagedBuilds" / "Windows" / "Manifest_UFSFiles_Win64.txt"
@@ -376,9 +416,19 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
     if not project_root.is_dir() or not cooked_dir.is_dir():
         raise PackError("project_root 或 cooked_dir 不存在", "ERR_INVALID_ARGS")
     manifest_path = _find_manifest(project_root, build_dir)
-    requested_project = request.project_name or _infer_project(project_root, build_dir, manifest_path)
+    requested_project = _resolve_ue_project_name(project_root, build_dir, manifest_path, request.project_name)
     if not requested_project:
         raise PackError("无法推导 project_name", "ERR_INVALID_ARGS")
+    raw_requested_name = str(request.project_name or "").strip()
+    if raw_requested_name and raw_requested_name.casefold() != requested_project.casefold():
+        _emit(emit, {
+            "event": "log",
+            "level": "INFO",
+            "message": (
+                f"[工程名] 预设名称 '{raw_requested_name}' 与 UE 真实工程名 '{requested_project}' 不同，"
+                f"本地打包与 Stage 路径映射将使用 '{requested_project}'"
+            ),
+        })
     resolved_engine: Path = Path(request.engine_dir).expanduser().absolute() if request.engine_dir else project_root
     if not request.engine_dir:
         try:

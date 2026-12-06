@@ -195,6 +195,9 @@ def _inspect_cooked_shader_mismatch(cooked_target: Path, shader_formats: tuple[s
         for path in cooked_target.rglob('*'):
             if not path.is_file():
                 continue
+            rel_parts = path.relative_to(cooked_target).parts
+            if any(part.casefold() == 'metadata' for part in rel_parts[:-1]):
+                continue
             name = path.name.lower()
             if not name.startswith(('globalshadercache-', 'shaderarchive-')):
                 continue
@@ -204,10 +207,9 @@ def _inspect_cooked_shader_mismatch(cooked_target: Path, shader_formats: tuple[s
                 found_sm6 = True
     except OSError:
         return False, ''
-    if found_sm5 and 'SM5' not in selected:
-        return True, 'Cooked 目录包含未勾选的 SM5 着色器产物'
-    if found_sm6 and 'SM6' not in selected:
-        return True, 'Cooked 目录包含未勾选的 SM6 着色器产物'
+    # 只要已勾选的着色器格式缺失才需要强制全量重烘；
+    # 若已勾选格式齐全、仅额外残留未选格式（例如 DefaultEngine.ini 同时启用 DX11 SM5），
+    # 打包阶段 refresh_ufs_manifest 会自动过滤未勾选着色器，无需清空缓存反复全量 Cook。
     if 'SM6' in selected and not found_sm6 and found_sm5:
         return True, 'Cooked 目录缺少已勾选的 SM6 着色器产物'
     if 'SM5' in selected and not found_sm5 and found_sm6:

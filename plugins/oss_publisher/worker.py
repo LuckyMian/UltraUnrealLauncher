@@ -254,6 +254,9 @@ def execute(operation, params, emit, cancel_event):
     params = _normal_params(params)
     if operation == 'pack-and-publish':
         operation = 'pack_and_publish'
+    elif operation == 'pack_dry_run':
+        operation = 'pack'
+        params = {**params, 'dry_run': True}
     if operation in ('pack', 'pack_and_publish'):
         for name in ('project_root',):
             if not params.get(name):
@@ -425,7 +428,7 @@ def execute(operation, params, emit, cancel_event):
         return run_slim_execute(params, emit, cancel_event)
     if operation == 'slim_restore':
         return run_slim_restore(params, emit, cancel_event)
-    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_and_publish、build_editor、cook、stage 或 slim_*')
+    raise ValueError('operation 必须为 scan、diff、publish、verify、pack、pack_dry_run、pack_and_publish、build_editor、cook、stage 或 slim_*')
 
 
 def error_event(exc):

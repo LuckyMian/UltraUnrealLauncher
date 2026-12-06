@@ -1,11 +1,18 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
 > **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **PakManifest.json 纳入版本控制、OSS 本地/云端双选并行存储与 AutoPack 一键初始化**（[docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)），`oss_publisher` 与 `auto_pack` 已按规范升级至 `v1.1` 并更新各自 `README.md`，107 项自动化测试与 `F:\UnrealProject\TEST` 全删/还原真机验证全部通过，当前跨主机占用已释放。
+> 本主机已完成 **自动打包 `pack_dry_run` 报错、自定义工程名 Stage 路径映射、着色器残留误触发反复全量 Cook 与敏感删除自动切换 `COMPACT` 修复**（[docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md](docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md)），`oss_publisher` 与 `auto_pack` 已按规范升级至 `v1.2` 并更新各自 `README.md`，自动化回归测试与真机增量 Cook 验证全部通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **自动打包 `pack_dry_run` 报错与自定义工程名 Stage 路径映射报错修复**（[docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md](docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md)）：
+  - `plugins/oss_publisher/worker.py`（`v1.2`）：`execute()` 支持 `operation == "pack_dry_run"` 并自动归一化为 `pack` + `dry_run=True`；
+  - `plugins/oss_publisher/packer/pipeline.py`（`v1.2`）：新增 `_resolve_ue_project_name()`，本地打包与 Stage 同步优先采用磁盘 `.uproject` / UFS 清单中的真实 UE 工程名，确保预设填写真实工程名或自定义名称均可正常打包；
+  - `plugins/oss_publisher/service.py`（`v1.2`）：`_inspect_cooked_shader_mismatch()` 跳过 `Metadata/` 且仅在缺少已勾选着色器格式时判定不匹配，消除工程同时启用 DX11 SM5 导致的反复全量 Cook 死循环；
+  - `plugins/auto_pack/orchestrator.py`（`v1.2`）：`_run_worker()` 捕获并记录 worker `error` 事件，步骤 6 遇 `ERR_SHADOWED_SENSITIVE_DELETE` 自动切换 `COMPACT` 重新预览，其余预览失败立即中止并透传错误；
+  - 新增 `tests/test_autopack_dryrun_and_custom_project_name.py`，回归测试与插件版本一致性测试全部通过。
 
 - **PakManifest.json 纳入版本控制、OSS 本地/云端双选并行与 AutoPack 一键初始化**（[docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md](docs/DEV_PLAN_OSS_DUAL_STORE_AND_QUICK_INIT.md)）：
   - `ue_svn_ignore_v1.1.bat` / `ue_git_ignore_v1.1.bat`（GBK 编码）：将 `Release\PakManifest.json` 加入白名单并在 `:IS_EXCLUDED_NAME` 补充 `Release` 以自动保护目录与设置 `svn:ignore = *`；已在 `F:\UnrealProject\TEST`（`https://desktop-s1pa6na:8443/svn/TEST`）实测本地打包生成 `v1.0.0`、提交、完全移除（52.3 GiB）并 `svn checkout` 还原，SHA-256 100% 一致且工作副本干净；
