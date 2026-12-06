@@ -8,6 +8,7 @@ import sys
 from uuid import uuid4
 from PySide6.QtWidgets import QWidget
 from launcher.plugin_api import LauncherPlugin, PluginContext, PluginInfo
+from launcher.plugin_readme import attach_plugin_version_bar
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,7 @@ class LoadedPlugin:
     instance: LauncherPlugin
     info: PluginInfo
     widget: QWidget
+    directory: Path | None = None
 
 
 class PluginManager:
@@ -62,7 +64,8 @@ class PluginManager:
                 widget = instance.create_widget(self.context)
                 if not isinstance(widget, QWidget):
                     raise TypeError("create_widget() 必须返回 QWidget")
-                self.loaded.append(LoadedPlugin(instance, info, widget))
+                attach_plugin_version_bar(widget, info, folder)
+                self.loaded.append(LoadedPlugin(instance, info, widget, folder))
                 identifiers.add(info.id)
             except Exception as exc:
                 self.errors.append(f"{folder.name}：{exc}")

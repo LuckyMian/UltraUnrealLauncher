@@ -95,6 +95,8 @@ def build_stylesheet(config: ThemeConfig, registry: SkinRegistry | None = None) 
 
     qss = _rewrite_qss_assets(raw_qss, is_light=is_light)
     family = config.font_family.replace("'", "\\'")
+    link_color = "#6b4ce6" if is_light else "#bd93f9"
+    link_hover = "#5235c2" if is_light else "#ff79c6"
     # 末尾附加全局字体字号覆盖与三色日志终端底色保护，确保自定义 .qss 也不会破坏可读性
     overrides = f"""
 /* 全局字体覆盖与三色日志终端保护 */
@@ -107,6 +109,24 @@ QLabel#title {{
 }}
 QLabel#brand {{
     font-size: {config.font_size + 3}px;
+}}
+QPushButton#pluginVersionLink {{
+    background-color: transparent;
+    border: none;
+    padding: 0px 2px;
+    margin: 0px;
+    color: {link_color};
+    font-size: {max(11, config.font_size - 1)}px;
+    text-align: left;
+}}
+QPushButton#pluginVersionLink:hover {{
+    color: {link_hover};
+    text-decoration: underline;
+    background-color: transparent;
+}}
+QPushButton#pluginVersionLink:pressed {{
+    color: {link_hover};
+    background-color: transparent;
 }}
 QPlainTextEdit#cmdLogView {{
     background-color: #0f131a;

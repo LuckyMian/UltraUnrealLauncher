@@ -109,3 +109,24 @@
 4. 同步更新 9 个插件 `__init__.py` 中的 `PluginInfo.version` 与各自 `README.md` 一致。
 5. 新增自动化校验测试（如在 `tests/test_plugins.py` 中校验每个插件目录都存在 `README.md` 且版本号与 `PluginInfo.version` 一致），运行 `.conda\python.exe -m pytest tests/test_plugins.py` 验证通过。
 6. 更新 `SIMPLE_DEVDOC.MD` 状态为已完成，并在确认后提交推送。
+
+---
+
+## 八、增量需求：在每个插件标题下展示版本号并支持点击查看 `README.md`
+
+### 1. 设计原则
+- 遵守 `AGENTS.md` 壳层与业务分离原则：**由主程序基础设施（`launcher/`）统一自动挂载**，不逐个硬编码修改 9 个插件，未来新增任何插件均可自动获得该能力。
+- 保持 `window.pages.currentWidget() is plugin.widget` 兼容，不外包多余容器破坏既有测试与页面引用。
+
+### 2. 实现方案
+1. **新增 `launcher/plugin_readme.py`**：
+   - `PluginReadmeDialog`：内置 Markdown 查看弹窗，使用 `QTextBrowser.setMarkdown()` 美观渲染插件 `README.md`（含当前版本与更新日志），底部提供「用默认程序打开」「打开插件目录」「关闭」按钮；若插件暂缺 `README.md` 则展示友好的基础信息兜底页不报错。
+   - `attach_plugin_version_bar(widget, info, plugin_dir)`：
+     - 自动查找插件页面中第一个 `objectName == "title"` 的 `QLabel` 及其直接所在的 `QBoxLayout`，在其正下方（`index + 1`）插入一行紧凑可点击链接按钮 `QPushButton#pluginVersionLink`（如 `版本 v1.0 · 查看 README.md`）。
+     - 若插件页面本身未放置 `title` 标签（如 `auto_pack` 或未来极简插件），自动在其顶层 `QBoxLayout` 顶部补齐标题（`QLabel(info.name)`，`objectName="title"`）与紧随其下的版本号链接。
+2. **接入 `launcher/plugin_manager.py`**：
+   - `LoadedPlugin` 新增可选字段 `directory: Path | None = None` 记录插件所在目录；
+   - `PluginManager.load()` 创建插件 widget 成功后调用 `attach_plugin_version_bar(widget, info, folder)`。
+3. **接入 `launcher/theme.py`**：
+   - 在通用主题覆盖样式中为 `QPushButton#pluginVersionLink` 提供深浅皮肤自适应的扁平链接样式（透明背景、无边框、小手指针、悬停下划线高亮），适配全部内置与用户自定义皮肤。
+
