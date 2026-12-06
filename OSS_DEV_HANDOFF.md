@@ -1,7 +1,15 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机针对 **新插件 `AutoPack（自动打包）` 与 OSS 插件改造**（[docs/DEV_PLAN_AUTOPACK.md](docs/DEV_PLAN_AUTOPACK.md)）的编码实现与离线验收已全部完成（新增 18 项单测/集成测试 + 58 项回归测试共 **76/76 全部通过**，跨插件零硬导入扫描 0 违规；真实 UE 工程真机联调待后续工程恢复编译后进行）。推送本次释放声明后当前跨主机占用即释放。
+> **致另一台开发主机 / 协作者（当前已占用）**：
+> - **正在做什么**：实施 **`PATCH` 模式下本地缺失分包自动补打（仅本地运行测试，不上传 OSS）与 UFS 清单大小写同步**（[docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md](docs/DEV_PLAN_OSS_LOCAL_MISSING_PAK_REBUILD.md)）。
+> - **预计改动文件范围**：
+>   - `plugins/oss_publisher/packer/manifest.py`
+>   - `plugins/oss_publisher/packer/stage_sync.py`
+>   - `plugins/oss_publisher/packer/unrealpak.py`
+>   - `plugins/oss_publisher/packer/pipeline.py`
+>   - `plugins/oss_publisher/core/scanner.py`
+>   - `tests/test_oss_manifest_preserve_and_remote_reuse.py`、`tests/test_oss_ufs_manifest_refresh.py`
+> - **当前阶段**：代码实现中，请暂缓修改上述文件，完成后将更新本文件释放占用并推送。
 
 ---
 
