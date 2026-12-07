@@ -102,11 +102,11 @@ def decide_project_sync(state: Mapping[str, Any]) -> Decision:
 
 
 def decide_editor_build(editor: Mapping[str, Any]) -> Decision:
-    """判断工程编译产物是否完整。"""
+    """判断工程编译动作：含 C++ 目标或源码插件时无论如何均强制重新编译。"""
     targets = list(editor.get("editor_targets") or [])
     code_plugins = list(editor.get("code_plugins") or [])
     if not targets and not code_plugins:
-        return Decision(True, "skip", "纯蓝图工程且没有源码插件，无需编译", NodeStatus.SKIPPED)
+        return Decision(True, "skip", "纯蓝图工程且没有源码插件，无需编译 Editor", NodeStatus.SKIPPED)
     reasons: list[str] = []
     if not editor.get("receipt_exists"):
         reasons.append("缺少 Editor target receipt")
@@ -118,17 +118,29 @@ def decide_editor_build(editor: Mapping[str, Any]) -> Decision:
         reasons.append("Source 或源码插件更新时间晚于 receipt")
     if editor.get("plugin_binaries_valid") is False:
         reasons.append("源码插件二进制不完整")
-    if reasons:
-        return Decision(True, "build_editor", "；".join(reasons), NodeStatus.RUNNING, {"reasons": reasons})
-    return Decision(True, "skip", "Editor 二进制、模块 DLL、BuildId 和源码时间戳均已就绪", NodeStatus.SKIPPED)
+    prefix = "按自动打包规则强制重新编译工程 Editor"
+    reason = f"{prefix}（{'；'.join(reasons)}）" if reasons else prefix
+    return Decision(True, "build_editor", reason, NodeStatus.RUNNING, {"reasons": reasons, "forced": True})
 
 
 def decide_runtime_build(runtime: Mapping[str, Any], *, did_build_editor: bool = False, cooked_exists: bool = False) -> Decision:
-    if runtime.get("runtime_ready") and not did_build_editor:
-        return Decision(True, "skip", "Staged 运行时文件完整且无需重新编译", NodeStatus.SKIPPED)
+    """判断运行时构建动作：无论现有运行时是否就绪，均强制重新构建运行时。"""
+    del runtime, did_build_editor
     if cooked_exists:
-        return Decision(True, "stage_skip_cook", "运行时缺失或 Editor 刚完成编译，将 Build+Stage 并复用现有 Cooked 目录", NodeStatus.RUNNING, {"full_cook_done_in_stage": False})
-    return Decision(True, "stage_with_cook", "运行时缺失且没有 Cooked 目录，将 Build+Stage 并在本步骤完成全量 Cook", NodeStatus.RUNNING, {"full_cook_done_in_stage": True})
+        return Decision(
+            True,
+            "stage_skip_cook",
+            "按自动打包规则强制重新构建运行时，将执行 Build+Stage 并复用现有 Cooked 目录",
+            NodeStatus.RUNNING,
+            {"full_cook_done_in_stage": False, "forced": True},
+        )
+    return Decision(
+        True,
+        "stage_with_cook",
+        "按自动打包规则强制重新构建运行时，且当前无 Cooked 目录，将 Build+Stage 并在本步骤完成首次全量 Cook",
+        NodeStatus.RUNNING,
+        {"full_cook_done_in_stage": True, "forced": True},
+    )
 
 
 def decide_cook(
@@ -200,9 +212,29 @@ decide_strategy = decide_pack_strategy
 
 
 def decide_pre_publish(pack_mode: str) -> Decision:
+    """发布前检查分支（与发布动作并行；当前暂未开发，不阻塞发布）。"""
     if str(pack_mode) == "publish":
-        return Decision(False, "pause", "本地打包已完成，发布前检查门禁暂留未开发，未直接推送线上", NodeStatus.PAUSED)
-    return Decision(True, "skip", "本地打包模式，无需发布", NodeStatus.SKIPPED)
+        return Decision(
+            True,
+            "skip",
+            "发布前检查暂未开发，本次跳过（与执行发布并行，不阻塞发布）",
+            NodeStatus.SKIPPED,
+            {"parallel_with": "publish", "implemented": False},
+        )
+    return Decision(True, "skip", "本地打包模式，无需发布前检查", NodeStatus.SKIPPED)
+
+
+def decide_publish(pack_mode: str) -> Decision:
+    """执行发布分支（与发布前检查并行）。"""
+    if str(pack_mode) == "publish":
+        return Decision(
+            True,
+            "publish",
+            "打包并发布模式，将执行发布（与发布前检查并行）",
+            NodeStatus.RUNNING,
+            {"parallel_with": "pre_publish"},
+        )
+    return Decision(True, "skip", "本地打包模式，跳过发布", NodeStatus.SKIPPED)
 
 
 def project_root_from_preset(preset: Mapping[str, Any]) -> Path | None:

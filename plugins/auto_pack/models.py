@@ -16,22 +16,42 @@ class StepId(IntEnum):
     PREVIEW = 6
     PACK = 7
     PRE_PUBLISH = 8
+    PUBLISH = 9
 
     @property
     def label(self) -> str:
         return STEP_LABELS[self]
+
+    @property
+    def display_code(self) -> str:
+        return STEP_CODES[self]
+
+
+STEP_CODES = {
+    StepId.EXTERNAL_SYNC: "0",
+    StepId.ENVIRONMENT: "1",
+    StepId.PROJECT_SYNC: "2",
+    StepId.EDITOR_BUILD: "3",
+    StepId.RUNTIME_BUILD: "4",
+    StepId.COOK: "5",
+    StepId.PREVIEW: "6",
+    StepId.PACK: "7",
+    StepId.PRE_PUBLISH: "8a",
+    StepId.PUBLISH: "8b",
+}
 
 
 STEP_LABELS = {
     StepId.EXTERNAL_SYNC: "外部仓库同步",
     StepId.ENVIRONMENT: "引擎与 MSVC 检查",
     StepId.PROJECT_SYNC: "项目同步 / 初始化",
-    StepId.EDITOR_BUILD: "工程编译检查",
-    StepId.RUNTIME_BUILD: "运行时构建检查",
+    StepId.EDITOR_BUILD: "工程编译",
+    StepId.RUNTIME_BUILD: "构建运行时",
     StepId.COOK: "自动 Cook",
     StepId.PREVIEW: "打包预览与策略",
     StepId.PACK: "执行打包",
     StepId.PRE_PUBLISH: "发布前检查（暂留）",
+    StepId.PUBLISH: "执行发布",
 }
 
 

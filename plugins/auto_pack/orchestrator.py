@@ -14,6 +14,7 @@ from .decision import (
     decide_pre_publish,
     decide_project_sync,
     decide_pack_strategy,
+    decide_publish,
     decide_runtime_build,
 )
 from .models import Decision, NodeStatus, PipelineConfig, PipelineContext, PipelineResult, StepId
@@ -66,7 +67,7 @@ class _PipelineTask(QObject):
         state.result.update(details)
         self.step_updated.emit(int(step), status.value, {"message": message, **details})
         if message:
-            self._log(f"步骤 {step.value} {step.label}：{message}", "ERROR" if status == NodeStatus.FAILED else "LOG")
+            self._log(f"步骤 {step.display_code} {step.label}：{message}", "ERROR" if status == NodeStatus.FAILED else "LOG")
 
     def _cancelled(self) -> bool:
         if self.cancel_event.is_set():
@@ -83,7 +84,7 @@ class _PipelineTask(QObject):
         params = self._call(oss, "build_operation_params", preset, operation, overrides or {})
         if params is None:
             return None
-        if self.diagnostic and operation in {"build_editor", "stage", "cook", "pack", "pack_dry_run", "slim_restore"}:
+        if self.diagnostic and operation in {"build_editor", "stage", "cook", "pack", "pack_dry_run", "publish", "slim_restore"}:
             return {"ok": True, "diagnostic": True, "operation": operation}
         job = self._call(oss, "create_worker_job", None)
         if job is None or not hasattr(job, "completed"):
@@ -360,10 +361,40 @@ class _PipelineTask(QObject):
         version = str(packed.get("version") or preview.get("version") or "")
         self._set_step(StepId.PACK, NodeStatus.SUCCESS, f"本地打包完成（版本 {version or '未知'}）", result=packed)
 
-        # 步骤 8，发布模式只停留，绝不调用 publish。
-        gate = decide_pre_publish(cfg.pack_mode.value)
-        self._set_step(StepId.PRE_PUBLISH, gate.status, gate.reason, version=version)
-        self._finish(gate.ok, gate.status, gate.reason, version=version)
+        # 步骤 8a / 8b（并行关系）：发布前检查（暂留未开发，不阻塞发布）与执行发布
+        pre_check = decide_pre_publish(cfg.pack_mode.value)
+        self._set_step(StepId.PRE_PUBLISH, pre_check.status, pre_check.reason, version=version, **pre_check.details)
+
+        publish_decision = decide_publish(cfg.pack_mode.value)
+        if publish_decision.action != "publish":
+            self._set_step(StepId.PUBLISH, publish_decision.status, publish_decision.reason, version=version, **publish_decision.details)
+            self._finish(True, NodeStatus.SUCCESS, f"本地打包完成（版本 {version or '未知'}）", version=version)
+            return
+
+        if self.cancel_event.is_set():
+            self._set_step(StepId.PUBLISH, NodeStatus.PAUSED, "任务已取消", version=version)
+            self._finish(False, NodeStatus.PAUSED, "任务已取消", version=version)
+            return
+
+        self._set_step(StepId.PUBLISH, NodeStatus.RUNNING, "正在执行发布…", version=version)
+        publish_overrides = {"version": version} if version else {}
+        published = self._run_worker("publish", publish_overrides)
+        if not published or published.get("ok") is False:
+            err_msg = str((published or {}).get("error") or "发布失败")
+            self._set_step(StepId.PUBLISH, NodeStatus.FAILED, err_msg, version=version, result=published or {})
+            self._finish(False, NodeStatus.FAILED, err_msg, version=version)
+            return
+
+        pub_version = str(published.get("version") or version or "")
+        targets = published.get("targets") if isinstance(published.get("targets"), dict) else None
+        if targets:
+            target_labels = {"local": "本地存储", "cloud": "云端存储"}
+            target_summary = " + ".join(target_labels.get(str(k), str(k)) for k in targets.keys())
+            done_msg = f"发布完成（版本 {pub_version or '未知'} · {target_summary}）"
+        else:
+            done_msg = f"发布完成（版本 {pub_version or '未知'}）"
+        self._set_step(StepId.PUBLISH, NodeStatus.SUCCESS, done_msg, version=pub_version, result=published)
+        self._finish(True, NodeStatus.SUCCESS, done_msg, version=pub_version)
 
     def _finish(self, ok: bool, status: NodeStatus, message: str, *, version: str = "") -> None:
         result = PipelineResult(ok, status, message, str(self.pipeline.effective_strategy or ""), version, {

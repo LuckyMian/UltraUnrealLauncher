@@ -163,6 +163,7 @@ class AutoPackPage(QWidget):
         mode_row = QHBoxLayout()
         self.local_radio = QRadioButton("本地打包")
         self.publish_radio = QRadioButton("打包并发布")
+        self.publish_radio.setToolTip("完成本地打包后自动执行发布（发布前检查暂未开发，与发布并行跳过不阻塞）")
         self.local_radio.setChecked(True)
         self.mode_group = QButtonGroup(self)
         self.mode_group.addButton(self.local_radio)
@@ -436,9 +437,12 @@ class AutoPackPage(QWidget):
         self._selected_step = StepId(step)
         state = self.orchestrator.pipeline.step_states.get(self._selected_step) if self.orchestrator.pipeline else None
         if state:
-            self.details.setPlainText(f"步骤 {step}. {self._selected_step.label}\n状态：{state.status.value}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}")
+            self.details.setPlainText(
+                f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
+                f"状态：{state.status.value}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
+            )
         else:
-            self.details.setPlainText(f"步骤 {step}. {self._selected_step.label}\\n尚未执行")
+            self.details.setPlainText(f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n尚未执行")
         self.open_svn_button.setEnabled(self._selected_step == StepId.PROJECT_SYNC and self._service("vcs.checker") is not None)
 
     @Slot()
@@ -451,7 +455,12 @@ class AutoPackPage(QWidget):
     @Slot(int, str, dict)
     def _step_updated(self, step: int, status: str, details: dict) -> None:
         self.flowchart.set_node_status(step, status, str(details.get("message") or ""))
-        self.progress.setValue(min(step + 1, len(StepId)))
+        done_count = sum(
+            1
+            for node_status in self.flowchart.node_states.values()
+            if node_status in {NodeStatus.SUCCESS, NodeStatus.SKIPPED}
+        )
+        self.progress.setValue(min(max(done_count, step + 1 if status == NodeStatus.RUNNING.value else done_count), len(StepId)))
         self._set_status_text(str(details.get("message") or status))
         self._select_step(step)
 
