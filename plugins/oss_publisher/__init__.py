@@ -10,7 +10,7 @@ def _plugin_class():
         info = PluginInfo(
             id='oss.publisher', name='OSS 发布管理',
             description='扫描 UE Release 目录、对比分包差异并原子发布至阿里云 OSS/CDN',
-            version='1.2', order=7,
+            version='1.3', order=7,
         )
 
         def __init__(self):

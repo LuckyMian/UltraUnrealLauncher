@@ -1,7 +1,7 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.2`
+- **当前版本**：`1.3`
 - **最近更新**：`2026-12-07`
 
 ## 功能简介
@@ -9,6 +9,12 @@
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.3（2026-12-07）
+- **上调 `Saved/Cooked` 容量告警阈值至 100 GiB**：`packer/cooker.py` 中的 `DEFAULT_COOKED_BLOAT_WARN_BYTES` 由 `50 GiB` 调整为 `100 GiB`，减少大型虚幻工程打包时的频繁容量告警。
+- **修复大工程哈希校验超时并提速（`BUG-008`）**：
+  - `page.py` 的 `WorkerJob` 将 `pack_dry_run`、`dry_run`、`scan`、`diff`、`verify` 纳入长任务超时白名单，并在收到后台 `progress` / `log` / `phase` 活跃事件时自动续期超时计时器，避免仍在正常推进的大工程任务被误杀；
+  - `packer/stage_sync.py` 的 `collect_source_files()` 引入 `ThreadPoolExecutor` 多线程并发计算 SHA-1（默认按 CPU 核数自动选 1–8 线程，线程安全上报进度且支持即时取消），显著缩短 8 万+ 文件工程的哈希校验耗时。
 
 ### v1.2（2026-12-07）
 - **支持 `pack_dry_run` 操作**：`worker.execute()` 正式识别 `operation == "pack_dry_run"` 并自动归一化为 `pack` 预览模式（`dry_run=True`），修复自动打包预览步骤报 `ERR_INVALID_ARGS`。

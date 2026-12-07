@@ -21,7 +21,7 @@ _COOK_PROGRESS = re.compile(r"Cooked packages\s+(\d+)\s+Packages Remain\s+(\d+)"
 _COOK_SUMMARY = re.compile(r"Packages Cooked:\s*(\d+),\s*Packages Incrementally Skipped:\s*(\d+)")
 VALID_SHADER_FORMATS = ("SM6", "SM5", "PROJECT")
 DEFAULT_SHADER_FORMATS = ("SM6",)
-DEFAULT_COOKED_BLOAT_WARN_BYTES = 50 * 1024**3
+DEFAULT_COOKED_BLOAT_WARN_BYTES = 100 * 1024**3
 _PRESERVED_COOKED_FILENAMES = frozenset({"assetregistry.bin"})
 _PRESERVED_COOKED_SUFFIXES = (".uproject", ".uplugin", ".upluginmanifest", ".stinfo")
 

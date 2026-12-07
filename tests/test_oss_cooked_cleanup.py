@@ -284,6 +284,9 @@ class TestOssCookedCleanup(unittest.TestCase):
             self.assertFalse((project_root / "Saved/Cooked/Windows/DemoProject/Content/Extra.uasset").exists())
 
     def test_inspect_cooked_warns_above_threshold(self):
+        from plugins.oss_publisher.packer.cooker import DEFAULT_COOKED_BLOAT_WARN_BYTES
+
+        self.assertEqual(DEFAULT_COOKED_BLOAT_WARN_BYTES, 100 * 1024**3)
         with tempfile.TemporaryDirectory() as tmp_name:
             project_root, _ = _make_fake_project(Path(tmp_name))
             _write_file(project_root / "Saved/Cooked/Windows/DemoProject/Content/Big.uasset", b"z" * 2048)

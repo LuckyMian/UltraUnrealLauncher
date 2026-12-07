@@ -8,8 +8,10 @@ import re
 import shutil
 import stat
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Callable, Iterable
 
 from .config import PackError
@@ -211,6 +213,13 @@ def _sha1(path: Path, on_chunk=None, cancel_event=None) -> str:
     return digest.hexdigest()
 
 
+def _default_hash_workers(total_files: int) -> int:
+    if total_files <= 1:
+        return 1
+    cpu = os.cpu_count() or 4
+    return max(1, min(8, cpu, total_files))
+
+
 def collect_source_files(
     manifest_path: str | Path | None = None,
     cooked_root: str | Path | None = None,
@@ -224,6 +233,7 @@ def collect_source_files(
     cached_hashes: dict[str, tuple[int, int, str]] | None = None,
     on_progress: Callable[[int, int, int, int, str], None] | None = None,
     stats: dict | None = None,
+    hash_workers: int | None = None,
 ) -> list[SourceFile]:
     """按清单收集文件，Cooked 优先，Stage/工程/引擎作为兜底。"""
     if manifest_path is None or cooked_root is None:
@@ -291,7 +301,9 @@ def collect_source_files(
             "recomputed_rels": [rel for rel, _, _ in to_hash],
         })
 
-    def report(current_rel: str, *, force: bool = False) -> None:
+    progress_lock = threading.Lock()
+
+    def report_locked(current_rel: str, *, force: bool = False) -> None:
         nonlocal last_report
         if on_progress is None or total_files <= 0:
             return
@@ -301,31 +313,79 @@ def collect_source_files(
             last_report = now
 
     if total_files > 0:
-        report(to_hash[0][0], force=True)
+        with progress_lock:
+            report_locked(to_hash[0][0], force=True)
     hashed: dict[str, str] = {}
-    for rel, source, info in to_hash:
+
+    def hash_item(rel: str, source: Path, info: os.stat_result) -> None:
+        nonlocal bytes_done, completed_files
         _check_cancel(cancel_event)
         file_bytes = 0
 
         def on_chunk(size: int) -> None:
             nonlocal bytes_done, file_bytes
             file_bytes += size
-            bytes_done += size
-            report(rel)
+            with progress_lock:
+                bytes_done += size
+                report_locked(rel)
 
         try:
-            hashed[rel.lower()] = _sha1(source, on_chunk=on_chunk, cancel_event=cancel_event)
+            digest = _sha1(source, on_chunk=on_chunk, cancel_event=cancel_event)
         except OSError:
-            missing.append(rel)
-            continue
-        completed_files += 1
-        bytes_done += max(0, int(info.st_size) - file_bytes)
-        report(rel, force=completed_files == total_files)
+            with progress_lock:
+                missing.append(rel)
+            return
+        with progress_lock:
+            hashed[rel.lower()] = digest
+            completed_files += 1
+            bytes_done += max(0, int(info.st_size) - file_bytes)
+            report_locked(rel, force=completed_files == total_files)
+
+    worker_count = _default_hash_workers(total_files) if hash_workers is None else max(1, min(int(hash_workers), max(1, total_files)))
+    if worker_count <= 1 or total_files <= 1:
+        for rel, source, info in to_hash:
+            hash_item(rel, source, info)
+    else:
+        item_iter = iter(to_hash)
+        iter_lock = threading.Lock()
+        first_error: list[BaseException] = []
+
+        def worker_loop() -> None:
+            while True:
+                if first_error:
+                    return
+                try:
+                    _check_cancel(cancel_event)
+                except BaseException as exc:
+                    with progress_lock:
+                        if not first_error:
+                            first_error.append(exc)
+                    return
+                with iter_lock:
+                    try:
+                        rel, source, info = next(item_iter)
+                    except StopIteration:
+                        return
+                try:
+                    hash_item(rel, source, info)
+                except BaseException as exc:
+                    with progress_lock:
+                        if not first_error:
+                            first_error.append(exc)
+                    return
+
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(worker_loop) for _ in range(worker_count)]
+            for future in futures:
+                future.result()
+        if first_error:
+            raise first_error[0]
 
     if total_files > 0:
-        completed_files = total_files
-        bytes_done = bytes_total
-        report(to_hash[-1][0], force=True)
+        with progress_lock:
+            completed_files = total_files
+            bytes_done = bytes_total
+            report_locked(to_hash[-1][0], force=True)
 
     for rel, source, info in candidates:
         _check_cancel(cancel_event)

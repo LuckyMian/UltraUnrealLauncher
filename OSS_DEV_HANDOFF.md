@@ -1,11 +1,17 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
 > **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **自动打包 `pack_dry_run` 报错、自定义工程名 Stage 路径映射、着色器残留误触发反复全量 Cook 与敏感删除自动切换 `COMPACT` 修复**（[docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md](docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md)），`oss_publisher` 与 `auto_pack` 已按规范升级至 `v1.2` 并更新各自 `README.md`，自动化回归测试与真机增量 Cook 验证全部通过，当前跨主机占用已释放。
+> 本主机已完成 **Cook 容量告警默认阈值上调（50 GiB → 100 GiB）**（[docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md](docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md)）与 **`BUG-008` 大工程哈希校验超时修复及多线程并发哈希加速**（[docs/bug/bug-008.md](docs/bug/bug-008.md)），`oss_publisher` 已按规范升级至 `v1.3` 并更新 `README.md` 与根目录 `README.md`，94 项 OSS 单测、插件版本一致性测试与 GUI 冒烟测试全部通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **Cook 容量告警阈值上调至 100 GiB 与 `BUG-008` 大工程哈希校验超时修复及多线程并发加速（`v1.3`）**（[docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md](docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md)、[docs/bug/bug-008.md](docs/bug/bug-008.md)）：
+  - `plugins/oss_publisher/packer/cooker.py`：`DEFAULT_COOKED_BLOAT_WARN_BYTES` 由 `50 * 1024**3`（50 GiB）调整为 `100 * 1024**3`（100 GiB）；
+  - `plugins/oss_publisher/page.py`：`WorkerJob` 将 `pack_dry_run`、`dry_run`、`scan`、`diff`、`verify` 纳入长任务超时白名单，并在收到后台 `progress` / `log` / `phase` 活跃事件时自动续期超时计时器；
+  - `plugins/oss_publisher/packer/stage_sync.py`：`collect_source_files()` 引入 `ThreadPoolExecutor` 多线程并发 SHA-1 哈希（1–8 线程，线程安全上报进度且支持即时取消）；
+  - 新增 `tests/test_oss_hash_timeout_and_parallel.py` 并更新 `tests/test_oss_cooked_cleanup.py`，94/94 OSS 单测、插件版本测试与 GUI 冒烟测试全部通过。
 
 - **自动打包 `pack_dry_run` 报错与自定义工程名 Stage 路径映射报错修复**（[docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md](docs/DEV_PLAN_AUTOPACK_DRYRUN_AND_PROJECT_NAME_FIX.md)）：
   - `plugins/oss_publisher/worker.py`（`v1.2`）：`execute()` 支持 `operation == "pack_dry_run"` 并自动归一化为 `pack` + `dry_run=True`；

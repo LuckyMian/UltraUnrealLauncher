@@ -452,6 +452,27 @@
 
 ---
 
+### 已完成优化 J：调整「OSS 发布管理」Cook 容量告警阈值（50 GiB → 100 GiB）
+> 详细技术方案见 [docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md](docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md)。
+
+- **为什么改**：大型虚幻工程的 `Saved/Cooked` 目录本身就可能超过 50 GiB，原来 50 GiB 的默认提醒阈值太低，容易在另一台电脑打包时频繁提示清理缓存。
+- **已完成的改动**：已将 `packer/cooker.py` 中的默认告警阈值 `DEFAULT_COOKED_BLOAT_WARN_BYTES` 从 `50 GiB` 上调到 `100 GiB`，补充单元测试并随 `oss_publisher v1.3` 一并升级。
+
+---
+
+### 已完成修复 K（BUG-008）：大工程 84,074 个文件哈希校验超时与多线程加速
+> 详细问题记录与根因分析见 [docs/bug/bug-008.md](docs/bug/bug-008.md)。
+
+- **发现了什么问题**：在大工程（84,074 个待校验文件）执行打包预览 / 哈希校验时直接超时中断。
+- **真正的原因**：
+  1. `pack_dry_run` 没放进长任务超时白名单，只给了 5 分钟固定倒计时（哪怕进度一直在走也会被强制掐掉）。
+  2. 计算文件哈希的 `collect_source_files()` 目前是单线程一个一个文件顺序算，8 万多个文件极易超过 5 分钟。
+- **已完成的改动**：
+  1. 在 `page.py` 的 `WorkerJob` 中将 `pack_dry_run`、`dry_run`、`scan`、`diff`、`verify` 纳入长任务超时白名单，并在收到后台 `progress` / `log` / `phase` 活跃事件时自动续期超时计时器，不再误杀正常推进的大工程任务。
+  2. 在 `packer/stage_sync.py` 的 `collect_source_files()` 中引入 `ThreadPoolExecutor` 多线程并发计算 SHA-1（默认按 CPU 核数启用 1–8 线程，线程安全上报进度且支持即时取消），显著缩短 8 万+ 文件工程的哈希耗时。
+
+---
+
 ## 三、做完之后怎么验收？
 1. 打开「OSS 发布管理」「外观设置」等带数字输入框的页面，用鼠标滚轮来回滚动页面，即使鼠标停在或点进数字输入框里，数值也不会被误改，页面滚动依然顺滑。
 2. 在数字输入框里手动输入数字、按键盘上下键或点击上下小箭头，依然可以正常改数值。

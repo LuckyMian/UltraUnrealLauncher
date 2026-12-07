@@ -175,6 +175,25 @@ class WorkerJob(QObject):
         self._cancelled = False
         self._failed = False
         self._cancel_file = None
+        self._timeout_ms = 0
+
+    LONG_OPERATIONS = frozenset({
+        'publish', 'pack', 'pack_dry_run', 'dry_run', 'scan', 'diff', 'verify',
+        'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage',
+        'clean_cooked', 'slim_execute', 'slim_restore', 'slim_cleanup_svn',
+    })
+    DEFAULT_LONG_TIMEOUT_MS = 7_200_000
+    DEFAULT_SHORT_TIMEOUT_MS = 300_000
+
+    @classmethod
+    def resolve_timeout_ms(cls, operation, timeout_ms=None):
+        if timeout_ms is not None:
+            return int(timeout_ms)
+        return cls.DEFAULT_LONG_TIMEOUT_MS if operation in cls.LONG_OPERATIONS else cls.DEFAULT_SHORT_TIMEOUT_MS
+
+    def _refresh_timeout(self):
+        if self.busy and not self._cancelled and not self._failed and self._timeout_ms > 0:
+            self.timeout.start(self._timeout_ms)
 
     def start(self, operation, params, project_root, credentials=None, timeout_ms=None):
         if self.busy:
@@ -201,8 +220,8 @@ class WorkerJob(QObject):
         self._request = json.dumps(request, ensure_ascii=False).encode('utf-8')
         self.busy = True
         self.busy_changed.emit(True)
-        long_operation = operation in ('publish', 'pack', 'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage', 'clean_cooked', 'slim_execute', 'slim_restore', 'slim_cleanup_svn')
-        self.timeout.start(timeout_ms if timeout_ms is not None else (7_200_000 if long_operation else 300_000))
+        self._timeout_ms = self.resolve_timeout_ms(operation, timeout_ms)
+        self.timeout.start(self._timeout_ms)
         self.process.start(sys.executable, [str(self.worker_path)])
 
     def _started(self):
@@ -231,8 +250,10 @@ class WorkerJob(QObject):
                         raise ValueError('事件格式无效')
                     if event['event'] == 'result':
                         self.last_result = event
-                    if event['event'] == 'error':
+                    elif event['event'] == 'error':
                         self._failed = True
+                    elif event['event'] in ('progress', 'log', 'phase'):
+                        self._refresh_timeout()
                     self.event_received.emit(event)
                 except (ValueError, UnicodeError):
                     self._failed = True
