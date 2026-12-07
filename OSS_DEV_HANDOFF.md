@@ -1,7 +1,15 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **Cook 容量告警默认阈值上调（50 GiB → 100 GiB）**（[docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md](docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md)）与 **`BUG-008` 大工程哈希校验超时修复及多线程并发哈希加速**（[docs/bug/bug-008.md](docs/bug/bug-008.md)），`oss_publisher` 已按规范升级至 `v1.3` 并更新 `README.md` 与根目录 `README.md`，94 项 OSS 单测、插件版本一致性测试与 GUI 冒烟测试全部通过，当前跨主机占用已释放。
+> **致另一台开发主机 / 协作者（当前占用中）**：
+> 本主机正在修复 **`BUG-009`：IoStore 模式下 `COMPACT`/`PATCH` 拆出无 `.utoc` 纯 `.pak` 分包，导致 UE 5.7 启动报 `Failed to open descriptor file`**（详见 [docs/bug/bug-009.md](docs/bug/bug-009.md)）。
+>
+> - **当前阶段**：已完成根因排查与问题文档归档，正在修改代码并补充回归测试（请暂勿并行修改以下文件，完成后会第一时间释放占用并推送）。
+> - **预计改动文件范围**：
+>   - `plugins/oss_publisher/packer/planner.py`
+>   - `plugins/oss_publisher/packer/guards.py`
+>   - `plugins/oss_publisher/packer/pipeline.py`
+>   - `plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`、`README.md`
+>   - `tests/test_oss_io_missing_utoc.py`
 
 ---
 
