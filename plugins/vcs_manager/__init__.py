@@ -221,7 +221,7 @@ class VcsCheckerService:
             "error": f"拉取后存在 {len(conflicts)} 个冲突文件" if conflicts else "",
         }
 
-    def sync_single_repo(self, repo_path: str, *, allow_pull: bool = True) -> dict:
+    def sync_single_repo(self, repo_path: str, *, allow_pull: bool = True, pull_only: bool = False) -> dict:
         path = Path(repo_path)
         if not path.is_dir():
             return {"path": str(repo_path), "vcs_type": "none", "status": "missing", "message": "目录不存在"}
@@ -241,22 +241,33 @@ class VcsCheckerService:
                     "message": f"存在 {len(info['conflicts'])} 个冲突",
                     "conflicts": info["conflicts"],
                 }
-            if info["local_changes"]:
+            local_changes = info["local_changes"]
+            if local_changes and not pull_only:
                 return {
                     "path": str(path),
                     "vcs_type": "svn",
                     "status": "dirty",
-                    "message": f"存在 {len(info['local_changes'])} 项本地未提交改动",
-                    "local_changes": info["local_changes"],
+                    "message": f"存在 {len(local_changes)} 项本地未提交改动",
+                    "local_changes": local_changes,
                 }
+            pull_only_note = (
+                f"（仅拉取模式，已跳过 {len(local_changes)} 项本地改动）"
+                if (pull_only and local_changes)
+                else ""
+            )
             if not info["remote_updates"]:
-                return {"path": str(path), "vcs_type": "svn", "status": "up_to_date", "message": "已是最新"}
+                return {
+                    "path": str(path),
+                    "vcs_type": "svn",
+                    "status": "up_to_date",
+                    "message": f"已是最新{pull_only_note}",
+                }
             if not allow_pull:
                 return {
                     "path": str(path),
                     "vcs_type": "svn",
                     "status": "outdated",
-                    "message": f"远端有 {len(info['remote_updates'])} 项更新待拉取",
+                    "message": f"远端有 {len(info['remote_updates'])} 项更新待拉取{pull_only_note}",
                 }
             upd = self.update_svn_repo(str(path))
             if not upd["ok"]:
@@ -266,7 +277,7 @@ class VcsCheckerService:
                 "path": str(path),
                 "vcs_type": "svn",
                 "status": "updated",
-                "message": f"已拉取 {len(info['remote_updates'])} 项远端更新",
+                "message": f"已拉取 {len(info['remote_updates'])} 项远端更新{pull_only_note}",
             }
 
         if det.vcs_type == "git":
@@ -333,6 +344,7 @@ class VcsCheckerService:
         display_name: str = "",
         *,
         allow_parent_search: bool = True,
+        pull_only: bool = False,
         parent: QWidget | None = None,
     ) -> SvnRepoDialog | GitRepoDialog | None:
         result = self.detect_repo(target_path, allow_parent_search=allow_parent_search)
@@ -382,6 +394,7 @@ class VcsCheckerService:
         key = _path_key(wc_root)
         existing = self._svn_dialogs.get(key)
         if existing is not None:
+            existing.set_pull_only(pull_only)
             existing.show()
             existing.raise_()
             existing.activateWindow()
@@ -392,6 +405,7 @@ class VcsCheckerService:
             display_name or Path(wc_root).name,
             svn_exe,
             project_root=self.context.project_root,
+            pull_only=pull_only,
             parent=parent,
         )
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -707,7 +721,11 @@ class VcsProfileService:
                 break
             if callable(on_progress):
                 on_progress(idx, total, repo["name"], repo["path"])
-            res = self._checker.sync_single_repo(repo["path"], allow_pull=allow_pull)
+            res = self._checker.sync_single_repo(
+                repo["path"],
+                allow_pull=allow_pull,
+                pull_only=bool(repo.get("pull_only", False)),
+            )
             row = {"name": repo["name"], **res}
             results.append(row)
             if row["status"] in {"dirty", "conflict", "error", "missing"}:
@@ -728,7 +746,7 @@ class VcsManagerPlugin(LauncherPlugin):
         "vcs.manager",
         "版本控制",
         "SVN 仓库全局管理、冲突解决、过滤规则初始化与工具环境设置",
-        version="1.0",
+        version="1.1",
         order=8,
     )
 

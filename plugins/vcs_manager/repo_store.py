@@ -72,6 +72,10 @@ def clean_repo_entries(repos: object) -> list[dict]:
         if type(enabled) is not bool:
             raise ValueError("enabled 必须为布尔值")
 
+        pull_only = entry.get("pull_only", False)
+        if type(pull_only) is not bool:
+            raise ValueError("pull_only 必须为布尔值")
+
         raw_note = entry.get("note", "")
         if raw_note is not None and not isinstance(raw_note, str):
             raise ValueError("note 必须为字符串")
@@ -81,6 +85,7 @@ def clean_repo_entries(repos: object) -> list[dict]:
                 "name": name,
                 "path": norm_path,
                 "enabled": enabled,
+                "pull_only": pull_only,
                 "note": (raw_note or "").strip(),
             }
         )

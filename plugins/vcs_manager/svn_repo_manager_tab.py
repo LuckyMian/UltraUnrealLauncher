@@ -74,6 +74,7 @@ class ManagedRepoRow:
     name: str
     path: str
     enabled: bool = True
+    pull_only: bool = False
     note: str = ""
     detection: RepoDetectionResult | None = None
     overview_text: str = "待检查"
@@ -456,6 +457,7 @@ class SvnRepoManagerTab(QWidget):
                 "name": row.name,
                 "path": row.path,
                 "enabled": row.enabled,
+                "pull_only": row.pull_only,
                 "note": row.note,
             }
             for row in self.rows
@@ -606,6 +608,7 @@ class SvnRepoManagerTab(QWidget):
         norm_path = normalize_repo_path(entry.get("path", ""))
         name = str(entry.get("name") or "").strip() or Path(norm_path).name or norm_path
         enabled = bool(entry.get("enabled", True))
+        pull_only = bool(entry.get("pull_only", False))
         note = str(entry.get("note") or "").strip()
         if not Path(norm_path).is_dir():
             det = RepoDetectionResult(vcs_type="none", target_path=norm_path, detail="目录不存在")
@@ -613,16 +616,16 @@ class SvnRepoManagerTab(QWidget):
         else:
             det = detect_repo(norm_path, allow_parent_search=False)
             if det.vcs_type == "svn":
-                overview = "待检查"
+                overview = "[仅拉取] 待检查" if pull_only else "待检查"
             elif det.vcs_type == "git":
                 overview = "\u5f85\u68c0\u67e5"
             else:
-                overview = "非 SVN 目录"
                 overview = "\u975e\u4ed3\u5e93\u76ee\u5f55"
         return ManagedRepoRow(
             name=name,
             path=norm_path,
             enabled=enabled,
+            pull_only=pull_only,
             note=note,
             detection=det,
             overview_text=overview,
@@ -656,9 +659,15 @@ class SvnRepoManagerTab(QWidget):
             return
         row = self.rows[idx]
         name_display = f"{row.name} ({row.note})" if row.note else row.name
+        if row.vcs_type == "svn":
+            type_display = "SVN · 仅拉取" if row.pull_only else "SVN"
+        elif row.vcs_type == "git":
+            type_display = "GIT"
+        else:
+            type_display = "\u65e0"
         values = (
             name_display,
-            row.vcs_type.upper() if row.vcs_type in {"svn", "git"} else "\u65e0",
+            type_display,
             row.overview_text,
             row.local_text,
             row.remote_text,
@@ -672,7 +681,12 @@ class SvnRepoManagerTab(QWidget):
                 self.table.setItem(idx, col, item)
             else:
                 item.setText(text)
-            item.setToolTip(row.path if col == 7 else text)
+            if col == 7:
+                item.setToolTip(row.path)
+            elif col == 2 and row.vcs_type == "svn" and row.pull_only:
+                item.setToolTip("SVN 仓库（仅拉取不提交：跳过提交，仅拉取远端更新）")
+            else:
+                item.setToolTip(text)
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if self._rendering_table or item.column() != 0:
@@ -880,6 +894,12 @@ class SvnRepoManagerTab(QWidget):
         act_sync.triggered.connect(lambda: self.start_batch_sync(indices=[idx]))
 
         if is_svn:
+            act_pull_only = menu.addAction("仅拉取不提交")
+            act_pull_only.setCheckable(True)
+            act_pull_only.setChecked(row.pull_only)
+            act_pull_only.setEnabled(idle)
+            act_pull_only.triggered.connect(lambda checked, i=idx: self._set_row_pull_only(i, checked))
+
             act_cleanup = menu.addAction("清理此仓库（Cleanup）")
             act_cleanup.setEnabled(idle)
             act_cleanup.triggered.connect(lambda: self.start_batch_cleanup(indices=[idx]))
@@ -919,6 +939,29 @@ class SvnRepoManagerTab(QWidget):
             return
         self._open_detail_for_row(idx)
 
+    def _set_row_pull_only(self, idx: int, pull_only: bool) -> None:
+        if self.runner.is_running() or not (0 <= idx < len(self.rows)):
+            return
+        row = self.rows[idx]
+        if row.vcs_type != "svn":
+            return
+        row.pull_only = bool(pull_only)
+        if row.local_count > 0:
+            row.local_text = f"{row.local_count} 项改动（不提交）" if row.pull_only else f"{row.local_count} 项待提交"
+        overview = row.overview_text.removeprefix("[仅拉取] ").strip()
+        if row.pull_only:
+            overview = overview.replace("项待提交", "项改动(不提交)")
+            row.overview_text = f"[仅拉取] {overview}" if overview else "[仅拉取] 待检查"
+        else:
+            overview = overview.replace("项改动(不提交)", "项待提交")
+            row.overview_text = overview or "待检查"
+        self._fill_row_cells(idx)
+        self._auto_persist_if_saved_profile()
+        if row.pull_only:
+            self._set_status(f"已将「{row.name}」设为「仅拉取不提交」（跳过提交，仅拉取远端更新）。")
+        else:
+            self._set_status(f"已取消「{row.name}」的「仅拉取不提交」状态。")
+
     def _open_detail_for_row(self, row_idx: int) -> None:
         if not (0 <= row_idx < len(self.rows)):
             return
@@ -927,6 +970,7 @@ class SvnRepoManagerTab(QWidget):
             row.path,
             row.name,
             allow_parent_search=False,
+            pull_only=(row.pull_only if row.vcs_type == "svn" else False),
             parent=self,
         )
 
@@ -937,11 +981,13 @@ class SvnRepoManagerTab(QWidget):
             row = self.rows[idx]
             if not Path(row.path).is_dir():
                 row.detection = RepoDetectionResult(vcs_type="none", target_path=row.path, detail="目录不存在")
+                row.vcs_type = "none"
                 row.overview_text = "目录不存在"
                 row.local_text = "—"
                 row.remote_text = "—"
             else:
                 row.detection = detect_repo(row.path, allow_parent_search=False)
+                row.vcs_type = row.detection.vcs_type
             self._fill_row_cells(idx)
 
     def start_check_status(self, *, indices: list[int] | None = None) -> None:
@@ -1185,7 +1231,10 @@ class SvnRepoManagerTab(QWidget):
         row.conflict_count = conflict_cnt
         row.conflicts = [ConflictItem(row.name, wc_root, e) for e in summary.conflicts]
 
-        row.local_text = f"{local_cnt} 项待提交" if local_cnt else "干净"
+        if row.pull_only:
+            row.local_text = f"{local_cnt} 项改动（不提交）" if local_cnt else "干净"
+        else:
+            row.local_text = f"{local_cnt} 项待提交" if local_cnt else "干净"
         row.remote_text = f"{remote_cnt} 项待更新" if remote_cnt else "最新"
 
         parts: list[str] = []
@@ -1194,10 +1243,11 @@ class SvnRepoManagerTab(QWidget):
         if conflict_cnt:
             parts.append(f"存在冲突({conflict_cnt})")
         if local_cnt:
-            parts.append(f"本地 {local_cnt} 项待提交")
+            parts.append(f"本地 {local_cnt} 项改动(不提交)" if row.pull_only else f"本地 {local_cnt} 项待提交")
         if remote_cnt:
             parts.append(f"远端 {remote_cnt} 项待更新")
-        row.overview_text = " · ".join(parts) if parts else "已同步（干净）"
+        overview = " · ".join(parts) if parts else "已同步（干净）"
+        row.overview_text = f"[仅拉取] {overview}" if row.pull_only else overview
         self._fill_row_cells(idx)
 
     def _apply_git_status_summary_to_row(self, idx: int, summary: GitStatusSummary, repo_root: str) -> None:
@@ -1695,7 +1745,7 @@ class SvnRepoManagerTab(QWidget):
         self._task_kind = ""
         self._set_busy(False)
         if kind == "check_status":
-            dirty_repos = sum(1 for r in self.rows if r.local_count > 0)
+            dirty_repos = sum(1 for r in self.rows if r.local_count > 0 and not (r.vcs_type == "svn" and r.pull_only))
             ahead_repos = sum(1 for r in self.rows if r.ahead_count > 0)
             remote_repos = sum(1 for r in self.rows if r.remote_count > 0)
             conflict_repos = sum(1 for r in self.rows if r.conflict_count > 0)

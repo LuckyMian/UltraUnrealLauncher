@@ -56,6 +56,7 @@ class _StubService(VcsCheckerService):
     def __init__(self, context: PluginContext) -> None:
         super().__init__(context)
         self.opened_calls: list[tuple[str, str, bool]] = []
+        self.opened_pull_only: list[bool] = []
 
     def ensure_svn_cli(self, *, tortoise_without_cli: bool = False, parent=None) -> str:
         return "svn"
@@ -66,9 +67,11 @@ class _StubService(VcsCheckerService):
         display_name: str = "",
         *,
         allow_parent_search: bool = True,
+        pull_only: bool = False,
         parent=None,
     ):
         self.opened_calls.append((target_path, display_name, allow_parent_search))
+        self.opened_pull_only.append(pull_only)
         return None
 
 
@@ -300,7 +303,164 @@ class SvnRepoManagerGuiTests(unittest.TestCase):
             self.assertIn("管理此仓库（打开独立面板）…", labels)
             self.assertIn("仅检查此仓库状态", labels)
             self.assertIn("同步此仓库（拉取远端）", labels)
+            self.assertIn("仅拉取不提交", labels)
             menu.deleteLater()
+
+    def test_svn_pull_only_context_menu_persistence_and_dialog_behavior(self):
+        from unittest.mock import patch
+        from plugins.vcs_manager import VcsProfileService
+        from plugins.vcs_manager.svn_client import SvnStatusEntry, SvnStatusSummary
+        from plugins.vcs_manager.svn_panel import SvnRepoDialog
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            storage = base / "vcs_svn_repos.json"
+            svn_repo = base / "ReadOnlySvnPlug"
+            git_repo = base / "NormalGitPlug"
+            (svn_repo / ".svn").mkdir(parents=True)
+            (git_repo / ".git").mkdir(parents=True)
+
+            ctx = PluginContext(ROOT)
+            svc = _StubService(ctx)
+            page = VcsSettingsPage(ctx, svc, repo_store=SvnRepoStore(storage))
+            self.addCleanup(page.shutdown)
+            tab = page.repo_manager_tab
+
+            tab.profile_name_edit.setText("混管配置")
+            tab.add_directory_path(svn_repo, interactive=False)
+            tab.add_directory_path(git_repo, interactive=False)
+            self.assertTrue(tab.save_profile())
+
+            tab.show()
+            app.processEvents()
+
+            # 1) SVN 仓库右键菜单包含可勾选的「仅拉取不提交」，Git 仓库不包含
+            rect_svn = tab.table.visualRect(tab.table.model().index(0, 1))
+            menu_svn = tab.create_context_menu(rect_svn.center() if rect_svn.isValid() else QPoint(5, 5))
+            self.assertIsNotNone(menu_svn)
+            pull_action = next((a for a in menu_svn.actions() if a.text() == "仅拉取不提交"), None)
+            self.assertIsNotNone(pull_action)
+            self.assertTrue(pull_action.isCheckable())
+            self.assertFalse(pull_action.isChecked())
+
+            rect_git = tab.table.visualRect(tab.table.model().index(1, 1))
+            menu_git = tab.create_context_menu(rect_git.center() if rect_git.isValid() else QPoint(5, 35))
+            self.assertIsNotNone(menu_git)
+            self.assertFalse(any(a.text() == "仅拉取不提交" for a in menu_git.actions()))
+            menu_git.deleteLater()
+
+            # 2) 勾选「仅拉取不提交」并验证界面显示与自动持久化
+            pull_action.trigger()
+            menu_svn.deleteLater()
+            self.assertTrue(tab.rows[0].pull_only)
+            self.assertEqual(tab.table.item(0, 2).text(), "SVN · 仅拉取")
+            self.assertIn("[仅拉取]", tab.table.item(0, 3).text())
+
+            # 双击打开独立面板时透传 pull_only=True
+            tab._on_table_double_clicked(0, 1)
+            self.assertTrue(svc.opened_pull_only[-1])
+
+            # 重载存储与 JSON 导出/导入均保留 pull_only=True，历史缺省数据默认为 False
+            reloaded = SvnRepoStore(storage)
+            self.assertTrue(reloaded.profiles[0]["repos"][0]["pull_only"])
+            self.assertFalse(reloaded.profiles[0]["repos"][1]["pull_only"])
+
+            exp = base / "pull_only_export.json"
+            export_profile_file(exp, reloaded.profiles[0])
+            imp = import_profile_file(exp)
+            self.assertTrue(imp["repos"][0]["pull_only"])
+            self.assertFalse(imp["repos"][1]["pull_only"])
+
+            with self.assertRaises(ValueError):
+                reloaded.upsert_profile(
+                    {"name": "坏配置", "repos": [{"name": "Bad", "path": str(svn_repo), "pull_only": "yes"}]}
+                )
+
+            # 3) 一键检查状态时，pull_only 仓库本地改动标注「不提交」且不计入本地不干净统计
+            status_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<status>
+  <target path="{svn_repo}">
+    <entry path="{svn_repo / 'LocalOnly.txt'}">
+      <wc-status item="modified" props="none" revision="5"/>
+    </entry>
+    <entry path="{svn_repo / 'Remote.uasset'}">
+      <wc-status item="normal" props="none" revision="5"/>
+      <repos-status item="modified" props="none"><commit revision="6"/></repos-status>
+    </entry>
+  </target>
+</status>"""
+            tab.runner = _FakeRunner(
+                {
+                    "status": CommandResult(0, status_xml, "", status_xml.encode("utf-8"), b""),
+                    "propget:svn:global-ignores": CommandResult(0, "", "", b"", b""),
+                    "propget:svn:ignore": CommandResult(0, "", "", b"", b""),
+                }
+            )
+            tab.start_check_status(indices=[0])
+            self.assertEqual(tab.table.item(0, 4).text(), "1 项改动（不提交）")
+            self.assertIn("[仅拉取]", tab.table.item(0, 3).text())
+            self.assertIn("本地不干净 0 个", tab.status_label.text())
+
+            # 4) 独立 SVN 面板在 pull_only=True 时跳过提交弹窗直接拉取远端
+            dlg = SvnRepoDialog(str(svn_repo), "ReadOnlySvnPlug", "svn", pull_only=True, auto_load=False)
+            self.addCleanup(dlg.close)
+            self.assertIn("[仅拉取不提交]", dlg.windowTitle())
+            dlg.status_summary = SvnStatusSummary(
+                entries=[
+                    SvnStatusEntry(
+                        path="LocalOnly.txt",
+                        full_path=str(svn_repo / "LocalOnly.txt"),
+                        item_status="modified",
+                    )
+                ]
+            )
+            update_called: list[bool] = []
+            dlg._wf_run_update = lambda: update_called.append(True)
+            with patch("plugins.vcs_manager.svn_panel.CommitConfirmDialog") as mock_commit_dlg:
+                dlg._wf_check_local_changes()
+                mock_commit_dlg.assert_not_called()
+            self.assertEqual(update_called, [True])
+
+            dlg.set_pull_only(False)
+            self.assertNotIn("[仅拉取不提交]", dlg.windowTitle())
+
+            # 5) VcsProfileService.sync_profile_repos 对 pull_only=True 的 SVN 仓库不被本地改动阻塞
+            checker = VcsCheckerService(ctx)
+            checker.inspect_svn_repo = lambda _p, include_remote=True: {
+                "ok": True,
+                "svn_exe": "svn",
+                "repo_root": str(svn_repo),
+                "locked": False,
+                "local_changes": [{"path": "LocalOnly.txt", "full_path": str(svn_repo / "LocalOnly.txt"), "status": "modified", "label": "已修改"}],
+                "remote_updates": [{"path": "Remote.uasset", "full_path": str(svn_repo / "Remote.uasset"), "status": "modified", "label": "远端修改"}],
+                "conflicts": [],
+                "clean": False,
+                "error": "",
+                "entries": [],
+            }
+            updated_paths: list[str] = []
+            checker.update_svn_repo = lambda p: (
+                updated_paths.append(p)
+                or {"ok": True, "updated": True, "conflicts": [], "stdout": "", "stderr": "", "error": ""}
+            )
+            # 非 pull_only 应拦截为 dirty
+            normal_res = checker.sync_single_repo(str(svn_repo), allow_pull=True, pull_only=False)
+            self.assertEqual(normal_res["status"], "dirty")
+            self.assertEqual(updated_paths, [])
+
+            # 通过 profile 服务同步（其中 svn_repo 已设为 pull_only=True），排除 git_repo，不阻塞且执行拉取
+            prof_svc = VcsProfileService(checker, storage=storage)
+            sync_res = prof_svc.sync_profile_repos(
+                reloaded.profiles[0]["id"],
+                exclude_paths=[str(git_repo)],
+                allow_pull=True,
+            )
+            self.assertTrue(sync_res["ok"])
+            self.assertEqual(sync_res["blocked"], [])
+            self.assertEqual(len(sync_res["results"]), 1)
+            self.assertEqual(sync_res["results"][0]["status"], "updated")
+            self.assertIn("仅拉取模式", sync_res["results"][0]["message"])
+            self.assertEqual(len(updated_paths), 1)
 
 
 if __name__ == "__main__":

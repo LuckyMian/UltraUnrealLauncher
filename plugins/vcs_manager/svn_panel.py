@@ -66,6 +66,7 @@ class SvnRepoDialog(QDialog):
         svn_exe: str,
         *,
         project_root: Path | None = None,
+        pull_only: bool = False,
         parent: QWidget | None = None,
         auto_load: bool = True,
     ) -> None:
@@ -74,6 +75,7 @@ class SvnRepoDialog(QDialog):
         self.display_name = display_name or Path(wc_root).name
         self.svn_exe = svn_exe
         self.project_root = project_root
+        self.pull_only = bool(pull_only)
         self.closing = False
 
         self.repo_info = SvnRepoInfo(wc_root=self.wc_root)
@@ -110,9 +112,9 @@ class SvnRepoDialog(QDialog):
         left_layout.setContentsMargins(0, 0, 8, 0)
         left_layout.setSpacing(10)
 
-        title = QLabel(f"SVN 仓库检查 · {self.display_name}")
-        title.setObjectName("title")
-        left_layout.addWidget(title)
+        self.title_label = QLabel(f"SVN 仓库检查 · {self.display_name}")
+        self.title_label.setObjectName("title")
+        left_layout.addWidget(self.title_label)
 
         self.info_label = QLabel(f"工作副本：{self.wc_root}")
         self.info_label.setObjectName("description")
@@ -199,9 +201,23 @@ class SvnRepoDialog(QDialog):
         self.init_ignore_btn.clicked.connect(self.init_ignore_rules)
         self.cancel_btn.clicked.connect(self.cancel_current_task)
         self.close_btn.clicked.connect(self.accept)
+        self.set_pull_only(self.pull_only)
 
         if auto_load:
             QTimer.singleShot(0, self.refresh_all)
+
+    def set_pull_only(self, pull_only: bool) -> None:
+        self.pull_only = bool(pull_only)
+        if self.pull_only:
+            self.setWindowTitle(f"SVN 项目检查 · {self.display_name} [仅拉取不提交]")
+            self.title_label.setText(f"SVN 仓库检查 · {self.display_name}（仅拉取不提交）")
+            self.check_btn.setToolTip(
+                "当前仓库已设为「仅拉取不提交」：自动清理(按需) → 跳过本地提交 → 直接拉取远端更新 → 冲突弹窗解决"
+            )
+        else:
+            self.setWindowTitle(f"SVN 项目检查 · {self.display_name}")
+            self.title_label.setText(f"SVN 仓库检查 · {self.display_name}")
+            self.check_btn.setToolTip("自动清理(按需) → 检测并提交本地改动 → 拉取远端更新 → 冲突弹窗解决")
 
     def _on_runner_output(self, text: str, level: str) -> None:
         self._handle_transfer_line(text)
@@ -457,6 +473,14 @@ class SvnRepoDialog(QDialog):
         committable = self.status_summary.committable
         if not committable:
             self.log_pane.log_info("本地无待提交修改，直接拉取远端更新…")
+            self._wf_run_update()
+            return
+
+        if self.pull_only:
+            self._skip_update_after_commit = False
+            self.log_pane.log_info(
+                f"当前仓库已设为「仅拉取不提交」，跳过本地提交（保留本地 {len(committable)} 项改动），直接拉取远端更新…"
+            )
             self._wf_run_update()
             return
 
