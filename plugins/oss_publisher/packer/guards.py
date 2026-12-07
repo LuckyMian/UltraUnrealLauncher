@@ -207,8 +207,40 @@ def check_uproject_plugin_consistency(sources, project_name: str) -> None:
         raise PackError(".uproject 与 upluginmanifest 插件列表不一致，已中止打包以防启动崩溃", "ERR_PLUGIN_MISMATCH", sorted(set(problems), key=str.lower))
 
 
+def check_io_container_integrity(manifest) -> None:
+    """校验 IoStore 模式下所有 .pak 分包均配对同名 .utoc 容器。
+
+    UE 5.7 在启用 IoStore（存在 global.utoc）时默认开启
+    ``FPakPlatformFile::bMountFailOnMissingUtoc = true``，任何缺少同名 ``.utoc``
+    的纯 ``.pak`` 分包都会被引擎直接拒绝挂载（若 ``.uproject`` 落入该包会导致启动报
+    ``Failed to open descriptor file``）。
+    """
+    if getattr(manifest, "mode", None) != "io":
+        return
+    paks = list(getattr(manifest, "paks", []) or [])
+    has_io_store = bool(getattr(manifest, "global_artifacts", None)) or any(
+        bool(getattr(entry, "is_container", False)) for entry in paks
+    )
+    if not has_io_store:
+        return
+    invalid_ids: list[str] = []
+    for entry in paks:
+        artifacts = [str(item).replace("\\", "/") for item in (getattr(entry, "artifacts", []) or [])]
+        has_pak = any(path.lower().endswith(".pak") for path in artifacts)
+        has_utoc = any(path.lower().endswith(".utoc") for path in artifacts)
+        if has_pak and not has_utoc:
+            invalid_ids.append(str(getattr(entry, "id", "") or (artifacts[0] if artifacts else "<unknown>")))
+    if invalid_ids:
+        raise PackError(
+            "IoStore 模式下检测到缺少 .utoc 配对容器的纯 .pak 分包，UE 启动时将拒绝挂载",
+            "ERR_IO_MISSING_UTOC",
+            sorted(invalid_ids, key=str.lower),
+        )
+
+
 __all__ = [
     "check_required_global_artifacts",
+    "check_io_container_integrity",
     "verify_effective_records",
     "classify_deleted_files",
     "check_sensitive_deletions",

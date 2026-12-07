@@ -1,19 +1,16 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前占用中）**：
-> 本主机正在修复 **`BUG-009`：IoStore 模式下 `COMPACT`/`PATCH` 拆出无 `.utoc` 纯 `.pak` 分包，导致 UE 5.7 启动报 `Failed to open descriptor file`**（详见 [docs/bug/bug-009.md](docs/bug/bug-009.md)）。
->
-> - **当前阶段**：已完成根因排查与问题文档归档，正在修改代码并补充回归测试（请暂勿并行修改以下文件，完成后会第一时间释放占用并推送）。
-> - **预计改动文件范围**：
->   - `plugins/oss_publisher/packer/planner.py`
->   - `plugins/oss_publisher/packer/guards.py`
->   - `plugins/oss_publisher/packer/pipeline.py`
->   - `plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`、`README.md`
->   - `tests/test_oss_io_missing_utoc.py`
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机已完成 **`BUG-009`：IoStore 模式 `COMPACT`/`PATCH` 拆出无 `.utoc` 纯 `.pak` 分包导致 UE 5.7 启动报 `Failed to open descriptor file`** 修复（[docs/bug/bug-009.md](docs/bug/bug-009.md)），`oss_publisher` 已按规范升级至 `v1.4` 并更新 `README.md` 与根目录 `README.md`，101 项 OSS 单测、插件版本一致性测试、真实 5 万+ 文件清单压测与 GUI 冒烟测试全部通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **`BUG-009`：IoStore 模式 `COMPACT`/`PATCH` 缺 `.utoc` 裸 `.pak` 修复与门禁加固（`v1.4`）**（[docs/bug/bug-009.md](docs/bug/bug-009.md)）：
+  - `plugins/oss_publisher/packer/planner.py`：新增 `_attach_companions_to_containers()` 与 `_pick_smallest_container_unit()`，保证 `mode == "io"` 启用 IoStore 时所有非资产伴生文件均挂入带 `.utoc/.ucas` 的容器分包；`_compact()` 重建大包拆分与新增文件分配绝不拆出无 `.utoc` 裸 `.pak`，且可自动自愈历史受损清单中残留的无 `.utoc` 分包；`_patch()` 在仅变更非资产文件时自动附带最小容器资产作为锚点以产出完整 `.pak/.utoc/.ucas` 三件套；
+  - `plugins/oss_publisher/packer/guards.py` & `plugins/oss_publisher/packer/pipeline.py`：新增 `check_io_container_integrity()`（`ERR_IO_MISSING_UTOC`）并在规划及提交门禁阶段拦截缺 `.utoc` 的 IoStore 分包；
+  - 新增 `tests/test_oss_io_missing_utoc.py`，101/101 OSS 单测、插件版本一致性测试与 GUI 冒烟测试全部通过。
 
 - **Cook 容量告警阈值上调至 100 GiB 与 `BUG-008` 大工程哈希校验超时修复及多线程并发加速（`v1.3`）**（[docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md](docs/DEV_PLAN_OSS_COOKED_WARN_THRESHOLD.md)、[docs/bug/bug-008.md](docs/bug/bug-008.md)）：
   - `plugins/oss_publisher/packer/cooker.py`：`DEFAULT_COOKED_BLOAT_WARN_BYTES` 由 `50 * 1024**3`（50 GiB）调整为 `100 * 1024**3`（100 GiB）；

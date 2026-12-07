@@ -212,21 +212,89 @@ def _pack_units(project: str, units: list[tuple[str, list[SourceFile], bool]], c
     return entries, responses
 
 
+def _pick_smallest_container_unit(current: dict[str, SourceFile]) -> list[SourceFile]:
+    """从当前有效源文件中选取体积最小的单个 IoStore 容器资产单元作为锚点。"""
+    units = _units(current.values(), "io", warnings=[])
+    container_units = [unit for unit in units if unit[2]]
+    if not container_units:
+        return []
+    _, files, _ = min(
+        container_units,
+        key=lambda item: (sum(source.size for source in item[1]), item[0].lower()),
+    )
+    return list(files)
+
+
+def _attach_companions_to_containers(
+    entries: list[PakEntry],
+    companion_units: list[tuple[str, list[SourceFile], bool]],
+    limit: int,
+    split_size_mb: int,
+    *,
+    preferred_ids: set[str] | None = None,
+    warnings: list[str] | None = None,
+) -> set[str]:
+    """将 IoStore 非资产伴生单元安全挂载到已有容器分包（is_container=True）中。
+
+    绝不创建无 ``.utoc`` 的纯伴生 ``.pak``，以满足 UE 5.7
+    ``FPakPlatformFile::bMountFailOnMissingUtoc = true`` 的挂载要求。
+    """
+    warnings = warnings if warnings is not None else []
+    touched: set[str] = set()
+    if not companion_units:
+        return touched
+    containers = [entry for entry in entries if entry.is_container]
+    if not containers:
+        return touched
+    pref_set = set(preferred_ids or ())
+    for _, unit_files, _ in companion_units:
+        unit_size = sum(source.size for source in unit_files)
+        if any(source.size > FAT32_MAX_SIZE for source in unit_files) or unit_size > FAT32_MAX_SIZE:
+            raise PackError("资产包单元超过 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in unit_files])
+        if unit_size > limit and split_size_mb > 0:
+            warnings.append(f"单元 {unit_files[0].rel} 超过分包上限，挂入现有容器分包")
+        preferred = [entry for entry in containers if entry.id in pref_set]
+        others = [entry for entry in containers if entry.id not in pref_set]
+        target: PakEntry | None = None
+        if split_size_mb == 0:
+            pool = preferred or others
+            target = next((entry for entry in pool if entry.total_size + unit_size <= FAT32_MAX_SIZE), None)
+        else:
+            for pool in (preferred, others):
+                fitting = [entry for entry in pool if entry.total_size + unit_size <= limit and entry.total_size + unit_size <= FAT32_MAX_SIZE]
+                if fitting:
+                    # 按剩余空间降序、同余量按 id 升序保证确定性
+                    target = min(fitting, key=lambda entry: (-(limit - entry.total_size), entry.id.lower()))
+                    break
+        if target is None:
+            for pool in (preferred, containers):
+                valid = [entry for entry in pool if entry.total_size + unit_size <= FAT32_MAX_SIZE]
+                if valid:
+                    target = min(valid, key=lambda entry: (entry.total_size, entry.id.lower()))
+                    break
+        if target is None:
+            raise PackError("IoStore 伴生文件超过容器分包 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in unit_files])
+        target.files.update({source.rel: _record(source) for source in unit_files})
+        touched.add(target.id)
+    return touched
+
+
 def _full(project: str, current: dict[str, SourceFile], config: PackConfig, warnings: list[str], global_artifacts: list[str] | None = None) -> tuple[PakManifest, dict[str, list[str]], set[str]]:
     units = _units(current.values(), config.pack_mode, warnings)
     container_units = [unit for unit in units if unit[2]]
     companion_units = [unit for unit in units if not unit[2]]
     entries, responses = _pack_units(project, container_units if config.pack_mode == "io" else units, config, warnings=warnings)
-    siblings: dict[str, list[str]] = {}
     if config.pack_mode == "io" and companion_units:
-        companion_files = [source for _, files, _ in companion_units for source in files]
         if entries:
-            first = entries[0]
-            first.files.update({source.rel: _record(source) for source in companion_files})
-            siblings[first.id] = sorted(source.rel for source in companion_files)
+            _attach_companions_to_containers(
+                entries,
+                companion_units,
+                _limit(config),
+                config.split_size_mb,
+                warnings=warnings,
+            )
         else:
             entries, responses = _pack_units(project, companion_units, config, warnings=warnings)
-            siblings = {entry.id: sorted(entry.files) for entry in entries} if config.pack_mode == "io" else {}
     if config.pack_mode == "io" and global_artifacts is None and any(entry.is_container for entry in entries):
         global_artifacts = [f"{project}/Content/Paks/global.utoc", f"{project}/Content/Paks/global.ucas"]
     manifest = PakManifest(mode=config.pack_mode, split_size_mb=config.split_size_mb, paks=entries, global_artifacts=list(global_artifacts or []), io_response_version=IO_RESPONSE_VERSION, io_compression_format=config.io_compression_format, pack_strategy="full", next_patch_seq=1)
@@ -254,21 +322,65 @@ def _patch(project: str, current: dict[str, SourceFile], previous: PakManifest, 
     companion_units = [unit for unit in units if not unit[2]]
     patch_ids = list(range(next_seq, next_seq + max(1, len(units))))
     new_entries, responses = _pack_units(project, container_units if config.pack_mode == "io" else units, config, role="patch", patch_seq=next_seq, patch_ids=patch_ids, warnings=warnings)
+    has_io_store = config.pack_mode == "io" and (
+        bool(previous.global_artifacts) or any(entry.is_container for entry in previous.paks)
+    )
     if config.pack_mode == "io" and companion_units:
-        companion_files = [source for _, files, _ in companion_units for source in files]
         if new_entries:
-            new_entries[0].files.update({source.rel: _record(source) for source in companion_files})
+            _attach_companions_to_containers(
+                new_entries,
+                companion_units,
+                _limit(config),
+                config.split_size_mb,
+                warnings=warnings,
+            )
+        elif has_io_store:
+            anchor_files = _pick_smallest_container_unit(current)
+            if anchor_files:
+                seq = next_seq
+                entry, response = _entry(
+                    project,
+                    0,
+                    anchor_files,
+                    config.pack_mode,
+                    "patch",
+                    seq,
+                    forced_id=f"{project}-Windows_Patch_{seq}_P",
+                    created_at=now_utc(),
+                )
+                new_entries = [entry]
+                responses = {entry.id: response}
+                _attach_companions_to_containers(
+                    new_entries,
+                    companion_units,
+                    _limit(config),
+                    config.split_size_mb,
+                    warnings=warnings,
+                )
+                warnings.append(
+                    f"IoStore 补丁仅含非资产变更，已自动附带最小容器资产 {anchor_files[0].rel} 以生成 .utoc 兼容 UE 挂载"
+                )
+            else:
+                companion_files = [source for _, files, _ in companion_units for source in files]
+                seq = next_seq
+                entry, response = _entry(project, 0, companion_files, config.pack_mode, "patch", seq, forced_id=f"{project}-Windows_Patch_{seq}_P", created_at=now_utc())
+                new_entries = [entry]
+                responses = {entry.id: response}
         else:
+            companion_files = [source for _, files, _ in companion_units for source in files]
             seq = next_seq
             entry, response = _entry(project, 0, companion_files, config.pack_mode, "patch", seq, forced_id=f"{project}-Windows_Patch_{seq}_P", created_at=now_utc())
             new_entries = [entry]
             responses = {entry.id: response}
+    merged_global = list(previous.global_artifacts)
+    if config.pack_mode == "io" and not merged_global and any(entry.is_container for entry in new_entries):
+        merged_global = [f"{project}/Content/Paks/global.utoc", f"{project}/Content/Paks/global.ucas"]
     merged = PakManifest(
         schema=previous.schema,
         mode=previous.mode,
         split_size_mb=previous.split_size_mb,
         paks=[PakEntry(e.id, list(e.artifacts), dict(e.files), e.role, e.patch_seq, e.created_at) for e in previous.paks] + new_entries,
-        global_artifacts=list(previous.global_artifacts),
+        global_artifacts=merged_global,
         io_response_version=previous.io_response_version,
         io_compression_format=previous.io_compression_format or config.io_compression_format,
         pack_strategy="patch",
@@ -303,24 +415,32 @@ def _compact(project: str, current: dict[str, SourceFile], previous: PakManifest
         if key in unit_owner and rel not in owner:
             affected_ids.add(unit_owner[key])
 
+    has_io_containers = config.pack_mode == "io" and (
+        bool(previous.global_artifacts)
+        or any(entry.is_container for entry in previous.paks)
+        or any(_asset_unit_key(rel) is not None for rel in current)
+    )
+    if has_io_containers:
+        # 自动修复历史清单中残留的缺 .utoc 纯 .pak 分包（如受 BUG-009 影响的旧 Release）
+        for entry in base_entries:
+            if not entry.is_container:
+                affected_ids.add(entry.id)
+
     limit = _limit(config)
     rebuilt: set[str] = set()
     base_result: list[PakEntry] = []
     assigned: set[str] = set()
+    deferred_companions: list[tuple[str, list[SourceFile], bool]] = []
     next_number = max(
         (int(entry.id.rsplit("Part", 1)[1]) for entry in base_entries if "-Windows_Part" in entry.id and entry.id.rsplit("Part", 1)[1].isdigit()),
         default=-1,
     ) + 1
 
-    def append_rebuilt(old_entry: PakEntry, files: list[SourceFile]) -> None:
-        nonlocal next_number
-        units = _units(files, config.pack_mode, warnings)
-        if not units:
-            return
+    def _chunk_units(unit_list: list[tuple[str, list[SourceFile], bool]]) -> list[list[SourceFile]]:
         chunks: list[list[SourceFile]] = []
         chunk: list[SourceFile] = []
         chunk_size = 0
-        for _, unit_files, _ in units:
+        for _, unit_files, _ in unit_list:
             unit_size = sum(source.size for source in unit_files)
             if any(source.size > FAT32_MAX_SIZE for source in unit_files) or unit_size > FAT32_MAX_SIZE:
                 raise PackError("资产包单元超过 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in unit_files])
@@ -334,6 +454,52 @@ def _compact(project: str, current: dict[str, SourceFile], previous: PakManifest
             chunk_size += unit_size
         if chunk:
             chunks.append(chunk)
+        return chunks
+
+    def append_rebuilt(old_entry: PakEntry, files: list[SourceFile]) -> None:
+        nonlocal next_number
+        units = _units(files, config.pack_mode, warnings)
+        if not units:
+            return
+        if has_io_containers:
+            container_units = [unit for unit in units if unit[2]]
+            companion_units = [unit for unit in units if not unit[2]]
+            if not container_units:
+                # 原包不含任何容器资产（如旧裸 .pak 或容器资产已删空），将伴生文件转入待分配池
+                deferred_companions.extend(companion_units)
+                return
+            chunks = _chunk_units(container_units)
+            rebuilt_entries: list[PakEntry] = []
+            for index, chunk_files in enumerate(chunks):
+                if index == 0:
+                    entry, _ = _entry(project, 0, chunk_files, config.pack_mode, "base", 0, forced_id=old_entry.id, created_at=now_utc())
+                else:
+                    entry, _ = _entry(project, next_number, chunk_files, config.pack_mode, "base", 0, created_at=now_utc())
+                    next_number += 1
+                base_result.append(entry)
+                rebuilt_entries.append(entry)
+                rebuilt.add(entry.id)
+                assigned.update(source.rel for source in chunk_files)
+            for unit in companion_units:
+                unit_files = unit[1]
+                unit_size = sum(source.size for source in unit_files)
+                if any(source.size > FAT32_MAX_SIZE for source in unit_files) or unit_size > FAT32_MAX_SIZE:
+                    raise PackError("资产包单元超过 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in unit_files])
+                fitting = [
+                    entry
+                    for entry in rebuilt_entries
+                    if (config.split_size_mb == 0 or entry.total_size + unit_size <= limit)
+                    and entry.total_size + unit_size <= FAT32_MAX_SIZE
+                ]
+                if fitting:
+                    target = min(fitting, key=lambda entry: (-(limit - entry.total_size), entry.id.lower()))
+                    target.files.update({source.rel: _record(source) for source in unit_files})
+                    assigned.update(source.rel for source in unit_files)
+                else:
+                    deferred_companions.append(unit)
+            return
+
+        chunks = _chunk_units(units)
         for index, chunk_files in enumerate(chunks):
             if index == 0:
                 entry, _ = _entry(project, 0, chunk_files, config.pack_mode, "base", 0, forced_id=old_entry.id, created_at=now_utc())
@@ -354,29 +520,79 @@ def _compact(project: str, current: dict[str, SourceFile], previous: PakManifest
         rels.update(rel for rel in current if unit_owner.get(_asset_unit_key(rel)) == old_entry.id and _asset_unit_key(rel) is not None)
         append_rebuilt(old_entry, [current[rel] for rel in sorted(rels) if rel in current])
 
-    new_rels = [rel for rel in current if rel not in assigned]
+    deferred_rels = {source.rel for _, unit_files, _ in deferred_companions for source in unit_files}
+    new_rels = [rel for rel in current if rel not in assigned and rel not in deferred_rels]
     units = _units((current[rel] for rel in new_rels), config.pack_mode, warnings)
-    for _, files, _ in units:
-        unit_size = sum(source.size for source in files)
-        if any(source.size > FAT32_MAX_SIZE for source in files) or unit_size > FAT32_MAX_SIZE:
-            raise PackError("资产包单元超过 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in files])
-        if unit_size > limit and config.split_size_mb > 0:
-            warnings.append(f"单元 {files[0].rel} 超过分包上限，单独成包")
-        asset_unit = any(_asset_unit_key(source.rel) is not None for source in files)
-        candidates = sorted((entry for entry in base_result if entry.id in rebuilt), key=lambda entry: limit - entry.total_size, reverse=True)
-        candidates += sorted((entry for entry in base_result if entry.id not in rebuilt), key=lambda entry: limit - entry.total_size, reverse=True)
-        target = next((entry for entry in candidates if (not asset_unit or entry.is_container or config.pack_mode == "pak") and (config.split_size_mb == 0 or entry.total_size + unit_size <= limit)), None)
-        if target is None:
-            target, _ = _entry(project, next_number, files, config.pack_mode, "base", 0, created_at=now_utc())
-            next_number += 1
-            base_result.append(target)
-        else:
-            target.files.update({source.rel: _record(source) for source in files})
-        rebuilt.add(target.id)
-        assigned.update(source.rel for source in files)
+    if has_io_containers:
+        new_container_units = [unit for unit in units if unit[2]]
+        new_companion_units = [unit for unit in units if not unit[2]]
+        for _, files, _ in new_container_units:
+            unit_size = sum(source.size for source in files)
+            if any(source.size > FAT32_MAX_SIZE for source in files) or unit_size > FAT32_MAX_SIZE:
+                raise PackError("资产包单元超过 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in files])
+            if unit_size > limit and config.split_size_mb > 0:
+                warnings.append(f"单元 {files[0].rel} 超过分包上限，单独成包")
+            candidates = sorted((entry for entry in base_result if entry.id in rebuilt and entry.is_container), key=lambda entry: limit - entry.total_size, reverse=True)
+            candidates += sorted((entry for entry in base_result if entry.id not in rebuilt and entry.is_container), key=lambda entry: limit - entry.total_size, reverse=True)
+            target = next((entry for entry in candidates if (config.split_size_mb == 0 or entry.total_size + unit_size <= limit) and entry.total_size + unit_size <= FAT32_MAX_SIZE), None)
+            if target is None:
+                target, _ = _entry(project, next_number, files, config.pack_mode, "base", 0, created_at=now_utc())
+                next_number += 1
+                base_result.append(target)
+            else:
+                target.files.update({source.rel: _record(source) for source in files})
+            rebuilt.add(target.id)
+            assigned.update(source.rel for source in files)
+
+        all_companions = sorted(deferred_companions + new_companion_units, key=lambda item: item[0].lower())
+        if all_companions:
+            if any(entry.is_container for entry in base_result):
+                touched = _attach_companions_to_containers(
+                    base_result,
+                    all_companions,
+                    limit,
+                    config.split_size_mb,
+                    preferred_ids=rebuilt,
+                    warnings=warnings,
+                )
+                rebuilt.update(touched)
+                assigned.update(source.rel for _, unit_files, _ in all_companions for source in unit_files)
+            else:
+                # 极端边界：本次 compact 删除了全部容器资产，项目已无任何 IoStore 容器
+                packed_entries, _ = _pack_units(project, all_companions, config, role="base", start_number=next_number, warnings=warnings)
+                for entry in packed_entries:
+                    base_result.append(entry)
+                    rebuilt.add(entry.id)
+                    assigned.update(entry.files)
+    else:
+        for _, files, _ in units:
+            unit_size = sum(source.size for source in files)
+            if any(source.size > FAT32_MAX_SIZE for source in files) or unit_size > FAT32_MAX_SIZE:
+                raise PackError("资产包单元超过 FAT32 4GB 上限", "ERR_FILE_TOO_LARGE", [source.rel for source in files])
+            if unit_size > limit and config.split_size_mb > 0:
+                warnings.append(f"单元 {files[0].rel} 超过分包上限，单独成包")
+            asset_unit = any(_asset_unit_key(source.rel) is not None for source in files)
+            candidates = sorted((entry for entry in base_result if entry.id in rebuilt), key=lambda entry: limit - entry.total_size, reverse=True)
+            candidates += sorted((entry for entry in base_result if entry.id not in rebuilt), key=lambda entry: limit - entry.total_size, reverse=True)
+            target = next((entry for entry in candidates if (not asset_unit or entry.is_container or config.pack_mode == "pak") and (config.split_size_mb == 0 or entry.total_size + unit_size <= limit)), None)
+            if target is None:
+                target, _ = _entry(project, next_number, files, config.pack_mode, "base", 0, created_at=now_utc())
+                next_number += 1
+                base_result.append(target)
+            else:
+                target.files.update({source.rel: _record(source) for source in files})
+            rebuilt.add(target.id)
+            assigned.update(source.rel for source in files)
 
     base_result.sort(key=lambda entry: entry.id.lower())
-    merged = PakManifest(mode=config.pack_mode, split_size_mb=config.split_size_mb, paks=base_result, global_artifacts=list(previous.global_artifacts), io_response_version=IO_RESPONSE_VERSION, io_compression_format=config.io_compression_format, pack_strategy="compact", next_patch_seq=1, deleted_files=[])
+    merged_global = list(previous.global_artifacts)
+    if config.pack_mode == "io":
+        if any(entry.is_container for entry in base_result):
+            if not merged_global:
+                merged_global = [f"{project}/Content/Paks/global.utoc", f"{project}/Content/Paks/global.ucas"]
+        else:
+            merged_global = []
+    merged = PakManifest(mode=config.pack_mode, split_size_mb=config.split_size_mb, paks=base_result, global_artifacts=merged_global, io_response_version=IO_RESPONSE_VERSION, io_compression_format=config.io_compression_format, pack_strategy="compact", next_patch_seq=1, deleted_files=[])
     merged.compute_bloat_stats(patch_count_threshold=config.bloat_warn_patch_count, shadowed_bytes_threshold=config.bloat_warn_shadowed_bytes, ratio_threshold=config.bloat_warn_ratio)
     return PackPlan(merged, rebuilt, _manifest_responses(merged, rebuilt), _manifest_siblings(merged, rebuilt), _physical_deletions(previous, merged), added, modified, deleted, "compact", None, [], warnings, False)
 

@@ -24,7 +24,12 @@ from .cook_index import (
     save_index,
     stat_extras,
 )
-from .guards import check_required_global_artifacts, check_uproject_plugin_consistency, verify_effective_records
+from .guards import (
+    check_io_container_integrity,
+    check_required_global_artifacts,
+    check_uproject_plugin_consistency,
+    verify_effective_records,
+)
 from .manifest import PakManifest
 from .planner import plan_pack
 from .stage_sync import SourceFile, collect_source_files, merge_ufs_manifest_entries, parse_manifest, sync_stage
@@ -568,6 +573,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         if previous is not None and not plan.manifest.artifact_hashes:
             plan.manifest.artifact_hashes = dict(previous.artifact_hashes)
         check_required_global_artifacts(cooked_dir, sources, plan.manifest)
+        check_io_container_integrity(plan.manifest)
         verify_effective_records(plan.manifest, sources)
         previous_version = previous.version if previous else None
         version = compute_version(previous_version, strategy=request.strategy,
@@ -782,6 +788,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         manifest.bloat_stats["physical_pak_bytes"] = _physical_bytes(manifest, temp_root, release_dir)
         manifest_bytes = _manifest_bytes(manifest)
         (temp_root / "PakManifest.json").write_bytes(manifest_bytes)
+        check_io_container_integrity(manifest)
         verify_effective_records(manifest, sources)
         _emit(emit, {"event": "phase", "phase": "commit_release", "message": "正在提交 Release"})
         _check_cancel(cancel_event)

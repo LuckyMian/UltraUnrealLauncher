@@ -1,7 +1,7 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.3`
+- **当前版本**：`1.4`
 - **最近更新**：`2026-12-07`
 
 ## 功能简介
@@ -9,6 +9,11 @@
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.4（2026-12-07）
+- **修复 IoStore 模式 `COMPACT`/`PATCH` 产出无 `.utoc` 纯 `.pak` 导致 UE 5.7 启动报 `Failed to open descriptor file`（`BUG-009`）**：
+  - `packer/planner.py`：新增 `_attach_companions_to_containers()` 与 `_pick_smallest_container_unit()`，在 `mode == "io"` 且启用 IoStore 时禁止生成缺少 `.utoc` 的纯伴生 `.pak`；`_full()` 与 `_compact()` 将非资产伴生文件均衡挂入带 `.utoc/.ucas` 的容器分包，`_compact()` 额外支持自动吸收并修复历史清单中已残留的无 `.utoc` 裸 `.pak`；`_patch()` 在仅修改非资产文件时自动附带最小容器资产单元作为锚点，确保生成完整 `.pak/.utoc/.ucas` 三件套并兼容 UE 5.7 `bMountFailOnMissingUtoc = true` 挂载规则。
+  - `packer/guards.py` & `packer/pipeline.py`：新增 `check_io_container_integrity()` 打包门禁（错误码 `ERR_IO_MISSING_UTOC`），在规划与提交阶段拦截 IoStore 模式下任何缺少 `.utoc` 的 `.pak` 分包产物。
 
 ### v1.3（2026-12-07）
 - **上调 `Saved/Cooked` 容量告警阈值至 100 GiB**：`packer/cooker.py` 中的 `DEFAULT_COOKED_BLOAT_WARN_BYTES` 由 `50 GiB` 调整为 `100 GiB`，减少大型虚幻工程打包时的频繁容量告警。
