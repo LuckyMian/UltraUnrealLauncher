@@ -1,8 +1,14 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **UUL 启动后主线程卡顿（5–8 秒）性能优化**，`oss_publisher` 已按规范升级至 `v1.5` 并更新 `README.md`，105 项 OSS 单测（含新增 `tests/test_oss_startup_performance.py`）、插件版本一致性测试、AutoPack 测试与 GUI 冒烟测试全部通过，真实近 5 万文件工程实测启动后主线程阻塞由 3.86s（冷盘 5–8s）降至无卡顿（< 0.3s），当前跨主机占用已释放。
-> （注：本地工作区中 `plugins/auto_pack/page.py` 已同步接入 `inspect_preset_summary` 优先调用；由于工作区同时存在未提交的 `auto_pack` 前置磁盘检查开发改动，本次仅提交推送 `oss_publisher` 及文档，待 `auto_pack` 功能完结后一并提交。）
+> **致另一台开发主机 / 协作者（当前占用中）**：
+> - **当前正在处理**：将 `build_editor.log` / `cook.log` / `stage.log` 默认落盘目录从 UE 工程仓库根目录迁移至 UUL 自身日志目录（`logs/oss_publisher/<task_id>/` 或 UUL 侧回退日志目录），避免污染 UE 工程 SVN/Git 仓库；同时修复根目录 `ue_svn_ignore_v1.1.bat` 白名单目录清理盲区。
+> - **预计改动文件范围**：
+>   - `plugins/oss_publisher/worker.py`
+>   - `plugins/oss_publisher/packer/cooker.py`（检查并兜底默认日志路径，确保不写入 UE 工程仓库）
+>   - `plugins/oss_publisher/README.md` 与 `plugins/oss_publisher/__init__.py`（版本号 `1.5` → `1.6`）
+>   - `ue_svn_ignore_v1.1.bat`（同步保护白名单并清理白名单祖先目录下已版本化的非白名单兄弟目录/文件）
+>   - `tests/`（补充日志落盘与忽略脚本相关单元测试）
+> - **当前阶段**：代码改造与测试验证进行中，完成后将同步释放占用并推送。
 
 ---
 
