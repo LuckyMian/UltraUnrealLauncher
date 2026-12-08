@@ -1,23 +1,38 @@
 """AutoPack 插件发现、降级、流程图并行分支与编排器契约测试。"""
 from __future__ import annotations
 
+from collections import namedtuple
+import json
 from pathlib import Path
+import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from launcher.plugin_api import PluginContext
 from launcher.plugin_manager import PluginManager
+from plugins.auto_pack.config_store import AutoPackConfigStore, export_config_file, import_config_file
 from plugins.auto_pack.decision import decide_pre_publish, decide_publish
 from plugins.auto_pack.flowchart_widget import FlowchartWidget
-from plugins.auto_pack.models import NodeStatus, PackMode, PipelineConfig, PipelineContext, StepId
+from plugins.auto_pack.models import (
+    DEFAULT_MIN_FREE_DISK_GB,
+    NodeStatus,
+    PackMode,
+    PipelineConfig,
+    PipelineContext,
+    StepId,
+    default_enabled_steps,
+)
 from plugins.auto_pack.orchestrator import _PipelineTask
 from plugins.auto_pack.page import AutoPackPage
+from plugins.auto_pack.pre_check import BYTES_PER_GB
 
 ROOT = Path(__file__).resolve().parents[1]
 app = QApplication.instance() or QApplication([])
+_DiskUsage = namedtuple("_DiskUsage", ("total", "used", "free"))
 
 
 class _Context(PluginContext):
@@ -84,16 +99,20 @@ class AutoPackPluginTests(unittest.TestCase):
         self.assertEqual(header.sectionResizeMode(0), header.ResizeMode.Interactive)
         self.assertFalse(header.stretchLastSection())
 
-    def test_flowchart_has_ten_nodes_with_parallel_publish_tail(self):
+    def test_flowchart_has_eleven_nodes_with_pre_check_and_parallel_publish_tail(self):
         widget = FlowchartWidget()
         self.addCleanup(widget.deleteLater)
-        self.assertEqual(len(widget._nodes), 10)
+        self.assertEqual(len(widget._nodes), 11)
+        self.assertIn("0.", widget._nodes[StepId.PRE_CHECK].text())
+        self.assertIn("前置检查", widget._nodes[StepId.PRE_CHECK].text())
+        widget.set_node_status(StepId.PRE_CHECK, NodeStatus.SUCCESS, "空间充足")
         widget.set_node_status(StepId.PRE_PUBLISH, NodeStatus.SKIPPED, "暂未开发")
         widget.set_node_status(StepId.PUBLISH, NodeStatus.SUCCESS, "发布完成")
+        self.assertEqual(widget.status(StepId.PRE_CHECK), NodeStatus.SUCCESS)
         self.assertEqual(widget.status(StepId.PRE_PUBLISH), NodeStatus.SKIPPED)
         self.assertEqual(widget.status(StepId.PUBLISH), NodeStatus.SUCCESS)
-        self.assertIn("8a.", widget._nodes[StepId.PRE_PUBLISH].text())
-        self.assertIn("8b.", widget._nodes[StepId.PUBLISH].text())
+        self.assertIn("9a.", widget._nodes[StepId.PRE_PUBLISH].text())
+        self.assertIn("9b.", widget._nodes[StepId.PUBLISH].text())
 
     def test_parallel_publish_decisions(self):
         pre = decide_pre_publish("publish")
@@ -103,7 +122,17 @@ class AutoPackPluginTests(unittest.TestCase):
         self.assertTrue(pub.ok)
         self.assertEqual(pub.action, "publish")
 
-    def _run_pipeline_with_mocks(self, pack_mode: PackMode, *, diagnostic: bool = False, publish_result: dict | None = None):
+    def _run_pipeline_with_mocks(
+        self,
+        pack_mode: PackMode,
+        *,
+        diagnostic: bool = False,
+        publish_result: dict | None = None,
+        free_disk_gb: int = 500,
+        min_free_disk_gb: int = DEFAULT_MIN_FREE_DISK_GB,
+        enabled_steps: dict[StepId, bool] | None = None,
+        preset_overrides: dict | None = None,
+    ):
         calls: list[tuple[str, dict]] = []
         worker_results = {
             "build_editor": {"ok": True},
@@ -111,7 +140,7 @@ class AutoPackPluginTests(unittest.TestCase):
             "cook": {"ok": True},
             "pack_dry_run": {"ok": True, "added_count": 1, "modified_count": 0, "deleted_count": 0, "version": "1.01"},
             "pack": {"ok": True, "version": "1.01"},
-            "publish": publish_result or {"ok": True, "version": "1.01", "targets": {"local": {"version": "1.01"}}},
+            "publish": publish_result or {"ok": True, "version": "1.01", "targets": ["local"]},
         }
         oss_service = {
             "inspect_project_state": lambda _preset: {
@@ -155,16 +184,132 @@ class AutoPackPluginTests(unittest.TestCase):
                 "engine.toolchains": toolchain_service,
             },
         )
-        preset = {"project_root": "F:/MockProj", "engine_dir": "C:/UE_5.7", "pack_mode": "io", "split_pak_size_mb": 256}
+        preset = {
+            "project_root": "F:/MockProj",
+            "engine_dir": "C:/UE_5.7",
+            "pack_mode": "io",
+            "split_pak_size_mb": 256,
+            **(preset_overrides or {}),
+        }
         pipeline = PipelineContext(
-            config=PipelineConfig(preset_id="p1", pack_mode=pack_mode, auto_continue_after_preview=True),
+            config=PipelineConfig(
+                preset_id="p1",
+                pack_mode=pack_mode,
+                auto_continue_after_preview=True,
+                min_free_disk_gb=min_free_disk_gb,
+                enabled_steps=enabled_steps if enabled_steps is not None else default_enabled_steps(),
+            ),
             preset=preset,
         )
         completed_payloads: list[dict] = []
         task = _PipelineTask(ctx, pipeline, diagnostic=diagnostic, cancel_event=threading.Event())
         task.completed.connect(completed_payloads.append)
-        task.run()
+        usage = _DiskUsage(max(free_disk_gb + 100, 1000) * BYTES_PER_GB, 100 * BYTES_PER_GB, free_disk_gb * BYTES_PER_GB)
+        with mock.patch("plugins.auto_pack.pre_check.shutil.disk_usage", return_value=usage):
+            task.run()
         return calls, pipeline, completed_payloads[-1]
+
+    def test_orchestrator_pre_check_blocks_when_disk_space_insufficient(self):
+        calls, pipeline, result = self._run_pipeline_with_mocks(PackMode.LOCAL, free_disk_gb=120, min_free_disk_gb=200)
+        self.assertEqual(calls, [])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], NodeStatus.FAILED.value)
+        self.assertEqual(result["interrupted_step"], int(StepId.PRE_CHECK))
+        self.assertEqual(result["interrupted_step_label"], "0. 前置检查")
+        self.assertEqual(pipeline.step_states[StepId.PRE_CHECK].status, NodeStatus.FAILED)
+        self.assertEqual(pipeline.step_states[StepId.EXTERNAL_SYNC].status, NodeStatus.PENDING)
+        self.assertIn("200 GB", result["message"])
+
+    def test_orchestrator_pre_check_respects_custom_disk_threshold(self):
+        calls, pipeline, result = self._run_pipeline_with_mocks(PackMode.LOCAL, free_disk_gb=120, min_free_disk_gb=100)
+        self.assertTrue(result["ok"])
+        self.assertEqual(pipeline.step_states[StepId.PRE_CHECK].status, NodeStatus.SUCCESS)
+        self.assertIn("pack", [op for op, _ in calls])
+
+    def test_orchestrator_diagnostic_also_fails_on_insufficient_disk_space(self):
+        calls, pipeline, result = self._run_pipeline_with_mocks(PackMode.PUBLISH, diagnostic=True, free_disk_gb=50, min_free_disk_gb=200)
+        self.assertEqual(calls, [])
+        self.assertFalse(result["ok"])
+        self.assertEqual(pipeline.step_states[StepId.PRE_CHECK].status, NodeStatus.FAILED)
+
+    def test_page_disk_threshold_setting_persists_and_all_interrupts_show_popup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "auto_pack.json"
+            page = AutoPackPage(_Context(ROOT), storage=storage)
+            self.addCleanup(page.shutdown)
+            self.assertEqual(page.min_disk_spin.value(), 200)
+            self.assertTrue(all(page.flowchart.enabled_steps().values()))
+
+            # 显式保存：未点保存前仅本次生效，点击保存后写入本地配置
+            page.config_name_edit.setText("日常发包配置")
+            page.min_disk_spin.setValue(350)
+            page.flowchart.set_step_enabled(StepId.COOK, False)
+            self.assertEqual(page._config().min_free_disk_gb, 350)
+            self.assertFalse(page._config().is_step_enabled(StepId.COOK))
+            page.save_config()
+
+            reloaded = AutoPackPage(_Context(ROOT), storage=storage)
+            self.addCleanup(reloaded.shutdown)
+            self.assertEqual(reloaded.min_disk_spin.value(), 350)
+            self.assertEqual(reloaded.config_name_edit.text(), "日常发包配置")
+            self.assertFalse(reloaded.flowchart.is_step_enabled(StepId.COOK))
+            self.assertTrue(reloaded.flowchart.is_step_enabled(StepId.PACK))
+
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.critical") as mock_critical,
+                mock.patch("plugins.auto_pack.page.QMessageBox.warning") as mock_warning,
+            ):
+                # 1. 前置检查硬盘空间不足（FAILED） -> 弹出错误提示框
+                page._completed({
+                    "ok": False,
+                    "status": NodeStatus.FAILED.value,
+                    "message": "硬盘剩余空间不足：磁盘 F:\\ 剩余 120.00 GB，低于最低要求 200 GB",
+                    "interrupted_step": int(StepId.PRE_CHECK),
+                    "interrupted_step_label": "0. 前置检查",
+                })
+                mock_critical.assert_called_once()
+                self.assertIn("0. 前置检查", mock_critical.call_args.args[2])
+                self.assertIn("200 GB", mock_critical.call_args.args[2])
+
+                # 2. 其他步骤失败（如打包/编译失败，FAILED） -> 弹出错误提示框
+                page._completed({
+                    "ok": False,
+                    "status": NodeStatus.FAILED.value,
+                    "message": "Editor 编译失败：UBT 退出码 6",
+                    "interrupted_step": int(StepId.EDITOR_BUILD),
+                    "interrupted_step_label": "4. 工程编译",
+                })
+                self.assertEqual(mock_critical.call_count, 2)
+                self.assertIn("4. 工程编译", mock_critical.call_args.args[2])
+
+                # 3. 暂停类中断（SVN 冲突/无变更/用户取消，PAUSED） -> 弹出警告提示框
+                page._completed({
+                    "ok": False,
+                    "status": NodeStatus.PAUSED.value,
+                    "message": "SVN 存在 2 个冲突文件，请处理后继续",
+                    "interrupted_step": int(StepId.PROJECT_SYNC),
+                    "interrupted_step_label": "3. 项目同步 / 初始化",
+                })
+                mock_warning.assert_called_once()
+                self.assertIn("3. 项目同步 / 初始化", mock_warning.call_args.args[2])
+
+                # 4. 正常完成不弹窗
+                page._completed({
+                    "ok": True,
+                    "status": NodeStatus.SUCCESS.value,
+                    "message": "本地打包完成（版本 1.01）",
+                })
+                self.assertEqual(mock_critical.call_count, 2)
+                self.assertEqual(mock_warning.call_count, 1)
+
+                # 5. 页面关闭中不再弹窗阻塞退出
+                page._shutting_down = True
+                page._completed({
+                    "ok": False,
+                    "status": NodeStatus.PAUSED.value,
+                    "message": "任务已取消",
+                })
+                self.assertEqual(mock_warning.call_count, 1)
 
     def test_orchestrator_forces_build_and_executes_parallel_publish(self):
         calls, pipeline, result = self._run_pipeline_with_mocks(PackMode.PUBLISH)
@@ -204,6 +349,246 @@ class AutoPackPluginTests(unittest.TestCase):
         calls, _pipeline, result = self._run_pipeline_with_mocks(PackMode.PUBLISH, diagnostic=True)
         self.assertEqual(calls, [])
         self.assertTrue(result["ok"])
+
+    def test_preset_summary_prefers_lightweight_service_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as temp:
+            preset = {"id": "p1", "preset_name": "Demo", "project_root": "E:/Demo"}
+            summary_calls = 0
+
+            def fake_summary(_preset):
+                nonlocal summary_calls
+                summary_calls += 1
+                return {"svn_url": "svn://demo", "engine_association": "5.7", "manifest": {"version": "2.10"}}
+
+            ctx = _Context(
+                ROOT,
+                {
+                    "oss.publisher": {
+                        "list_presets": lambda: [preset],
+                        "get_last_preset_id": lambda: "p1",
+                        "inspect_preset_summary": fake_summary,
+                        "inspect_project_state": lambda _p: self.fail("摘要展示不应回退到重型 inspect_project_state"),
+                    }
+                },
+            )
+            page = AutoPackPage(ctx, storage=Path(temp) / "autopack.json")
+            try:
+                self.assertGreaterEqual(summary_calls, 1)
+                self.assertIn("2.10", page.preset_summary.text())
+                self.assertIn("5.7", page.preset_summary.text())
+            finally:
+                page.shutdown()
+
+            ctx_legacy = _Context(
+                ROOT,
+                {
+                    "oss.publisher": {
+                        "list_presets": lambda: [preset],
+                        "get_last_preset_id": lambda: "p1",
+                        "inspect_project_state": lambda _p: {"engine_association": "5.6", "manifest": {"version": "1.02"}},
+                    }
+                },
+            )
+            page2 = AutoPackPage(ctx_legacy, storage=Path(temp) / "autopack2.json")
+            try:
+                self.assertIn("1.02", page2.preset_summary.text())
+                self.assertIn("5.6", page2.preset_summary.text())
+            finally:
+                page2.shutdown()
+
+    def test_flowchart_checkboxes_default_checked_and_preserved_across_reset(self):
+        widget = FlowchartWidget()
+        self.addCleanup(widget.deleteLater)
+        self.assertTrue(all(widget.enabled_steps().values()))
+        widget.set_step_enabled(StepId.EDITOR_BUILD, False)
+        widget.set_step_enabled(StepId.PUBLISH, False)
+        self.assertFalse(widget.is_step_enabled(StepId.EDITOR_BUILD))
+        self.assertFalse(widget.is_step_enabled(StepId.PUBLISH))
+        widget.set_node_status(StepId.EDITOR_BUILD, NodeStatus.SKIPPED, "用户跳过")
+        widget.reset()
+        self.assertEqual(widget.status(StepId.EDITOR_BUILD), NodeStatus.PENDING)
+        self.assertFalse(widget.is_step_enabled(StepId.EDITOR_BUILD))
+        widget.set_all_steps_enabled(True)
+        self.assertTrue(all(widget.enabled_steps().values()))
+
+    def test_orchestrator_skips_unchecked_steps_and_handles_9b_oss_targets(self):
+        steps = default_enabled_steps()
+        for step in (StepId.PRE_CHECK, StepId.EDITOR_BUILD, StepId.RUNTIME_BUILD, StepId.COOK, StepId.PREVIEW):
+            steps[step] = False
+        calls, pipeline, result = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            free_disk_gb=10,
+            enabled_steps=steps,
+            preset_overrides={"enable_local_store": False, "enable_cloud_store": False, "pack_strategy": "patch"},
+        )
+        ops = [op for op, _ in calls]
+        self.assertEqual(ops, ["pack"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(pipeline.step_states[StepId.PRE_CHECK].status, NodeStatus.SKIPPED)
+        self.assertEqual(pipeline.step_states[StepId.EDITOR_BUILD].status, NodeStatus.SKIPPED)
+        self.assertEqual(pipeline.step_states[StepId.RUNTIME_BUILD].status, NodeStatus.SKIPPED)
+        self.assertEqual(pipeline.step_states[StepId.COOK].status, NodeStatus.SKIPPED)
+        self.assertEqual(pipeline.step_states[StepId.PREVIEW].status, NodeStatus.SKIPPED)
+        self.assertEqual(pipeline.step_states[StepId.PACK].status, NodeStatus.SUCCESS)
+        self.assertEqual(pipeline.step_states[StepId.PUBLISH].status, NodeStatus.SKIPPED)
+        self.assertIn("未勾选本地存储或云端存储", pipeline.step_states[StepId.PUBLISH].message)
+
+        only_publish = {step: False for step in StepId}
+        only_publish[StepId.PUBLISH] = True
+        calls2, pipeline2, result2 = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            enabled_steps=only_publish,
+            preset_overrides={"enable_local_store": False, "enable_cloud_store": True},
+            publish_result={"ok": True, "version": "1.00", "targets": ["cloud"]},
+        )
+        self.assertEqual([op for op, _ in calls2], ["publish"])
+        self.assertNotIn("version", calls2[0][1])
+        self.assertTrue(result2["ok"])
+        self.assertEqual(pipeline2.step_states[StepId.PACK].status, NodeStatus.SKIPPED)
+        self.assertEqual(pipeline2.step_states[StepId.PUBLISH].status, NodeStatus.SUCCESS)
+        self.assertIn("云端存储", result2["message"])
+
+    def test_config_store_crud_export_import_legacy_migration_and_corruption_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = Path(tmp) / "legacy.json"
+            legacy_path.write_text(
+                json.dumps(
+                    {
+                        "last_preset_id": "oss-1",
+                        "last_vcs_profile_id": "vcs-1",
+                        "pack_mode": "local",
+                        "auto_continue_after_preview": False,
+                        "min_free_disk_gb": 150,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            migrated_store = AutoPackConfigStore(legacy_path)
+            self.assertFalse(migrated_store.storage_error)
+            self.assertTrue(migrated_store.migrated_from_legacy)
+            self.assertEqual(len(migrated_store.configs), 1)
+            self.assertEqual(migrated_store.configs[0]["oss_preset_id"], "oss-1")
+            self.assertEqual(migrated_store.configs[0]["min_free_disk_gb"], 150)
+            self.assertFalse(migrated_store.configs[0]["auto_continue_after_preview"])
+            self.assertTrue(all(migrated_store.configs[0]["enabled_steps"].values()))
+
+            export_path = Path(tmp) / "demo.auto_pack.json"
+            cfg = dict(migrated_store.configs[0])
+            cfg["config_name"] = "测试导出方案"
+            cfg["oss_preset_name"] = "DemoProject"
+            cfg["enabled_steps"]["COOK"] = False
+            export_config_file(export_path, cfg)
+            imported = import_config_file(export_path)
+            self.assertNotIn("id", imported)
+            self.assertEqual(imported["config_name"], "测试导出方案")
+            self.assertEqual(imported["oss_preset_name"], "DemoProject")
+            self.assertFalse(imported["enabled_steps"]["COOK"])
+            self.assertTrue(imported["enabled_steps"]["PACK"])
+
+            broken_path = Path(tmp) / "broken.json"
+            broken_path.write_text("{not-valid-json", encoding="utf-8")
+            broken_store = AutoPackConfigStore(broken_path)
+            self.assertTrue(broken_store.storage_error)
+            with self.assertRaises(ValueError):
+                broken_store.save()
+            self.assertEqual(broken_path.read_text(encoding="utf-8"), "{not-valid-json")
+
+    def test_page_config_management_and_prestart_dependency_popup(self):
+        oss_service = {
+            "list_presets": lambda: [
+                {
+                    "id": "oss-local-id",
+                    "preset_name": "GameAlpha",
+                    "project_root": "F:/GameAlpha",
+                    "enable_local_store": True,
+                    "enable_cloud_store": False,
+                    "local_store_dir": "D:/LocalStore",
+                }
+            ],
+            "get_last_preset_id": lambda: "oss-local-id",
+            "inspect_preset_summary": lambda _p: {"project_root": "F:/GameAlpha", "manifest": {"version": "1.02"}},
+            "inspect_project_state": lambda _p: {
+                "project_root": "F:/GameAlpha",
+                "root_exists": True,
+                "dir_empty": False,
+                "has_uproject": True,
+                "editor": {"editor_targets": ["GameAlphaEditor"], "receipt_exists": True, "modules_valid": True},
+                "runtime": {"runtime_ready": True},
+                "cooked": {"target_exists": True},
+                "manifest_exists": True,
+                "manifest_valid": True,
+            },
+        }
+        vcs_service = {
+            "list_profiles": lambda: [{"id": "vcs-local-id", "name": "ArtRepos", "repos": []}],
+            "get_last_profile_id": lambda: "",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "auto_pack.json"
+            ctx = _Context(ROOT, {"oss.publisher": oss_service, "vcs.profiles": vcs_service})
+            page = AutoPackPage(ctx, storage=storage)
+            self.addCleanup(page.shutdown)
+
+            page.new_config()
+            page.config_name_edit.setText("仅发布方案")
+            page.flowchart.set_step_enabled(StepId.COOK, False)
+            page.save_config()
+            self.assertEqual(len(page.store.configs), 1)
+            self.assertEqual(page.config_combo.currentText(), "仅发布方案")
+
+            import_file = Path(tmp) / "other_machine.auto_pack.json"
+            export_config_file(
+                import_file,
+                {
+                    "config_name": "跨机方案",
+                    "oss_preset_id": "remote-oss-uuid",
+                    "oss_preset_name": "GameAlpha",
+                    "vcs_profile_id": "remote-vcs-uuid",
+                    "vcs_profile_name": "ArtRepos",
+                    "min_free_disk_gb": 120,
+                    "auto_continue_after_preview": False,
+                    "enabled_steps": {"PRE_CHECK": False, "PREVIEW": False},
+                },
+            )
+            with mock.patch("plugins.auto_pack.page.QFileDialog.getOpenFileName", return_value=(str(import_file), "JSON (*.json)")):
+                page.import_config()
+            self.assertEqual(page.config_name_edit.text(), "跨机方案")
+            self.assertEqual(page.preset_combo.currentData(), "oss-local-id")
+            self.assertEqual(page.profile_combo.currentData(), "vcs-local-id")
+            self.assertEqual(page.min_disk_spin.value(), 120)
+            self.assertFalse(page.flowchart.is_step_enabled(StepId.PRE_CHECK))
+            self.assertFalse(page.flowchart.is_step_enabled(StepId.PREVIEW))
+            self.assertTrue(page.flowchart.is_step_enabled(StepId.PACK))
+
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as mock_q,
+                mock.patch.object(page.orchestrator, "start") as mock_start,
+            ):
+                page.start_pipeline()
+                mock_q.assert_called_once()
+                mock_start.assert_not_called()
+
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as mock_q,
+                mock.patch.object(page.orchestrator, "start") as mock_start,
+            ):
+                page.start_pipeline()
+                mock_q.assert_called_once()
+                mock_start.assert_called_once()
+
+            page.flowchart.set_all_steps_enabled(False)
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.warning") as mock_warn,
+                mock.patch.object(page.orchestrator, "start") as mock_start,
+            ):
+                page.start_pipeline()
+                mock_warn.assert_called_once()
+                mock_start.assert_not_called()
+
+            page.config_combo.setCurrentIndex(1)
+            page.delete_config()
+            self.assertEqual(len(page.store.configs), 0)
 
 
 if __name__ == "__main__":

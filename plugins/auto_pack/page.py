@@ -1,11 +1,12 @@
 """AutoPack 主页面。"""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from PySide6.QtCore import QTimer, Qt, Slot
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -14,25 +15,39 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
-    QRadioButton,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
-    QHeaderView,
 )
 
-from .config_store import AutoPackConfigStore
+from .config_store import (
+    AutoPackConfigStore,
+    default_config_values,
+    export_config_file,
+    import_config_file,
+)
+from .decision import validate_pipeline_steps
 from .flowchart_widget import FlowchartWidget
-from .models import NodeStatus, PackMode, PipelineConfig, StepId
+from .models import (
+    DEFAULT_MIN_FREE_DISK_GB,
+    NodeStatus,
+    PackMode,
+    PipelineConfig,
+    StepId,
+    resolve_oss_publish_targets,
+    serialize_enabled_steps,
+)
 from .orchestrator import AutoPackOrchestrator
 
 
@@ -123,20 +138,54 @@ class AutoPackPage(QWidget):
         self.orchestrator = AutoPackOrchestrator(context, self)
         self._presets: list[dict[str, Any]] = []
         self._profiles: list[dict[str, Any]] = []
-        self._selected_step = StepId.EXTERNAL_SYNC
+        self._config_id: str = ""
+        self._desired_oss_preset_id: str = ""
+        self._desired_oss_preset_name: str = ""
+        self._desired_vcs_profile_id: str = ""
+        self._desired_vcs_profile_name: str = ""
+        self._selected_step = StepId.PRE_CHECK
+        self._shutting_down = False
         self._build_ui()
         self._connect_signals()
+        self._refresh_configs(self.store.last_config_id)
         self.refresh_presets()
         self.refresh_profiles()
-        # ?????????AutoPack ?????? OSS/VCS ?????
-        # ???????????????????????????????
+        if self.store.storage_error:
+            self._set_status_text("自动打包配置文件损坏，原文件已保留，请先修复或移走后再保存。")
+        # 插件启动顺序不确定，延迟一帧再次刷新外部服务依赖（OSS 预设 / VCS 配置）。
         QTimer.singleShot(0, self._refresh_dependencies)
 
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(12, 12, 12, 12)
+
+        # 顶部自动打包配置工具栏（对标 OSS 发布管理顶部预设栏）
+        config_bar = QHBoxLayout()
+        config_bar.addWidget(QLabel("自动打包配置"))
+        self.config_combo = QComboBox()
+        config_bar.addWidget(self.config_combo, 1)
+        self.new_config_button = QPushButton("新建配置")
+        self.save_config_button = QPushButton("保存配置")
+        self.export_config_button = QPushButton("另存为配置…")
+        self.import_config_button = QPushButton("从文件读取配置…")
+        self.delete_config_button = QPushButton("删除配置")
+        self.config_buttons = [
+            self.new_config_button,
+            self.save_config_button,
+            self.export_config_button,
+            self.import_config_button,
+            self.delete_config_button,
+        ]
+        for button in self.config_buttons:
+            config_bar.addWidget(button)
+        root_layout.addLayout(config_bar)
+
         config_box = QGroupBox("打包配置")
         form = QFormLayout(config_box)
+
+        self.config_name_edit = QLineEdit()
+        self.config_name_edit.setPlaceholderText("留空保存时默认使用所选 OSS 预设名称")
+        form.addRow("配置名称", self.config_name_edit)
 
         self.preset_combo = QComboBox()
         self.quick_init_button = QPushButton("一键初始化自动打包…")
@@ -160,18 +209,20 @@ class AutoPackPage(QWidget):
         self.profile_summary = QLabel("未额外同步外部仓库")
         form.addRow("仓库数", self.profile_summary)
 
-        mode_row = QHBoxLayout()
-        self.local_radio = QRadioButton("本地打包")
-        self.publish_radio = QRadioButton("打包并发布")
-        self.publish_radio.setToolTip("完成本地打包后自动执行发布（发布前检查暂未开发，与发布并行跳过不阻塞）")
-        self.local_radio.setChecked(True)
-        self.mode_group = QButtonGroup(self)
-        self.mode_group.addButton(self.local_radio)
-        self.mode_group.addButton(self.publish_radio)
-        mode_row.addWidget(self.local_radio)
-        mode_row.addWidget(self.publish_radio)
-        mode_row.addStretch(1)
-        form.addRow("打包目标", mode_row)
+        precheck_row = QHBoxLayout()
+        self.min_disk_spin = QSpinBox()
+        self.min_disk_spin.setRange(0, 100000)
+        self.min_disk_spin.setSingleStep(10)
+        self.min_disk_spin.setSuffix(" GB")
+        self.min_disk_spin.setValue(DEFAULT_MIN_FREE_DISK_GB)
+        self.min_disk_spin.setToolTip("前置检查要求的最小硬盘剩余空间（默认 200 GB，设为 0 表示跳过检查）")
+        self.min_disk_hint = QLabel("硬盘剩余空间低于此值时中断并弹窗提示（默认 200 GB，0 为跳过检查）")
+        self.min_disk_hint.setWordWrap(True)
+        self.min_disk_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        precheck_row.addWidget(self.min_disk_spin)
+        precheck_row.addWidget(self.min_disk_hint, 1)
+        form.addRow("前置检查（磁盘空间）", precheck_row)
+
         self.auto_continue_check = QCheckBox("打包预览后自动继续执行打包")
         self.auto_continue_check.setChecked(True)
         form.addRow("辅助选项", self.auto_continue_check)
@@ -182,6 +233,15 @@ class AutoPackPage(QWidget):
         self.service_notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.service_notice.setStyleSheet("color: #e4ae52;")
         root_layout.addWidget(self.service_notice)
+
+        flow_header = QHBoxLayout()
+        flow_hint = QLabel("执行步骤（勾选执行，未勾选跳过；9b 按 OSS 预设存储目标决定上传）")
+        flow_hint.setStyleSheet("color: #9aa7b8;")
+        self.select_all_steps_button = QPushButton("全部勾选")
+        self.select_all_steps_button.setToolTip("将全部步骤恢复为默认勾选状态")
+        flow_header.addWidget(flow_hint, 1)
+        flow_header.addWidget(self.select_all_steps_button)
+        root_layout.addLayout(flow_header)
 
         self.flowchart = FlowchartWidget()
         root_layout.addWidget(self.flowchart)
@@ -235,6 +295,13 @@ class AutoPackPage(QWidget):
         root_layout.addWidget(splitter, 1)
 
     def _connect_signals(self) -> None:
+        self.config_combo.currentIndexChanged.connect(self._select_config)
+        self.new_config_button.clicked.connect(self.new_config)
+        self.save_config_button.clicked.connect(self.save_config)
+        self.export_config_button.clicked.connect(self.export_config)
+        self.import_config_button.clicked.connect(self.import_config)
+        self.delete_config_button.clicked.connect(self.delete_config)
+        self.select_all_steps_button.clicked.connect(lambda: self.flowchart.set_all_steps_enabled(True))
         self.quick_init_button.clicked.connect(self.quick_init_preset)
         self.preset_refresh.clicked.connect(self.refresh_presets)
         self.profile_refresh.clicked.connect(self.refresh_profiles)
@@ -245,6 +312,7 @@ class AutoPackPage(QWidget):
         self.diagnostic_button.clicked.connect(self.run_diagnostic)
         self.cancel_button.clicked.connect(self.cancel_pipeline)
         self.flowchart.node_selected.connect(self._select_step)
+        self.flowchart.step_toggled.connect(self._on_step_toggled)
         self.open_svn_button.clicked.connect(self._open_repo_checker)
         self.orchestrator.step_updated.connect(self._step_updated)
         self.orchestrator.log_message.connect(self._log)
@@ -273,28 +341,266 @@ class AutoPackPage(QWidget):
         except Exception:
             return None
 
+    # ---------- 自动打包配置管理（新建 / 保存 / 另存为 / 读取 / 删除） ----------
+
+    def _reset_config_fields(self) -> None:
+        defaults = default_config_values()
+        self.config_name_edit.setText(defaults["config_name"])
+        self._desired_oss_preset_id = defaults["oss_preset_id"]
+        self._desired_oss_preset_name = defaults["oss_preset_name"]
+        self._desired_vcs_profile_id = defaults["vcs_profile_id"]
+        self._desired_vcs_profile_name = defaults["vcs_profile_name"]
+        self.min_disk_spin.setValue(int(defaults["min_free_disk_gb"]))
+        self.auto_continue_check.setChecked(bool(defaults["auto_continue_after_preview"]))
+        self.flowchart.set_enabled_steps(defaults["enabled_steps"])
+
+    def _apply_config_dict(self, cfg: dict[str, Any]) -> list[str]:
+        """将配置字典回填到界面控件，返回跨机匹配缺失时的提示列表。"""
+        warnings: list[str] = []
+        self.config_name_edit.setText(str(cfg.get("config_name") or ""))
+        self.min_disk_spin.setValue(int(cfg.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
+        self.auto_continue_check.setChecked(bool(cfg.get("auto_continue_after_preview", True)))
+        self.flowchart.set_enabled_steps(cfg.get("enabled_steps"))
+
+        self._desired_oss_preset_id = str(cfg.get("oss_preset_id") or "")
+        self._desired_oss_preset_name = str(cfg.get("oss_preset_name") or "")
+        self._desired_vcs_profile_id = str(cfg.get("vcs_profile_id") or "")
+        self._desired_vcs_profile_name = str(cfg.get("vcs_profile_name") or "")
+
+        if self._presets:
+            oss_msg = self._apply_preset_selection(self._desired_oss_preset_id, self._desired_oss_preset_name)
+            if oss_msg:
+                warnings.append(oss_msg)
+        if self.profile_combo.count() > 0:
+            vcs_msg = self._apply_profile_selection(self._desired_vcs_profile_id, self._desired_vcs_profile_name)
+            if vcs_msg:
+                warnings.append(vcs_msg)
+        self._update_preset_summary()
+        self._update_profile_summary()
+        return warnings
+
+    def _current_config_dict(self) -> dict[str, Any]:
+        preset = self._selected_preset()
+        preset_id = str(self.preset_combo.currentData() or self._desired_oss_preset_id or "")
+        preset_name = (
+            str(preset.get("preset_name") or preset.get("name") or "")
+            if preset
+            else (self.preset_combo.currentText().strip() if self.preset_combo.currentIndex() >= 0 else self._desired_oss_preset_name)
+        )
+        profile_id = str(self.profile_combo.currentData() or "")
+        profile = next((row for row in self._profiles if row.get("id") == profile_id), None)
+        profile_name = str(profile.get("name") or "") if profile else (self._desired_vcs_profile_name if not self._profiles and profile_id else "")
+
+        return {
+            "id": self._config_id or uuid4().hex,
+            "config_name": self.config_name_edit.text().strip(),
+            "oss_preset_id": preset_id,
+            "oss_preset_name": preset_name,
+            "vcs_profile_id": profile_id,
+            "vcs_profile_name": profile_name,
+            "min_free_disk_gb": max(0, int(self.min_disk_spin.value())),
+            "auto_continue_after_preview": self.auto_continue_check.isChecked(),
+            "enabled_steps": serialize_enabled_steps(self.flowchart.enabled_steps()),
+        }
+
+    def _refresh_configs(self, selected: str | None = None) -> None:
+        self.config_combo.blockSignals(True)
+        self.config_combo.clear()
+        self.config_combo.addItem("未保存配置", "")
+        for cfg in self.store.configs:
+            self.config_combo.addItem(str(cfg.get("config_name") or cfg["id"]), cfg["id"])
+        target_id = selected if selected is not None else self.store.last_config_id
+        index = self.config_combo.findData(target_id)
+        if index < 0:
+            index = 0
+        self.config_combo.setCurrentIndex(index)
+        self.config_combo.blockSignals(False)
+        self._select_config(index, persist_last=False)
+
+    @Slot(int)
+    def _select_config(self, index: int, *, persist_last: bool = True) -> None:
+        selected_id = str(self.config_combo.itemData(index) or "")
+        cfg = self.store.get_config(selected_id)
+        if not cfg:
+            self._config_id = ""
+            self._reset_config_fields()
+            self._update_preset_summary()
+            self._update_profile_summary()
+            self.delete_config_button.setEnabled(False)
+            if persist_last:
+                self.store.set_last_config_id("")
+            return
+        self._config_id = cfg["id"]
+        self._apply_config_dict(cfg)
+        self.delete_config_button.setEnabled(not self.orchestrator.running)
+        if persist_last:
+            self.store.set_last_config_id(cfg["id"])
+
+    @Slot()
+    def new_config(self) -> None:
+        self.config_combo.blockSignals(True)
+        self.config_combo.setCurrentIndex(0)
+        self.config_combo.blockSignals(False)
+        self._reset_config_fields()
+        self._config_id = uuid4().hex
+        self.delete_config_button.setEnabled(False)
+        self._update_preset_summary()
+        self._update_profile_summary()
+        self._set_status_text("已新建自动打包配置（默认全部勾选），填写并调整后点击「保存配置」持久化。")
+
+    @Slot()
+    def save_config(self) -> None:
+        original_configs = list(self.store.configs)
+        original_last_id = self.store.last_config_id
+        try:
+            preset = self._selected_preset()
+            fallback_name = str(preset.get("preset_name") or preset.get("name") or "").strip() if preset else ""
+            if not self.config_name_edit.text().strip():
+                self.config_name_edit.setText(fallback_name or "未命名配置")
+            cfg = self._current_config_dict()
+            self._config_id = cfg["id"]
+            self.store.configs = [c for c in self.store.configs if c["id"] != cfg["id"]] + [cfg]
+            self.store.last_config_id = cfg["id"]
+            self.store.save()
+            self._refresh_configs(cfg["id"])
+            self._set_status_text(f"自动打包配置「{cfg['config_name']}」已保存。")
+        except (ValueError, OSError) as exc:
+            self.store.configs = original_configs
+            self.store.last_config_id = original_last_id
+            QMessageBox.warning(self, "保存配置失败", str(exc))
+            self._set_status_text(f"保存配置失败：{exc}")
+
+    @Slot()
+    def export_config(self) -> None:
+        cfg = self._current_config_dict()
+        preset = self._selected_preset()
+        base_name = cfg["config_name"] or cfg["oss_preset_name"] or "auto_pack"
+        root = str(preset.get("project_root") or "").strip()
+        default_name = str(Path(root) / f"{base_name}.auto_pack.json") if root else f"{base_name}.auto_pack.json"
+        filename, _ = QFileDialog.getSaveFileName(self, "另存为自动打包配置", default_name, "JSON (*.json)")
+        if not filename:
+            return
+        try:
+            export_config_file(filename, cfg)
+            self._set_status_text("自动打包配置已导出到文件（未改动本地配置列表）。")
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "另存为配置失败", str(exc))
+            self._set_status_text(f"另存为配置失败：{exc}")
+
+    @Slot()
+    def import_config(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "从文件读取自动打包配置", "", "JSON (*.json)")
+        if not filename:
+            return
+        try:
+            loaded = import_config_file(filename)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "读取配置失败", str(exc))
+            self._set_status_text(f"读取配置失败：{exc}")
+            return
+        self.config_combo.blockSignals(True)
+        self.config_combo.setCurrentIndex(0)
+        self.config_combo.blockSignals(False)
+        self._config_id = ""
+        self.delete_config_button.setEnabled(False)
+        notes = self._apply_config_dict(loaded)
+        if notes:
+            self._set_status_text(f"配置已读取（{'；'.join(notes)}）；如需持久化到本地列表请点击「保存配置」。")
+        else:
+            self._set_status_text("自动打包配置已读取，如需持久化到本地列表请点击「保存配置」。")
+
+    @Slot()
+    def delete_config(self) -> None:
+        if not self._config_id or self.store.get_config(self._config_id) is None:
+            return
+        original_configs = list(self.store.configs)
+        original_last_id = self.store.last_config_id
+        try:
+            self.store.configs = [c for c in self.store.configs if c["id"] != self._config_id]
+            self.store.last_config_id = ""
+            self.store.save()
+            self._config_id = ""
+            self._refresh_configs("")
+            self._set_status_text("已删除当前自动打包配置。")
+        except (ValueError, OSError) as exc:
+            self.store.configs = original_configs
+            self.store.last_config_id = original_last_id
+            QMessageBox.warning(self, "删除配置失败", str(exc))
+            self._set_status_text(f"删除配置失败：{exc}")
+
+    # ---------- OSS 预设与版本控制配置下拉刷新 ----------
+
+    def _apply_preset_selection(self, target_id: str, target_name: str = "") -> str:
+        self.preset_combo.blockSignals(True)
+        try:
+            if target_id:
+                index = self.preset_combo.findData(target_id)
+                if index >= 0:
+                    self.preset_combo.setCurrentIndex(index)
+                    return ""
+            if target_name:
+                target_norm = target_name.strip().casefold()
+                for idx in range(self.preset_combo.count()):
+                    if self.preset_combo.itemText(idx).strip().casefold() == target_norm:
+                        self.preset_combo.setCurrentIndex(idx)
+                        return ""
+                return f"本机未找到关联的 OSS 预设「{target_name}」，请重新选择"
+            return ""
+        finally:
+            self.preset_combo.blockSignals(False)
+
+    def _apply_profile_selection(self, target_id: str, target_name: str = "") -> str:
+        self.profile_combo.blockSignals(True)
+        try:
+            if not target_id and not target_name:
+                self.profile_combo.setCurrentIndex(0)
+                return ""
+            if target_id:
+                index = self.profile_combo.findData(target_id)
+                if index >= 0:
+                    self.profile_combo.setCurrentIndex(index)
+                    return ""
+            if target_name:
+                target_norm = target_name.strip().casefold()
+                for idx in range(1, self.profile_combo.count()):
+                    if self.profile_combo.itemText(idx).strip().casefold() == target_norm:
+                        self.profile_combo.setCurrentIndex(idx)
+                        return ""
+                self.profile_combo.setCurrentIndex(0)
+                return f"本机未找到关联的版本控制配置「{target_name}」"
+            self.profile_combo.setCurrentIndex(0)
+            return ""
+        finally:
+            self.profile_combo.blockSignals(False)
+
     def refresh_presets(self) -> None:
         service = self._service("oss.publisher")
+        current_selected_id = str(self.preset_combo.currentData() or "")
         self._presets = list(self._call(service, "list_presets") or [])
         self.preset_combo.blockSignals(True)
         self.preset_combo.clear()
         for preset in self._presets:
-            self.preset_combo.addItem(str(preset.get("preset_name") or preset.get("name") or preset.get("id") or "未命名预设"), str(preset.get("id") or ""))
-        last_id = self.store.last_preset_id or str(self._call(service, "get_last_preset_id") or "")
-        index = self.preset_combo.findData(last_id)
-        if index >= 0:
-            self.preset_combo.setCurrentIndex(index)
+            self.preset_combo.addItem(
+                str(preset.get("preset_name") or preset.get("name") or preset.get("id") or "未命名预设"),
+                str(preset.get("id") or ""),
+            )
+        target_id = self._desired_oss_preset_id or current_selected_id or str(self._call(service, "get_last_preset_id") or "")
         self.preset_combo.blockSignals(False)
+        if self._presets:
+            self._apply_preset_selection(target_id, self._desired_oss_preset_name)
         if service is None:
             self.service_notice.setText("未检测到 OSS 发布管理插件，无法执行一键打包")
             self.quick_init_button.setEnabled(False)
             self.start_button.setEnabled(False)
             self.diagnostic_button.setEnabled(False)
         else:
-            self.service_notice.setText("")
+            if self.store.storage_error:
+                self.service_notice.setText("自动打包配置文件损坏，原文件已保留。请修复或移走后重新打开页面；当前仍可手动配置并运行。")
+            else:
+                self.service_notice.setText("")
             self.quick_init_button.setEnabled(not self.orchestrator.running)
-            self.start_button.setEnabled(bool(self._presets))
-            self.diagnostic_button.setEnabled(bool(self._presets))
+            self.start_button.setEnabled(not self.orchestrator.running and bool(self._presets))
+            self.diagnostic_button.setEnabled(not self.orchestrator.running and bool(self._presets))
         self._update_preset_summary()
 
     @Slot()
@@ -322,32 +628,39 @@ class AutoPackPage(QWidget):
             return
         preset = created.get("preset") if isinstance(created, dict) else None
         preset_id = str(preset.get("id") or "") if isinstance(preset, dict) else ""
+        preset_name = str(preset.get("preset_name") or "") if isinstance(preset, dict) else ""
         if preset_id:
-            self.store.save(last_preset_id=preset_id)
+            self._desired_oss_preset_id = preset_id
+            self._desired_oss_preset_name = preset_name
         self.refresh_presets()
         if preset_id:
             idx = self.preset_combo.findData(preset_id)
             if idx >= 0:
                 self.preset_combo.setCurrentIndex(idx)
+        if preset_name and not self.config_name_edit.text().strip():
+            self.config_name_edit.setText(preset_name)
         local_dir = str((created or {}).get("local_store_dir") or "") if isinstance(created, dict) else ""
         if local_dir:
-            self._set_status_text(f"已一键初始化配置「{(preset or {}).get('preset_name', '')}」（本地存储：{local_dir}）")
+            self._set_status_text(f"已一键初始化配置「{preset_name}」（本地存储：{local_dir}）")
         else:
-            self._set_status_text(f"已一键初始化配置「{(preset or {}).get('preset_name', '')}」（提示：未检测到 LOCAPACHPATH）")
+            self._set_status_text(f"已一键初始化配置「{preset_name}」（提示：未检测到 LOCAPACHPATH）")
 
     def refresh_profiles(self) -> None:
         service = self._service("vcs.profiles")
+        current_selected_id = str(self.profile_combo.currentData() or "")
         self._profiles = list(self._call(service, "list_profiles") or [])
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
         self.profile_combo.addItem("（不额外同步外部仓库）", "")
         for profile in self._profiles:
-            self.profile_combo.addItem(str(profile.get("name") or profile.get("id") or "未命名配置"), str(profile.get("id") or ""))
-        last_id = self.store.last_vcs_profile_id or str(self._call(service, "get_last_profile_id") or "")
-        index = self.profile_combo.findData(last_id)
-        self.profile_combo.setCurrentIndex(index if index >= 0 else 0)
-        self.profile_combo.setEnabled(service is not None)
+            self.profile_combo.addItem(
+                str(profile.get("name") or profile.get("id") or "未命名配置"),
+                str(profile.get("id") or ""),
+            )
+        target_id = self._desired_vcs_profile_id or current_selected_id
+        self.profile_combo.setEnabled(service is not None and not self.orchestrator.running)
         self.profile_combo.blockSignals(False)
+        self._apply_profile_selection(target_id, self._desired_vcs_profile_name)
         if service is None:
             self.profile_summary.setText("未启用版本控制插件，将跳过外部仓库同步")
         self._update_profile_summary()
@@ -356,17 +669,32 @@ class AutoPackPage(QWidget):
         preset_id = self.preset_combo.currentData()
         return next((dict(row) for row in self._presets if row.get("id") == preset_id), {})
 
+    @staticmethod
+    def _format_publish_targets(preset: dict[str, Any]) -> str:
+        enable_local, enable_cloud = resolve_oss_publish_targets(preset)
+        if enable_local and enable_cloud:
+            return "本地 + 云端存储"
+        if enable_local:
+            return "仅本地存储"
+        if enable_cloud:
+            return "仅云端存储"
+        return "未勾选（9b 将跳过上传）"
+
     def _update_preset_summary(self) -> None:
         preset = self._selected_preset()
         if not preset:
             self.preset_summary.setText("未选择预设")
             return
-        state = self._call(self._service("oss.publisher"), "inspect_project_state", preset) or {}
+        oss = self._service("oss.publisher")
+        state = self._call(oss, "inspect_preset_summary", preset) or self._call(oss, "inspect_project_state", preset) or {}
         svn = str(preset.get("svn_url") or state.get("svn_url") or "未填写")
         root = str(preset.get("project_root") or "未填写")
         engine = str(preset.get("engine_dir") or state.get("engine", {}).get("version") or state.get("engine_association") or "自动匹配")
         version = str(state.get("manifest", {}).get("version") or "1.00")
-        self.preset_summary.setText(f"SVN：{svn}  |  工程：{root}  |  引擎：{engine}  |  当前版本：{version}")
+        pub_targets = self._format_publish_targets(preset)
+        self.preset_summary.setText(
+            f"SVN：{svn}  |  工程：{root}  |  引擎：{engine}  |  当前版本：{version}  |  发布目标：{pub_targets}"
+        )
 
     def _update_profile_summary(self) -> None:
         profile_id = self.profile_combo.currentData()
@@ -379,19 +707,66 @@ class AutoPackPage(QWidget):
         self.profile_summary.setText(f"{len(repos)} 个外部仓库将同步")
 
     def _preset_changed(self, _index: int) -> None:
-        self.store.save(last_preset_id=str(self.preset_combo.currentData() or ""))
+        self._desired_oss_preset_id = str(self.preset_combo.currentData() or "")
+        preset = self._selected_preset()
+        self._desired_oss_preset_name = str(preset.get("preset_name") or preset.get("name") or "") if preset else ""
         self._update_preset_summary()
         self._update_profile_summary()
 
     def _profile_changed(self, _index: int) -> None:
-        self.store.save(last_vcs_profile_id=str(self.profile_combo.currentData() or ""))
+        self._desired_vcs_profile_id = str(self.profile_combo.currentData() or "")
+        profile = next((row for row in self._profiles if row.get("id") == self._desired_vcs_profile_id), None)
+        self._desired_vcs_profile_name = str(profile.get("name") or "") if profile else ""
         self._update_profile_summary()
 
+    @Slot(int, bool)
+    def _on_step_toggled(self, step: int, _checked: bool) -> None:
+        if StepId(step) == self._selected_step:
+            self._select_step(step)
+
     def _config(self) -> PipelineConfig:
-        mode = PackMode.PUBLISH if self.publish_radio.isChecked() else PackMode.LOCAL
-        config = PipelineConfig(str(self.preset_combo.currentData() or ""), str(self.profile_combo.currentData() or ""), mode, self.auto_continue_check.isChecked())
-        self.store.save(last_preset_id=config.preset_id, last_vcs_profile_id=config.vcs_profile_id, pack_mode=mode.value, auto_continue_after_preview=config.auto_continue_after_preview)
-        return config
+        enabled_steps = self.flowchart.enabled_steps()
+        mode = PackMode.PUBLISH if enabled_steps.get(StepId.PUBLISH, True) else PackMode.LOCAL
+        min_free_disk_gb = max(0, int(self.min_disk_spin.value()))
+        return PipelineConfig(
+            preset_id=str(self.preset_combo.currentData() or ""),
+            vcs_profile_id=str(self.profile_combo.currentData() or ""),
+            pack_mode=mode,
+            auto_continue_after_preview=self.auto_continue_check.isChecked(),
+            min_free_disk_gb=min_free_disk_gb,
+            enabled_steps=enabled_steps,
+        )
+
+    def _validate_before_start(self, preset: dict[str, Any], config: PipelineConfig) -> bool:
+        """在开始打包前校验勾选步骤的前置依赖，发现问题弹窗提示。"""
+        state = self._call(self._service("oss.publisher"), "inspect_project_state", preset) or {}
+        report = validate_pipeline_steps(config.enabled_steps, preset, state)
+        if report.has_blocking:
+            lines = ["检测到以下必须修正的步骤依赖问题：", ""]
+            for idx, item in enumerate(report.blocking, start=1):
+                lines.append(f"{idx}. {item}")
+            if report.has_warnings:
+                lines.append("")
+                lines.append("其他风险提示：")
+                for item in report.warnings:
+                    lines.append(f"• {item}")
+            QMessageBox.warning(self, "步骤配置检查未通过", "\n".join(lines))
+            return False
+        if report.has_warnings:
+            lines = ["检测到以下前置步骤风险提示：", ""]
+            for idx, item in enumerate(report.warnings, start=1):
+                lines.append(f"{idx}. {item}")
+            lines.append("")
+            lines.append("是否仍要按当前步骤勾选继续执行？")
+            reply = QMessageBox.question(
+                self,
+                "步骤依赖风险提示",
+                "\n".join(lines),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return reply == QMessageBox.StandardButton.Yes
+        return True
 
     def _set_status_text(self, text: str) -> None:
         raw = str(text or "").replace("\r", " ").replace("\n", " ").strip()
@@ -403,29 +778,53 @@ class AutoPackPage(QWidget):
     @Slot()
     def start_pipeline(self) -> None:
         preset = self._selected_preset()
-        if preset:
-            self.flowchart.reset()
-            self.progress.setValue(0)
-            self._set_status_text("正在启动自动打包…")
-            self.continue_button.setEnabled(False)
-            self.orchestrator.start(preset, self._config())
+        if not preset:
+            self._show_interrupt_dialog({
+                "ok": False,
+                "status": NodeStatus.FAILED.value,
+                "message": "未选择有效的 OSS 打包配置（预设），无法启动自动打包",
+            })
+            return
+        config = self._config()
+        if not self._validate_before_start(preset, config):
+            return
+        self.flowchart.reset()
+        self.progress.setValue(0)
+        self._set_status_text("正在启动自动打包…")
+        self.continue_button.setEnabled(False)
+        self.orchestrator.start(preset, config)
 
     @Slot()
     def continue_pipeline(self) -> None:
+        preset = self._selected_preset() or self.orchestrator._last_preset
+        if not preset:
+            return
+        config = self._config()
+        if not self._validate_before_start(preset, config):
+            return
         self.flowchart.reset()
         self.progress.setValue(0)
         self._set_status_text("正在继续执行自动打包…")
-        if self.orchestrator.continue_current():
+        if self.orchestrator.continue_current(config):
             self.continue_button.setEnabled(False)
 
     @Slot()
     def run_diagnostic(self) -> None:
         preset = self._selected_preset()
-        if preset:
-            self.flowchart.reset()
-            self.progress.setValue(0)
-            self._set_status_text("正在执行预检诊断…")
-            self.orchestrator.run_diagnostic(preset, self._config())
+        if not preset:
+            self._show_interrupt_dialog({
+                "ok": False,
+                "status": NodeStatus.FAILED.value,
+                "message": "未选择有效的 OSS 打包配置（预设），无法执行预检诊断",
+            })
+            return
+        config = self._config()
+        if not self._validate_before_start(preset, config):
+            return
+        self.flowchart.reset()
+        self.progress.setValue(0)
+        self._set_status_text("正在执行预检诊断…")
+        self.orchestrator.run_diagnostic(preset, config)
 
     @Slot()
     def cancel_pipeline(self) -> None:
@@ -435,14 +834,19 @@ class AutoPackPage(QWidget):
     @Slot(int)
     def _select_step(self, step: int) -> None:
         self._selected_step = StepId(step)
+        enabled_text = "已勾选（执行）" if self.flowchart.is_step_enabled(self._selected_step) else "未勾选（跳过）"
         state = self.orchestrator.pipeline.step_states.get(self._selected_step) if self.orchestrator.pipeline else None
         if state:
             self.details.setPlainText(
                 f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
-                f"状态：{state.status.value}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
+                f"勾选状态：{enabled_text}\n"
+                f"执行状态：{state.status.value}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
             )
         else:
-            self.details.setPlainText(f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n尚未执行")
+            self.details.setPlainText(
+                f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
+                f"勾选状态：{enabled_text}\n尚未执行"
+            )
         self.open_svn_button.setEnabled(self._selected_step == StepId.PROJECT_SYNC and self._service("vcs.checker") is not None)
 
     @Slot()
@@ -464,6 +868,28 @@ class AutoPackPage(QWidget):
         self._set_status_text(str(details.get("message") or status))
         self._select_step(step)
 
+    def _show_interrupt_dialog(self, result: dict[str, Any]) -> None:
+        if self._shutting_down:
+            return
+        status = str(result.get("status") or NodeStatus.FAILED.value)
+        step_label = str(result.get("interrupted_step_label") or "").strip()
+        if not step_label and result.get("interrupted_step") is not None:
+            try:
+                step_id = StepId(int(result["interrupted_step"]))
+                step_label = f"{step_id.display_code}. {step_id.label}"
+            except (ValueError, TypeError):
+                step_label = ""
+        reason = str(result.get("message") or "自动打包因未知原因中断").strip()
+        lines: list[str] = []
+        if step_label:
+            lines.append(f"中断步骤：{step_label}")
+        lines.append(f"中断原因：{reason}")
+        body = "\n".join(lines)
+        if status == NodeStatus.PAUSED.value:
+            QMessageBox.warning(self, "自动打包已中断", body)
+        else:
+            QMessageBox.critical(self, "自动打包已中断", body)
+
     @Slot(dict)
     def _completed(self, result: dict) -> None:
         self._set_status_text(str(result.get("message") or "任务完成"))
@@ -471,14 +897,24 @@ class AutoPackPage(QWidget):
         preview = result.get("preview") or {}
         strategy = str(result.get("effective_strategy") or preview.get("effective_strategy") or "").upper()
         version = str(result.get("version") or preview.get("version") or "")
-        self.preview_summary.setText(f"目标版本：{version or '未知'}  |  策略：{strategy or '未知'}  |  新增：{preview.get('added_count', 0)}  修改：{preview.get('modified_count', 0)}  删除：{preview.get('deleted_count', 0)}")
+        self.preview_summary.setText(
+            f"目标版本：{version or '未知'}  |  策略：{strategy or '未知'}  |  新增：{preview.get('added_count', 0)}  修改：{preview.get('modified_count', 0)}  删除：{preview.get('deleted_count', 0)}"
+        )
         self._fill_preview(preview)
+        if not result.get("ok"):
+            self._show_interrupt_dialog(result)
 
     def _fill_preview(self, preview: dict[str, Any]) -> None:
         rows = list(preview.get("paks") or preview.get("packages") or [])
         self.preview_table.setRowCount(len(rows))
         for row_index, row in enumerate(rows):
-            values = [row.get("id", ""), row.get("role", ""), row.get("file_count", ""), row.get("total_bytes", ""), "待重建" if row.get("rebuilt") else "复用"]
+            values = [
+                row.get("id", ""),
+                row.get("role", ""),
+                row.get("file_count", ""),
+                row.get("total_bytes", ""),
+                "待重建" if row.get("rebuilt") else "复用",
+            ]
             for column, value in enumerate(values):
                 self.preview_table.setItem(row_index, column, QTableWidgetItem(str(value)))
 
@@ -488,7 +924,16 @@ class AutoPackPage(QWidget):
 
     @Slot(bool)
     def _running_changed(self, running: bool) -> None:
+        self.config_combo.setEnabled(not running)
+        for button in self.config_buttons:
+            if button is self.delete_config_button:
+                button.setEnabled(not running and bool(self._config_id and self.store.get_config(self._config_id)))
+            else:
+                button.setEnabled(not running)
+        self.select_all_steps_button.setEnabled(not running)
+        self.flowchart.set_editing_enabled(not running)
         self.quick_init_button.setEnabled(not running and self._service("oss.publisher") is not None)
+        self.profile_combo.setEnabled(not running and self._service("vcs.profiles") is not None)
         self.start_button.setEnabled(not running and bool(self._presets))
         self.diagnostic_button.setEnabled(not running and bool(self._presets))
         self.cancel_button.setEnabled(running)
@@ -496,7 +941,6 @@ class AutoPackPage(QWidget):
             self.continue_button.setEnabled(False)
 
     def shutdown(self) -> None:
+        self._shutting_down = True
         self.orchestrator.shutdown()
         self.flowchart.shutdown()
-
-

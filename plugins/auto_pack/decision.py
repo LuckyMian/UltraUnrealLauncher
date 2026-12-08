@@ -8,7 +8,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .models import Decision, NodeStatus, PackStrategy
+from .models import (
+    Decision,
+    NodeStatus,
+    PackStrategy,
+    StepId,
+    StepValidationResult,
+    normalize_enabled_steps,
+    resolve_oss_publish_targets,
+)
+from .pre_check import run_pre_checks
 
 
 def _bool(value: Any) -> bool:
@@ -54,7 +63,7 @@ def decide_environment(
     if not engine_dir and not project_state.get("has_uproject"):
         if not available_engines:
             return Decision(False, "error", "项目尚未拉取，且本机没有可用 Unreal Engine", NodeStatus.FAILED)
-        reason = "项目尚未拉取，先验证本机引擎和 MSVC，步骤 2 完成后再精确匹配 EngineAssociation"
+        reason = "项目尚未拉取，先验证本机引擎和 MSVC，项目同步完成后再精确匹配 EngineAssociation"
     else:
         version = str(engine.get("version") or project_state.get("engine_version") or "")
         if association and version and not (version == association or version.startswith(association + ".")):
@@ -150,7 +159,7 @@ def decide_cook(
     full_cook_done_in_stage: bool = False,
 ) -> Decision:
     if full_cook_done_in_stage:
-        return Decision(True, "skip", "步骤 4 已完成全量 Cook，跳过重复烘焙", NodeStatus.SKIPPED, {"iterate": False})
+        return Decision(True, "skip", "构建运行时步骤已完成全量 Cook，跳过重复烘焙", NodeStatus.SKIPPED, {"iterate": False})
     reasons: list[str] = []
     if not state.get("cooked_target_exists") and not state.get("cooked", {}).get("target_exists"):
         reasons.append("Cooked 目录不存在或为空")
@@ -203,7 +212,131 @@ def decide_pack_strategy(
     return Decision(True, "patch", "历史基线兼容且变更适合增量补丁", NodeStatus.SUCCESS, {"strategy": PackStrategy.PATCH.value})
 
 
+def decide_fallback_pack_strategy(
+    state: Mapping[str, Any],
+    preset: Mapping[str, Any] | None = None,
+) -> Decision:
+    """当步骤 7（打包预览与策略）被跳过、但仍需执行步骤 8（执行打包）时的兜底策略。"""
+    preset_map = preset or {}
+    compatible, reason = _manifest_compatible(state, preset_map)
+    if not compatible:
+        return Decision(
+            True,
+            PackStrategy.FULL.value,
+            f"已跳过步骤 7 打包预览；{reason}，自动采用 FULL 全量策略",
+            NodeStatus.SUCCESS,
+            {"strategy": PackStrategy.FULL.value, "fallback": True},
+        )
+    configured = str(preset_map.get("pack_strategy") or PackStrategy.PATCH.value).strip().lower()
+    if configured not in {PackStrategy.FULL.value, PackStrategy.COMPACT.value, PackStrategy.PATCH.value}:
+        configured = PackStrategy.PATCH.value
+    return Decision(
+        True,
+        configured,
+        f"已跳过步骤 7 打包预览，沿用 OSS 预设策略 {configured.upper()} 执行打包",
+        NodeStatus.SUCCESS,
+        {"strategy": configured, "fallback": True},
+    )
+
+
+def validate_pipeline_steps(
+    enabled_steps: Mapping[Any, Any] | None,
+    preset: Mapping[str, Any] | None = None,
+    project_state: Mapping[str, Any] | None = None,
+) -> StepValidationResult:
+    """在启动自动打包前，根据步骤勾选组合与当前工程磁盘状态检查前置依赖问题。
+
+    - blocking：确定会导致失败或无意义执行的硬性问题（弹窗阻断启动）；
+    - warnings：存在明显风险但用户可能有明确意图继续的问题（弹窗确认后可继续）。
+    """
+    steps = normalize_enabled_steps(dict(enabled_steps) if isinstance(enabled_steps, Mapping) else None)
+    preset_map = dict(preset or {})
+    state = dict(project_state or {})
+    blocking: list[str] = []
+    warnings: list[str] = []
+
+    if not any(steps.values()):
+        blocking.append("当前未勾选任何步骤，请至少勾选一个要执行的步骤。")
+        return StepValidationResult(blocking=blocking, warnings=warnings)
+
+    needs_project_files = any(
+        steps[s]
+        for s in (
+            StepId.EDITOR_BUILD,
+            StepId.RUNTIME_BUILD,
+            StepId.COOK,
+            StepId.PREVIEW,
+            StepId.PACK,
+        )
+    )
+    needs_editor_binaries = steps[StepId.RUNTIME_BUILD] or steps[StepId.COOK]
+    needs_cooked_and_runtime = steps[StepId.PREVIEW] or steps[StepId.PACK]
+
+    # 1. 前置步骤 3（项目同步 / 初始化）缺失且本地工程未就绪
+    if not steps[StepId.PROJECT_SYNC] and needs_project_files and state:
+        root_exists = _bool(state.get("root_exists"))
+        dir_empty = _bool(state.get("dir_empty"))
+        has_uproject = _bool(state.get("has_uproject"))
+        if not root_exists or dir_empty or not has_uproject:
+            blocking.append(
+                "未勾选「3. 项目同步 / 初始化」，但当前本地工程目录不存在、为空或缺少 .uproject，后续编译 / Cook / 打包步骤无法执行。请勾选步骤 3 或先初始化工程。"
+            )
+
+    # 2. 前置步骤 4（工程编译）缺失，但 C++ 工程缺少有效 Editor 二进制
+    if not steps[StepId.EDITOR_BUILD] and needs_editor_binaries and state:
+        editor = state.get("editor") if isinstance(state.get("editor"), Mapping) else {}
+        targets = list(editor.get("editor_targets") or [])
+        code_plugins = list(editor.get("code_plugins") or [])
+        if targets or code_plugins:
+            receipt_ok = _bool(editor.get("receipt_exists"))
+            modules_ok = _bool(editor.get("modules_valid"))
+            if not receipt_ok or not modules_ok:
+                warnings.append(
+                    "未勾选「4. 工程编译」，但检测到工程含 C++ 目标或源码插件且本地 Editor 二进制不完整，直接执行「构建运行时」或「自动 Cook」可能会失败。"
+                )
+
+    # 3. 前置步骤 5（构建运行时）缺失，但本地尚未生成就绪的运行时产物
+    if not steps[StepId.RUNTIME_BUILD] and needs_cooked_and_runtime and state:
+        runtime = state.get("runtime") if isinstance(state.get("runtime"), Mapping) else {}
+        if runtime and not _bool(runtime.get("runtime_ready")):
+            warnings.append(
+                "未勾选「5. 构建运行时」，且当前未检测到就绪的运行时构建产物（StagedBuilds / NonUFS 清单），直接执行「打包预览」或「执行打包」可能会失败。"
+            )
+
+    # 4. 步骤 5 与步骤 6（自动 Cook）同时未勾选，且本地没有 Cooked 目录
+    if not steps[StepId.RUNTIME_BUILD] and not steps[StepId.COOK] and needs_cooked_and_runtime and state:
+        cooked = state.get("cooked") if isinstance(state.get("cooked"), Mapping) else {}
+        cooked_exists = _bool(cooked.get("target_exists")) or _bool(state.get("cooked_target_exists"))
+        if cooked and not cooked_exists:
+            blocking.append(
+                "已同时取消勾选「5. 构建运行时」和「6. 自动 Cook」，但当前本地缺少 Cooked 资产目录，无法执行「打包预览」或「执行打包」。请至少勾选步骤 5 或步骤 6。"
+            )
+
+    # 5. 前置步骤 7（打包预览与策略）未勾选，但勾选了步骤 8（执行打包）
+    if not steps[StepId.PREVIEW] and steps[StepId.PACK]:
+        warnings.append(
+            "未勾选「7. 打包预览与策略」但勾选了「8. 执行打包」：将跳过变更预览与自动策略判定（含敏感删除自动转 COMPACT），直接按基线兼容性或 OSS 预设策略打包。"
+        )
+
+    # 6. 前置步骤 8（执行打包）未勾选，但勾选了步骤 9b（执行发布）
+    enable_local, enable_cloud = resolve_oss_publish_targets(preset_map)
+    if steps[StepId.PUBLISH]:
+        if not steps[StepId.PACK] and (enable_local or enable_cloud) and state:
+            manifest_ok = _bool(state.get("manifest_exists")) and _bool(state.get("manifest_valid"))
+            if not manifest_ok:
+                blocking.append(
+                    "未勾选「8. 执行打包」但勾选了「9b. 执行发布」，且当前 Release 目录缺少有效的 PakManifest.json 打包产物，无法直接发布。请勾选步骤 8 或先完成本地打包。"
+                )
+        if enable_local and not str(preset_map.get("local_store_dir") or preset_map.get("local_store") or "").strip():
+            warnings.append(
+                "已勾选「9b. 执行发布」且 OSS 预设启用了本地存储，但未填写本地存储目录，执行发布时将会失败。"
+            )
+
+    return StepValidationResult(blocking=blocking, warnings=warnings)
+
+
 # 兼容可能使用计划中名称的调用方。
+decide_pre_check = run_pre_checks
 decide_engine_check = decide_environment
 decide_project_state = decide_project_sync
 decide_runtime = decide_runtime_build
@@ -224,17 +357,44 @@ def decide_pre_publish(pack_mode: str) -> Decision:
     return Decision(True, "skip", "本地打包模式，无需发布前检查", NodeStatus.SKIPPED)
 
 
-def decide_publish(pack_mode: str) -> Decision:
-    """执行发布分支（与发布前检查并行）。"""
-    if str(pack_mode) == "publish":
+def decide_publish(pack_mode: str, preset: Mapping[str, Any] | None = None) -> Decision:
+    """执行发布分支（与发布前检查并行），结合 OSS 预设的本地/云端存储勾选判定实际发布动作。"""
+    if str(pack_mode) != "publish":
+        return Decision(True, "skip", "本地打包模式，跳过发布", NodeStatus.SKIPPED)
+    if preset is not None:
+        enable_local, enable_cloud = resolve_oss_publish_targets(dict(preset))
+        if not enable_local and not enable_cloud:
+            return Decision(
+                True,
+                "skip",
+                "OSS 预设未勾选本地存储或云端存储，跳过上传发布",
+                NodeStatus.SKIPPED,
+                {"parallel_with": "pre_publish", "enable_local_store": False, "enable_cloud_store": False},
+            )
+        targets: list[str] = []
+        if enable_local:
+            targets.append("本地存储")
+        if enable_cloud:
+            targets.append("云端存储")
+        target_summary = " + ".join(targets)
         return Decision(
             True,
             "publish",
-            "打包并发布模式，将执行发布（与发布前检查并行）",
+            f"将按 OSS 预设执行发布（目标：{target_summary}）",
             NodeStatus.RUNNING,
-            {"parallel_with": "pre_publish"},
+            {
+                "parallel_with": "pre_publish",
+                "enable_local_store": enable_local,
+                "enable_cloud_store": enable_cloud,
+            },
         )
-    return Decision(True, "skip", "本地打包模式，跳过发布", NodeStatus.SKIPPED)
+    return Decision(
+        True,
+        "publish",
+        "打包并发布模式，将执行发布（与发布前检查并行）",
+        NodeStatus.RUNNING,
+        {"parallel_with": "pre_publish"},
+    )
 
 
 def project_root_from_preset(preset: Mapping[str, Any]) -> Path | None:

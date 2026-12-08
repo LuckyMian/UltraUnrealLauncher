@@ -9,7 +9,7 @@ from .page import AutoPackPage
 
 
 class AutoPackPlugin(LauncherPlugin):
-    info = PluginInfo("auto.pack", "自动打包", "自动检查、编译、构建运行时、Cook、预览、打包并发布 Unreal 分包", version="1.3", order=6)
+    info = PluginInfo("auto.pack", "自动打包", "自动检查、编译、构建运行时、Cook、预览、打包并发布 Unreal 分包", version="1.4", order=6)
 
     def __init__(self) -> None:
         self.page: AutoPackPage | None = None

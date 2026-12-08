@@ -182,7 +182,11 @@ class AutoPackDryRunAndCustomProjectNameTest(unittest.TestCase):
 
         finished: list[dict] = []
         task.completed.connect(finished.append)
-        with mock.patch.object(task, "_run_worker", side_effect=fake_run_worker):
+        fake_disk = (1000 * 1024**3, 400 * 1024**3, 600 * 1024**3)
+        with (
+            mock.patch("plugins.auto_pack.pre_check.shutil.disk_usage", return_value=fake_disk),
+            mock.patch.object(task, "_run_worker", side_effect=fake_run_worker),
+        ):
             task._execute()
 
         self.assertIn("pack_dry_run", called_ops)
@@ -191,6 +195,7 @@ class AutoPackDryRunAndCustomProjectNameTest(unittest.TestCase):
         self.assertIn("模拟预览失败", pipeline.step_states[StepId.PREVIEW].message)
         self.assertEqual(len(finished), 1)
         self.assertFalse(finished[0]["ok"])
+        self.assertEqual(finished[0]["interrupted_step"], int(StepId.PREVIEW))
 
     def test_shader_mismatch_allows_extra_unselected_sm5_when_sm6_present(self) -> None:
         from plugins.oss_publisher.service import _inspect_cooked_shader_mismatch
@@ -271,7 +276,11 @@ class AutoPackDryRunAndCustomProjectNameTest(unittest.TestCase):
 
         finished: list[dict] = []
         task.completed.connect(finished.append)
-        with mock.patch.object(task, "_run_worker", side_effect=fake_run_worker):
+        fake_disk = (1000 * 1024**3, 400 * 1024**3, 600 * 1024**3)
+        with (
+            mock.patch("plugins.auto_pack.pre_check.shutil.disk_usage", return_value=fake_disk),
+            mock.patch.object(task, "_run_worker", side_effect=fake_run_worker),
+        ):
             task._execute()
 
         self.assertIn(("pack_dry_run", {"strategy": "patch"}), calls)
