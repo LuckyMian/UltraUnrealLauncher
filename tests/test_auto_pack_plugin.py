@@ -694,6 +694,86 @@ class AutoPackPluginTests(unittest.TestCase):
             page.delete_config()
             self.assertEqual(len(page.store.configs), 0)
 
+    def test_page_reloads_latest_oss_preset_on_show_and_before_start(self):
+        preset_state = {
+            "id": "oss-by-id",
+            "preset_name": "WH_BYBinJiangYuan",
+            "project_root": "E:/WH_BYBinJiangYuan",
+            "svn_url": "",
+            "enable_local_store": True,
+            "enable_cloud_store": False,
+            "local_store_dir": "D:/LocalStore",
+        }
+        oss_service = {
+            "list_presets": lambda: [dict(preset_state)],
+            "get_preset": lambda pid: dict(preset_state) if pid == preset_state["id"] else None,
+            "get_last_preset_id": lambda: preset_state["id"],
+            "inspect_preset_summary": lambda p: {
+                "project_root": p.get("project_root", ""),
+                "svn_url": p.get("svn_url", ""),
+                "manifest": {"version": "1.00"},
+            },
+            "inspect_project_state": lambda p: {
+                "project_root": p.get("project_root", ""),
+                "root_exists": False,
+                "dir_empty": True,
+                "has_svn": False,
+                "has_uproject": False,
+                "svn_url": p.get("svn_url", ""),
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "auto_pack.json"
+            ctx = _Context(ROOT, {"oss.publisher": oss_service})
+            page = AutoPackPage(ctx, storage=storage)
+            self.addCleanup(page.shutdown)
+            page.flowchart.set_step_enabled(StepId.SLIM, True)
+            page.set_slim_mode(SlimMode.REMOVE_ALL)
+            self.assertIn("SVN：未填写", page.preset_summary.text())
+
+            # 未填 SVN 地址时应被步骤 11（全部移除）安全校验阻断
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.warning") as mock_warn,
+                mock.patch.object(page.orchestrator, "start") as mock_start,
+            ):
+                page.start_pipeline()
+                mock_warn.assert_called_once()
+                mock_start.assert_not_called()
+
+            # 模拟用户在「OSS 发布管理」补填并保存了 SVN 仓库地址（未手动点击自动打包页「刷新」）
+            preset_state["svn_url"] = "http://172.16.1.13:3690/WH_BYBinJiangYuan"
+
+            # 1) 直接点击开始打包应自动读取最新 OSS 预设并通过校验
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.warning") as mock_warn,
+                mock.patch.object(page.orchestrator, "start") as mock_start,
+            ):
+                page.start_pipeline()
+                mock_warn.assert_not_called()
+                mock_start.assert_called_once()
+                passed_preset = mock_start.call_args.args[0]
+                self.assertEqual(passed_preset["svn_url"], "http://172.16.1.13:3690/WH_BYBinJiangYuan")
+                self.assertIn("http://172.16.1.13:3690/WH_BYBinJiangYuan", page.preset_summary.text())
+
+            # 2) 继续执行也应透传最新 OSS 预设而不是沿用旧 _last_preset
+            preset_state["svn_url"] = "http://172.16.1.13:3690/WH_BYBinJiangYuan_v2"
+            page.orchestrator._last_preset = {"id": "oss-by-id", "svn_url": ""}
+            with (
+                mock.patch("plugins.auto_pack.page.QMessageBox.warning") as mock_warn,
+                mock.patch.object(page.orchestrator, "continue_current", return_value=True) as mock_cont,
+            ):
+                page.continue_pipeline()
+                mock_warn.assert_not_called()
+                mock_cont.assert_called_once()
+                self.assertEqual(mock_cont.call_args.kwargs["preset"]["svn_url"], "http://172.16.1.13:3690/WH_BYBinJiangYuan_v2")
+
+            # 3) 切换回自动打包页面（showEvent）自动刷新关键摘要
+            preset_state["svn_url"] = "http://172.16.1.13:3690/WH_BYBinJiangYuan_v3"
+            page.show()
+            app.processEvents()
+            page.hide()
+            self.assertIn("http://172.16.1.13:3690/WH_BYBinJiangYuan_v3", page.preset_summary.text())
+
 
 if __name__ == "__main__":
     unittest.main()

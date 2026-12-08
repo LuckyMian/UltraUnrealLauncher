@@ -239,6 +239,13 @@ class _PipelineTask(QObject):
                         self._finish(False, NodeStatus.PAUSED, msg, interrupted_step=StepId.EXTERNAL_SYNC)
                         return
                     if result.get("blocked"):
+                        blocked_rows = list(result.get("blocked") or [])
+                        for item in blocked_rows:
+                            if isinstance(item, dict):
+                                r_name = str(item.get("name") or item.get("path") or "未知仓库")
+                                r_status = str(item.get("status") or "error")
+                                r_msg = str(item.get("message") or "同步失败").strip()
+                                self._log(f"外部仓库「{r_name}」同步阻塞（{r_status}）：{r_msg}", "ERROR")
                         msg = str(result.get("error") or "外部仓库需要人工处理")
                         self._set_step(StepId.EXTERNAL_SYNC, NodeStatus.PAUSED, msg, result=result)
                         self._finish(False, NodeStatus.PAUSED, msg, interrupted_step=StepId.EXTERNAL_SYNC)
@@ -660,10 +667,11 @@ class AutoPackOrchestrator(QObject):
         self.thread.start()
         return True
 
-    def continue_current(self, config: PipelineConfig | None = None) -> bool:
+    def continue_current(self, config: PipelineConfig | None = None, preset: dict[str, Any] | None = None) -> bool:
         if self.running or not self.pipeline:
             return False
-        return self.start(self._last_preset, config or self._last_config)
+        effective_preset = dict(preset) if preset else self._last_preset
+        return self.start(effective_preset, config or self._last_config)
 
     def run_diagnostic(self, preset: dict[str, Any], config: PipelineConfig | None = None) -> bool:
         return self.start(preset, config, diagnostic=True)

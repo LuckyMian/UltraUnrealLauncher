@@ -368,6 +368,11 @@ class AutoPackPage(QWidget):
         self.refresh_presets()
         self.refresh_profiles()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._shutting_down and not self.orchestrator.running:
+            self._refresh_dependencies()
+
     @staticmethod
     def _call(service, name: str, *args, **kwargs):
         if service is None:
@@ -731,6 +736,20 @@ class AutoPackPage(QWidget):
         preset_id = self.preset_combo.currentData()
         return next((dict(row) for row in self._presets if row.get("id") == preset_id), {})
 
+    def _resolve_latest_preset(self) -> dict[str, Any]:
+        """重新从 OSS 服务同步当前选中预设的最新配置，避免校验与启动读到过期缓存。"""
+        if not self.orchestrator.running:
+            self.refresh_presets()
+        preset = self._selected_preset()
+        if not preset:
+            return {}
+        preset_id = str(preset.get("id") or "").strip()
+        if preset_id:
+            fresh = self._call(self._service("oss.publisher"), "get_preset", preset_id)
+            if isinstance(fresh, dict) and fresh:
+                return dict(fresh)
+        return preset
+
     @staticmethod
     def _format_publish_targets(preset: dict[str, Any]) -> str:
         enable_local, enable_cloud = resolve_oss_publish_targets(preset)
@@ -840,7 +859,7 @@ class AutoPackPage(QWidget):
 
     @Slot()
     def start_pipeline(self) -> None:
-        preset = self._selected_preset()
+        preset = self._resolve_latest_preset()
         if not preset:
             self._show_interrupt_dialog({
                 "ok": False,
@@ -859,7 +878,7 @@ class AutoPackPage(QWidget):
 
     @Slot()
     def continue_pipeline(self) -> None:
-        preset = self._selected_preset() or self.orchestrator._last_preset
+        preset = self._resolve_latest_preset() or self.orchestrator._last_preset
         if not preset:
             return
         config = self._config()
@@ -868,12 +887,12 @@ class AutoPackPage(QWidget):
         self.flowchart.reset()
         self.progress.setValue(0)
         self._set_status_text("正在继续执行自动打包…")
-        if self.orchestrator.continue_current(config):
+        if self.orchestrator.continue_current(config, preset=preset):
             self.continue_button.setEnabled(False)
 
     @Slot()
     def run_diagnostic(self) -> None:
-        preset = self._selected_preset()
+        preset = self._resolve_latest_preset()
         if not preset:
             self._show_interrupt_dialog({
                 "ok": False,
@@ -919,7 +938,7 @@ class AutoPackPage(QWidget):
     @Slot()
     def _open_repo_checker(self) -> None:
         checker = self._service("vcs.checker")
-        preset = self._selected_preset()
+        preset = self._resolve_latest_preset()
         root = str(preset.get("project_root") or "")
         self._call(checker, "open_repo_checker", root, "项目工程", parent=self)
 
