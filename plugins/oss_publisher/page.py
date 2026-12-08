@@ -346,6 +346,7 @@ class OssPublisherPage(QWidget):
         self.credential_labels = {}
         self.pack_fields = {}
         self._preset_id = ''
+        self._loading_preset = False
         self._closing = False
         self._last_error = ''
         self._auto_release_dir = ''
@@ -697,12 +698,13 @@ class OssPublisherPage(QWidget):
         self.storage_provider.currentIndexChanged.connect(self._storage_mode)
         self.fields['project_root'].textChanged.connect(self._project_root_changed)
         self.fields['release_dir'].textChanged.connect(self._release_dir_changed)
-        self.pack_strategy.currentIndexChanged.connect(lambda _index: self.refresh_version_preview())
+        self.pack_strategy.currentIndexChanged.connect(
+            lambda _index: None if self._loading_preset else self.refresh_version_preview()
+        )
         self._refresh_presets()
         self._storage_mode()
         self._local_pack_mode()
         self._refresh_engines()
-        self.refresh_bloat_status()
         if self.config.storage_error:
             self.notice.setText('配置文件损坏，原文件已保留。请修复或移走后重新打开页面；当前仍可手动填写并操作。')
 
@@ -747,6 +749,8 @@ class OssPublisherPage(QWidget):
         return url
 
     def _project_root_changed(self, text):
+        if self._loading_preset:
+            return
         root = text.strip()
         project_name = self._project_name_from_root(root)
         current_project = self.fields['project_name'].text().strip()
@@ -769,14 +773,14 @@ class OssPublisherPage(QWidget):
                     self._read_svn_url_from_project(silent=True)
         self._match_project_engine()
         self.refresh_bloat_status()
-        self.refresh_version_preview()
 
     def _release_dir_changed(self, text):
+        if self._loading_preset:
+            return
         value = text.strip()
         if value and value != self._auto_release_dir:
             self._auto_release_dir = ''
         self.refresh_bloat_status()
-        self.refresh_version_preview()
 
     def _reset_release_dir(self):
         root = self.fields['project_root'].text().strip()
@@ -919,16 +923,20 @@ class OssPublisherPage(QWidget):
             self.context.append_log(f'无法读取「引擎管理」扫描结果：{exc}', 'ERROR', 'OSS')
             self.engine_status.setText('无法读取「引擎管理」扫描结果，请手动设置引擎目录。')
 
-    def refresh_version_preview(self):
+    _MANIFEST_VERSION_UNSET = object()
+
+    def refresh_version_preview(self, manifest_version=_MANIFEST_VERSION_UNSET):
         strategy = self.pack_strategy.currentData() if hasattr(self, 'pack_strategy') else 'patch'
-        current = None
-        release = self.fields.get('release_dir')
-        if release and release.text().strip():
-            try:
-                raw = json.loads((Path(release.text().strip()) / 'PakManifest.json').read_text(encoding='utf-8'))
-                current = raw.get('version') or None
-            except (OSError, UnicodeError, ValueError, TypeError):
-                current = None
+        if manifest_version is self._MANIFEST_VERSION_UNSET:
+            current = None
+            release = self.fields.get('release_dir')
+            if release and release.text().strip():
+                target = Path(release.text().strip()) / 'PakManifest.json'
+                if target.is_file():
+                    from .service import _read_manifest_version_fast
+                    current = _read_manifest_version_fast(target) or None
+        else:
+            current = manifest_version or None
         from .packer.versioning import compute_version
         expected = compute_version(current, strategy=strategy)
         current_label = current or '首次'
@@ -1382,18 +1390,20 @@ class OssPublisherPage(QWidget):
             self.bloat_status.setText('包体健康度：请先填写 Release 目录')
             self.bloat_status.setStyleSheet('')
             self.bloat_status.setToolTip('')
-            self.refresh_version_preview()
+            self.refresh_version_preview(manifest_version=None)
             return
         if not target.exists():
             self.bloat_status.setText('包体健康度：当前目录尚无 PakManifest.json（首次打包将执行 FULL，版本 1.00）')
             self.bloat_status.setStyleSheet('')
             self.bloat_status.setToolTip('')
-            self.refresh_version_preview()
+            self.refresh_version_preview(manifest_version=None)
             return
+        manifest_version = None
         try:
             raw = json.loads(target.read_text(encoding='utf-8'))
             if not isinstance(raw, dict):
                 raise ValueError('PakManifest.json 根节点不是对象')
+            manifest_version = raw.get('version') or None
             stats = raw.get('bloat_stats')
             if not isinstance(stats, dict):
                 paks = raw.get('paks') or []
@@ -1437,7 +1447,7 @@ class OssPublisherPage(QWidget):
             self.bloat_status.setText(f'包体健康度：无法读取 PakManifest.json（{exc}）')
             self.bloat_status.setStyleSheet('color: #e5484d; font-weight: bold;')
             self.bloat_status.setToolTip('')
-        self.refresh_version_preview()
+        self.refresh_version_preview(manifest_version=manifest_version)
 
     def render_pack_result(self, packed):
         paks = list(packed.get('paks') or [])
@@ -1572,60 +1582,77 @@ class OssPublisherPage(QWidget):
         self._select_preset(max(index, 0))
 
     def _reset_preset_fields(self):
-        for key, edit in self.fields.items():
-            if key in PRESET_FIELDS:
-                default = 'public, max-age=30, must-revalidate' if key == 'latest_cache_control' else LOCAL_PACK_DEFAULTS.get(key, '')
-                edit.setText(str(default))
-        self.channel.setCurrentText('stable')
-        self.concurrency.setValue(4)
-        self.local_mode.setChecked(False)
-        self.cloud_mode.setChecked(True)
-        self.storage_provider.setCurrentIndex(self.storage_provider.findData('dogecloud'))
-        self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
-        self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
-        self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
-        self._apply_shader_formats(LOCAL_PACK_DEFAULTS['shader_formats'])
-        self._select_msvc_value(LOCAL_PACK_DEFAULTS['msvc_version'])
-        self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
-        self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
-        self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
-        self.clean_cooked_before_full_cook.setChecked(LOCAL_PACK_DEFAULTS['clean_cooked_before_full_cook'])
-        self.prune_orphan_cooked_after_stage.setChecked(LOCAL_PACK_DEFAULTS['prune_orphan_cooked_after_stage'])
-        self.allow_shadowed_deletes.setChecked(False)
+        prev_loading = self._loading_preset
+        self._loading_preset = True
+        try:
+            for key, edit in self.fields.items():
+                if key in PRESET_FIELDS:
+                    default = 'public, max-age=30, must-revalidate' if key == 'latest_cache_control' else LOCAL_PACK_DEFAULTS.get(key, '')
+                    edit.setText(str(default))
+            self.channel.setCurrentText('stable')
+            self.concurrency.setValue(4)
+            self.local_mode.setChecked(False)
+            self.cloud_mode.setChecked(True)
+            self.storage_provider.setCurrentIndex(self.storage_provider.findData('dogecloud'))
+            self.pack_mode.setCurrentIndex(self.pack_mode.findData(LOCAL_PACK_DEFAULTS['pack_mode']))
+            self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(LOCAL_PACK_DEFAULTS['pack_strategy']))
+            self.cook_config.setCurrentText(LOCAL_PACK_DEFAULTS['cook_config'])
+            self._apply_shader_formats(LOCAL_PACK_DEFAULTS['shader_formats'])
+            self._select_msvc_value(LOCAL_PACK_DEFAULTS['msvc_version'])
+            self.split_pak_size_mb.setValue(LOCAL_PACK_DEFAULTS['split_pak_size_mb'])
+            self.bloat_warn_patch_count.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_patch_count'])
+            self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
+            self.clean_cooked_before_full_cook.setChecked(LOCAL_PACK_DEFAULTS['clean_cooked_before_full_cook'])
+            self.prune_orphan_cooked_after_stage.setChecked(LOCAL_PACK_DEFAULTS['prune_orphan_cooked_after_stage'])
+            self.allow_shadowed_deletes.setChecked(False)
+        finally:
+            self._loading_preset = prev_loading
 
     def _select_preset(self, index):
         selected = self.presets.itemData(index)
         preset = next((p for p in self.config.presets if p['id'] == selected), None)
-        self._reset_preset_fields()
+        prev_loading = self._loading_preset
+        self._loading_preset = True
+        try:
+            self._reset_preset_fields()
+            if not preset:
+                self._preset_id = ''
+            else:
+                for key, edit in self.fields.items():
+                    if key in PRESET_FIELDS:
+                        default = 'public, max-age=30, must-revalidate' if key == 'latest_cache_control' else LOCAL_PACK_DEFAULTS.get(key, '')
+                        edit.setText(str(preset.get(key, default)))
+                root = self.fields['project_root'].text().strip()
+                if root and not self.fields['release_dir'].text().strip():
+                    self._auto_release_dir = str(Path(root).expanduser() / 'Release')
+                    self.fields['release_dir'].setText(self._auto_release_dir)
+                self.channel.setCurrentText(preset.get('channel', 'stable'))
+                self.concurrency.setValue(preset.get('concurrency', 4))
+                has_local_dir = bool(str(preset.get('local_store_dir') or '').strip())
+                if 'enable_local_store' in preset or 'enable_cloud_store' in preset:
+                    self.local_mode.setChecked(bool(preset.get('enable_local_store', has_local_dir)))
+                    self.cloud_mode.setChecked(bool(preset.get('enable_cloud_store', True)))
+                else:
+                    self.local_mode.setChecked(has_local_dir)
+                    self.cloud_mode.setChecked(not has_local_dir)
+                self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
+                self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
+                self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
+                self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+                self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
+                self._select_msvc_value(preset.get('msvc_version', ''))
+                self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
+                self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
+                self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
+                self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
+                self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
+                self._preset_id = preset['id']
+        finally:
+            self._loading_preset = prev_loading
         if not preset:
-            self._preset_id = ''
             self.refresh_bloat_status()
             return
-        for key, edit in self.fields.items():
-            if key in PRESET_FIELDS:
-                default = 'public, max-age=30, must-revalidate' if key == 'latest_cache_control' else LOCAL_PACK_DEFAULTS.get(key, '')
-                edit.setText(str(preset.get(key, default)))
-        self.channel.setCurrentText(preset.get('channel', 'stable'))
-        self.concurrency.setValue(preset.get('concurrency', 4))
-        has_local_dir = bool(str(preset.get('local_store_dir') or '').strip())
-        if 'enable_local_store' in preset or 'enable_cloud_store' in preset:
-            self.local_mode.setChecked(bool(preset.get('enable_local_store', has_local_dir)))
-            self.cloud_mode.setChecked(bool(preset.get('enable_cloud_store', True)))
-        else:
-            self.local_mode.setChecked(has_local_dir)
-            self.cloud_mode.setChecked(not has_local_dir)
-        self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
-        self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
-        self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
-        self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
-        self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
-        self._select_msvc_value(preset.get('msvc_version', ''))
-        self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
-        self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
-        self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
-        self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
-        self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
-        self._preset_id = preset['id']
+        self._match_project_engine()
         self.refresh_bloat_status()
         if hasattr(self, 'slimming_tab'):
             self.slimming_tab.sync_context_display()
@@ -1691,34 +1718,42 @@ class OssPublisherPage(QWidget):
             return
         try:
             preset = import_preset_file(filename)
-            self._reset_preset_fields()
-            for key, value in preset.items():
-                if key in self.fields:
-                    self.fields[key].setText(str(value))
-            self.channel.setCurrentText(preset.get('channel', 'stable'))
-            self.concurrency.setValue(preset.get('concurrency', 4))
-            has_local_dir = bool(str(preset.get('local_store_dir') or '').strip())
-            if 'enable_local_store' in preset or 'enable_cloud_store' in preset:
-                self.local_mode.setChecked(bool(preset.get('enable_local_store', has_local_dir)))
-                self.cloud_mode.setChecked(bool(preset.get('enable_cloud_store', True)))
-            else:
-                self.local_mode.setChecked(has_local_dir)
-                self.cloud_mode.setChecked(not has_local_dir)
-            self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
-            self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
-            self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
-            self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
-            self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
-            self._select_msvc_value(preset.get('msvc_version', ''))
-            self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
-            self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
-            self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
-            self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
-            self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
-            self._preset_id = ''
+            prev_loading = self._loading_preset
+            self._loading_preset = True
+            try:
+                self._reset_preset_fields()
+                for key, value in preset.items():
+                    if key in self.fields:
+                        self.fields[key].setText(str(value))
+                root = self.fields['project_root'].text().strip()
+                if root and not self.fields['release_dir'].text().strip():
+                    self._auto_release_dir = str(Path(root).expanduser() / 'Release')
+                    self.fields['release_dir'].setText(self._auto_release_dir)
+                self.channel.setCurrentText(preset.get('channel', 'stable'))
+                self.concurrency.setValue(preset.get('concurrency', 4))
+                has_local_dir = bool(str(preset.get('local_store_dir') or '').strip())
+                if 'enable_local_store' in preset or 'enable_cloud_store' in preset:
+                    self.local_mode.setChecked(bool(preset.get('enable_local_store', has_local_dir)))
+                    self.cloud_mode.setChecked(bool(preset.get('enable_cloud_store', True)))
+                else:
+                    self.local_mode.setChecked(has_local_dir)
+                    self.cloud_mode.setChecked(not has_local_dir)
+                self.storage_provider.setCurrentIndex(self.storage_provider.findData(preset.get('storage_provider') or 'dogecloud'))
+                self.pack_mode.setCurrentIndex(self.pack_mode.findData(preset.get('pack_mode', 'io')))
+                self.pack_strategy.setCurrentIndex(self.pack_strategy.findData(preset.get('pack_strategy', 'patch')))
+                self.cook_config.setCurrentText(preset.get('cook_config', 'Shipping'))
+                self._apply_shader_formats(preset.get('shader_formats', LOCAL_PACK_DEFAULTS['shader_formats']))
+                self._select_msvc_value(preset.get('msvc_version', ''))
+                self.split_pak_size_mb.setValue(preset.get('split_pak_size_mb', 256))
+                self.bloat_warn_patch_count.setValue(preset.get('bloat_warn_patch_count', 10))
+                self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
+                self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
+                self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
+                self._preset_id = ''
+            finally:
+                self._loading_preset = prev_loading
             self._match_project_engine()
             self.refresh_bloat_status()
-            self.refresh_version_preview()
             self.notice.setText('预设已读取，如需持久化到本地列表请点击「保存预设」。')
         except (ValueError, OSError) as exc:
             self.notice.setText(str(exc))

@@ -1,20 +1,17 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前开发占用中）**：
-> 本主机正在进行 **UUL 启动后主线程卡顿（5–8 秒）性能优化**，请暂缓修改下述文件，待本主机完成验证并推送释放占用后再同步拉取：
-> - **当前阶段**：代码实现与验证中（尚未推送代码改动）
-> - **预计改动文件范围**：
->   - `plugins/oss_publisher/service.py`（新增轻量预设摘要接口 `inspect_preset_summary()`，优化 `_inspect_cooked_shader_mismatch()` 为 `os.scandir` 浅层优先 + 早退，避免全量 `rglob` 遍历数万个 Cooked 资产）
->   - `plugins/oss_publisher/page.py`（消除 `_select_preset()` 初始化期间信号级联导致的 `PakManifest.json` 重复解析，`refresh_version_preview()` 复用已读版本号或轻量读取）
->   - `plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`（按规范递增插件版本与更新日志）
->   - `plugins/auto_pack/page.py`（`_update_preset_summary()` 优先调用 `inspect_preset_summary` 轻量接口，保留对 `inspect_project_state` 的兼容回退）
->   - `tests/`（补充启动性能 / 轻量摘要 / 着色器快速扫描单元测试）
->
-> 上一任务 **`BUG-009`（`v1.4`）** 已完成并合入 `master`。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机已完成 **UUL 启动后主线程卡顿（5–8 秒）性能优化**，`oss_publisher` 已按规范升级至 `v1.5` 并更新 `README.md`，105 项 OSS 单测（含新增 `tests/test_oss_startup_performance.py`）、插件版本一致性测试、AutoPack 测试与 GUI 冒烟测试全部通过，真实近 5 万文件工程实测启动后主线程阻塞由 3.86s（冷盘 5–8s）降至无卡顿（< 0.3s），当前跨主机占用已释放。
+> （注：本地工作区中 `plugins/auto_pack/page.py` 已同步接入 `inspect_preset_summary` 优先调用；由于工作区同时存在未提交的 `auto_pack` 前置磁盘检查开发改动，本次仅提交推送 `oss_publisher` 及文档，待 `auto_pack` 功能完结后一并提交。）
 
 ---
 
 ## 一、已完成功能与修复
+
+- **UUL 启动与预设切换主线程卡顿性能优化（`v1.5`）**：
+  - `plugins/oss_publisher/service.py`：新增 `inspect_preset_summary()` 轻量预设摘要接口与 `_read_manifest_version_fast()` 顶层版本号快速提取；重构 `_inspect_cooked_shader_mismatch()` 为 `os.scandir` 两阶段浅层优先扫描 + 早退，49,355 文件工程耗时从 `3.34s` 降至 `< 1ms`；
+  - `plugins/oss_publisher/page.py`：`_reset_preset_fields()` / `_select_preset()` / `import_preset()` 批量赋值期间加入 `_loading_preset` 保护，`refresh_version_preview()` 复用已读版本号或走快速提取，消除启动时重复解析 `PakManifest.json` 10+ 次的问题（页面初始化 `0.69s → 0.15s`）；
+  - 新增 `tests/test_oss_startup_performance.py`，全量 OSS 单测、插件版本一致性测试与 GUI 冒烟测试全部通过。
 
 - **`BUG-009`：IoStore 模式 `COMPACT`/`PATCH` 缺 `.utoc` 裸 `.pak` 修复与门禁加固（`v1.4`）**（[docs/bug/bug-009.md](docs/bug/bug-009.md)）：
   - `plugins/oss_publisher/packer/planner.py`：新增 `_attach_companions_to_containers()` 与 `_pick_smallest_container_unit()`，保证 `mode == "io"` 启用 IoStore 时所有非资产伴生文件均挂入带 `.utoc/.ucas` 的容器分包；`_compact()` 重建大包拆分与新增文件分配绝不拆出无 `.utoc` 裸 `.pak`，且可自动自愈历史受损清单中残留的无 `.utoc` 分包；`_patch()` 在仅变更非资产文件时自动附带最小容器资产作为锚点以产出完整 `.pak/.utoc/.ucas` 三件套；

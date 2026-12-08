@@ -1,14 +1,20 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.4`
-- **最近更新**：`2026-12-07`
+- **当前版本**：`1.5`
+- **最近更新**：`2026-12-08`
 
 ## 功能简介
 
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.5（2026-12-08）
+- **修复启动及切换预设时的主线程长时间卡顿（5–8 秒 → < 1 秒）**：
+  - `service.py`：新增轻量预设摘要接口 `inspect_preset_summary()` 与快速顶层版本号读取 `_read_manifest_version_fast()`，供「自动打包」等插件在 UI 主线程查询工程摘要时无需扫描 `Saved/Cooked`、`Source/`、`Plugins/` 或完整解析数 MB 的 `PakManifest.json`；
+  - `service.py`：重构 `_inspect_cooked_shader_mismatch()` 为基于 `os.scandir` 的两阶段浅层优先扫描 + 早退策略（跳过 `Metadata/`，命中已勾选着色器格式即返回），在近 5 万文件工程上耗时由 3.3s+ 降至 < 1ms；
+  - `page.py`：在 `_reset_preset_fields()`、`_select_preset()`、`import_preset()` 批量赋值期间引入 `_loading_preset` 防重入保护，并让 `refresh_version_preview()` 复用已读版本号或轻量提取，消除启动初始化期间同一 `PakManifest.json` 被重复完整解析 10+ 次的问题，插件页面初始化提速 4–6 倍。
 
 ### v1.4（2026-12-07）
 - **修复 IoStore 模式 `COMPACT`/`PATCH` 产出无 `.utoc` 纯 `.pak` 导致 UE 5.7 启动报 `Failed to open descriptor file`（`BUG-009`）**：

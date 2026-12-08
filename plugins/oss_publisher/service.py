@@ -185,34 +185,129 @@ def _inspect_staged_runtime(root: Path, build_dir: str, project_name: str, cook_
     }
 
 
+def _read_manifest_version_fast(manifest_path: Path) -> str:
+    """快速提取 PakManifest.json 顶层 version 字段，避免为取版本号完整解析数 MB 清单。"""
+    try:
+        with manifest_path.open('rb') as handle:
+            head = handle.read(4096)
+    except OSError:
+        return ''
+    if not head:
+        return ''
+    text = head.decode('utf-8-sig', errors='ignore')
+    # 扫描顶层字段（花括号深度 == 1），一旦进入 paks 数组前未命中则回退完整 JSON 解析。
+    depth = 0
+    in_string = False
+    escaped = False
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '{':
+            depth += 1
+            i += 1
+            continue
+        if ch == '}':
+            depth -= 1
+            i += 1
+            continue
+        if ch == '"':
+            if depth == 1:
+                m = re.match(r'"version"\s*:\s*(?:"([^"]*)"|null)', text[i:])
+                if m:
+                    return str(m.group(1) or '')
+                if re.match(r'"paks"\s*:', text[i:]):
+                    break
+            in_string = True
+            i += 1
+            continue
+        i += 1
+    try:
+        raw = json.loads(manifest_path.read_text(encoding='utf-8'))
+        if isinstance(raw, dict):
+            return str(raw.get('version') or '')
+    except (OSError, UnicodeError, ValueError, TypeError):
+        pass
+    return ''
+
+
 def _inspect_cooked_shader_mismatch(cooked_target: Path, shader_formats: tuple[str, ...]) -> tuple[bool, str]:
     if not cooked_target.is_dir() or shader_formats == ('PROJECT',):
         return False, ''
     selected = set(shader_formats)
+    want_sm5 = 'SM5' in selected
+    want_sm6 = 'SM6' in selected
     found_sm5 = False
     found_sm6 = False
-    try:
-        for path in cooked_target.rglob('*'):
-            if not path.is_file():
-                continue
-            rel_parts = path.relative_to(cooked_target).parts
-            if any(part.casefold() == 'metadata' for part in rel_parts[:-1]):
-                continue
-            name = path.name.lower()
-            if not name.startswith(('globalshadercache-', 'shaderarchive-')):
-                continue
-            if 'pcd3d_sm5' in name:
-                found_sm5 = True
-            if 'pcd3d_sm6' in name:
-                found_sm6 = True
-    except OSError:
-        return False, ''
+
+    def _scan_dir_shallow(directory: Path) -> list[Path]:
+        nonlocal found_sm5, found_sm6
+        subdirs: list[Path] = []
+        try:
+            with os.scandir(directory) as it:
+                for entry in it:
+                    name_low = entry.name.lower()
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name_low != 'metadata':
+                                subdirs.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    if not name_low.startswith(('globalshadercache-', 'shaderarchive-')):
+                        continue
+                    if 'pcd3d_sm5' in name_low:
+                        found_sm5 = True
+                    if 'pcd3d_sm6' in name_low:
+                        found_sm6 = True
+        except OSError:
+            return []
+        return subdirs
+
+    def _satisfied() -> bool:
+        return (not want_sm6 or found_sm6) and (not want_sm5 or found_sm5)
+
+    # 阶段 1：广度优先扫描浅层目录（Engine/、Project/、Content/ 等标准着色器输出位置），
+    # 命中所有已勾选着色器格式后立即早退，避免全量遍历数万个 Cooked 资产。
+    queue: list[tuple[Path, int]] = [(cooked_target, 0)]
+    deferred: list[Path] = []
+    while queue:
+        current, depth = queue.pop(0)
+        subdirs = _scan_dir_shallow(current)
+        if _satisfied():
+            return False, ''
+        if depth < 2:
+            for sub in subdirs:
+                queue.append((sub, depth + 1))
+        else:
+            deferred.extend(subdirs)
+
+    # 阶段 2：仅当浅层尚未找齐已勾选格式时，继续 os.scandir 深度兜底扫描并随时早退。
+    stack = list(reversed(deferred))
+    while stack:
+        current = stack.pop()
+        subdirs = _scan_dir_shallow(current)
+        if _satisfied():
+            return False, ''
+        stack.extend(reversed(subdirs))
+
     # 只要已勾选的着色器格式缺失才需要强制全量重烘；
     # 若已勾选格式齐全、仅额外残留未选格式（例如 DefaultEngine.ini 同时启用 DX11 SM5），
     # 打包阶段 refresh_ufs_manifest 会自动过滤未勾选着色器，无需清空缓存反复全量 Cook。
-    if 'SM6' in selected and not found_sm6 and found_sm5:
+    if want_sm6 and not found_sm6 and found_sm5:
         return True, 'Cooked 目录缺少已勾选的 SM6 着色器产物'
-    if 'SM5' in selected and not found_sm5 and found_sm6:
+    if want_sm5 and not found_sm5 and found_sm6:
         return True, 'Cooked 目录缺少已勾选的 SM5 着色器产物'
     return False, ''
 
@@ -435,6 +530,51 @@ class OssPublisherService:
         if overrides:
             params.update(overrides)
         return params
+
+    def inspect_preset_summary(self, preset: dict[str, Any]) -> dict[str, Any]:
+        """轻量级预设摘要查询：仅读取 .uproject、PakManifest 顶层版本号与瘦身记录，不扫描 Cooked/Source/Plugins。"""
+        merged = {**LOCAL_PACK_DEFAULTS, **dict(preset or {})}
+        raw_root = str(merged.get('project_root') or '').strip()
+        root = Path(raw_root).expanduser() if raw_root else None
+        root_exists = bool(root and root.is_dir())
+        uprojects = sorted(root.glob('*.uproject'), key=lambda p: p.name.casefold()) if root_exists else []
+        uproject_path = str(uprojects[0]) if len(uprojects) == 1 else ''
+        project_name = uprojects[0].stem if len(uprojects) == 1 else (
+            str(merged.get('project_name') or '').strip() or (root.name if root else '')
+        )
+
+        raw_release = str(merged.get('release_dir') or '').strip()
+        release_dir = Path(raw_release).expanduser() if raw_release else ((root / 'Release') if root else None)
+        manifest_path = (release_dir / 'PakManifest.json') if release_dir is not None else None
+        manifest_exists = bool(manifest_path and manifest_path.is_file())
+        manifest_version = _read_manifest_version_fast(manifest_path) if (manifest_exists and manifest_path is not None) else ''
+
+        engine_association = ''
+        if uproject_path:
+            try:
+                raw_uproj = json.loads(Path(uproject_path).read_text(encoding='utf-8-sig'))
+                engine_association = str(raw_uproj.get('EngineAssociation') or '').strip()
+            except (OSError, ValueError, TypeError):
+                engine_association = ''
+
+        effective_svn_url = str(merged.get('svn_url') or '').strip()
+        if not effective_svn_url and raw_root:
+            slim_record = self.get_slim_record(raw_root)
+            if slim_record:
+                effective_svn_url = str(slim_record.get('svn_url') or '').strip()
+
+        return {
+            'project_root': raw_root,
+            'project_name': project_name,
+            'root_exists': root_exists,
+            'has_uproject': bool(uproject_path),
+            'uproject_path': uproject_path,
+            'engine_association': engine_association,
+            'svn_url': effective_svn_url,
+            'release_dir': str(release_dir) if release_dir is not None else '',
+            'manifest_exists': manifest_exists,
+            'manifest': {'version': manifest_version} if manifest_version else {},
+        }
 
     def inspect_project_state(self, preset: dict[str, Any]) -> dict[str, Any]:
         merged = {**LOCAL_PACK_DEFAULTS, **dict(preset or {})}
