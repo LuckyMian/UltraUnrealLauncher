@@ -1,7 +1,16 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **`BUG-009`：IoStore 模式 `COMPACT`/`PATCH` 拆出无 `.utoc` 纯 `.pak` 分包导致 UE 5.7 启动报 `Failed to open descriptor file`** 修复（[docs/bug/bug-009.md](docs/bug/bug-009.md)），`oss_publisher` 已按规范升级至 `v1.4` 并更新 `README.md` 与根目录 `README.md`，101 项 OSS 单测、插件版本一致性测试、真实 5 万+ 文件清单压测与 GUI 冒烟测试全部通过，当前跨主机占用已释放。
+> **致另一台开发主机 / 协作者（当前开发占用中）**：
+> 本主机正在进行 **UUL 启动后主线程卡顿（5–8 秒）性能优化**，请暂缓修改下述文件，待本主机完成验证并推送释放占用后再同步拉取：
+> - **当前阶段**：代码实现与验证中（尚未推送代码改动）
+> - **预计改动文件范围**：
+>   - `plugins/oss_publisher/service.py`（新增轻量预设摘要接口 `inspect_preset_summary()`，优化 `_inspect_cooked_shader_mismatch()` 为 `os.scandir` 浅层优先 + 早退，避免全量 `rglob` 遍历数万个 Cooked 资产）
+>   - `plugins/oss_publisher/page.py`（消除 `_select_preset()` 初始化期间信号级联导致的 `PakManifest.json` 重复解析，`refresh_version_preview()` 复用已读版本号或轻量读取）
+>   - `plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`（按规范递增插件版本与更新日志）
+>   - `plugins/auto_pack/page.py`（`_update_preset_summary()` 优先调用 `inspect_preset_summary` 轻量接口，保留对 `inspect_project_state` 的兼容回退）
+>   - `tests/`（补充启动性能 / 轻量摘要 / 着色器快速扫描单元测试）
+>
+> 上一任务 **`BUG-009`（`v1.4`）** 已完成并合入 `master`。
 
 ---
 
