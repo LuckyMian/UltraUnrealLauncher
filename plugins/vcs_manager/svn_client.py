@@ -331,10 +331,38 @@ def needs_cleanup_from_error(stderr_text: str) -> bool:
     lower = (stderr_text or "").lower()
     return (
         "e155004" in lower
-        or "working copy" in lower and "locked" in lower
+        or ("working copy" in lower and "locked" in lower)
         or "run 'svn cleanup'" in lower
         or "svn cleanup" in lower
+        or "unable to create pristine install stream" in lower
     )
+
+
+def ensure_svn_tmp_dir(target_path: str) -> bool:
+    """确保 SVN 工作副本的 .svn/tmp 目录存在，避免因空目录缺失触发 E720003。
+
+    若补建了缺失的 .svn/tmp 目录返回 True，否则返回 False。
+    """
+    raw = str(target_path or "").strip()
+    if not raw:
+        return False
+    try:
+        current = Path(raw)
+        if current.is_file():
+            current = current.parent
+        if not current.is_dir():
+            return False
+        for candidate in (current, *current.parents):
+            svn_dir = candidate / ".svn"
+            if svn_dir.is_dir():
+                tmp_dir = svn_dir / "tmp"
+                if not tmp_dir.exists():
+                    tmp_dir.mkdir(parents=True, exist_ok=True)
+                    return True
+                return False
+    except OSError:
+        return False
+    return False
 
 
 def is_out_of_date_error(stderr_text: str) -> bool:

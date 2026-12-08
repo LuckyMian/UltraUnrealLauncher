@@ -462,6 +462,77 @@ class SvnRepoManagerGuiTests(unittest.TestCase):
             self.assertIn("仅拉取模式", sync_res["results"][0]["message"])
             self.assertEqual(len(updated_paths), 1)
 
+    def test_ensure_svn_tmp_dir_recovery_and_detailed_profile_sync_error(self) -> None:
+        from unittest import mock
+        from plugins.vcs_manager import VcsCheckerService, VcsProfileService
+        from plugins.vcs_manager.svn_client import ensure_svn_tmp_dir, needs_cleanup_from_error
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "UCS2507"
+            (repo / ".svn").mkdir(parents=True)
+            sub = repo / "Content" / "Main"
+            sub.mkdir(parents=True)
+            plain = root / "NotARepo"
+            plain.mkdir()
+
+            # 1) 缺失 .svn/tmp 时自动补建，已有时幂等返回 False，非 SVN 目录不误建
+            self.assertFalse((repo / ".svn" / "tmp").exists())
+            self.assertTrue(ensure_svn_tmp_dir(str(sub)))
+            self.assertTrue((repo / ".svn" / "tmp").is_dir())
+            self.assertFalse(ensure_svn_tmp_dir(str(repo)))
+            self.assertFalse(ensure_svn_tmp_dir(str(plain)))
+            self.assertFalse((plain / ".svn").exists())
+
+            # 2) E720003 pristine install stream 错误识别为需要 cleanup 恢复
+            self.assertTrue(needs_cleanup_from_error("svn: E720003: Unable to create pristine install stream"))
+
+            # 3) update_svn_repo 遇缺失 .svn/tmp 时先补建；遇锁定/pristine 错误时自动 cleanup 并重试一次
+            (repo / ".svn" / "tmp").rmdir()
+            ctx = PluginContext(ROOT)
+            checker = VcsCheckerService(ctx)
+            checker.get_svn_executable = lambda: "svn"
+            checker.inspect_svn_repo = lambda _p, include_remote=False: {"ok": True, "conflicts": []}
+
+            call_args: list[list[str]] = []
+
+            def fake_run(_exe, args, **_kwargs):
+                call_args.append(list(args))
+                if args[0] == "update" and len(call_args) == 1:
+                    self.assertTrue((repo / ".svn" / "tmp").is_dir())
+                    return 1, "", "svn: E720003: Unable to create pristine install stream"
+                return 0, "Updated to revision 54.", ""
+
+            with mock.patch("plugins.vcs_manager._run_cli_sync", side_effect=fake_run):
+                upd = checker.update_svn_repo(str(repo))
+            self.assertTrue(upd["ok"])
+            self.assertEqual([a[0] for a in call_args], ["update", "cleanup", "update"])
+
+            # 4) sync_profile_repos 阻塞时在 error 中明确携带仓库名和具体报错原因
+            storage = root / "vcs_svn_repos.json"
+            store = SvnRepoStore(storage)
+            store.profiles = [{
+                "id": "p1",
+                "name": "SVN 配置 1",
+                "repos": [{"name": "UCS2507", "path": str(repo), "enabled": True, "pull_only": True, "note": ""}],
+            }]
+            store.last_profile_id = "p1"
+            store.save()
+
+            checker.sync_single_repo = lambda *_a, **_kw: {
+                "path": str(repo),
+                "vcs_type": "svn",
+                "status": "error",
+                "message": "svn: E720003: Unable to create pristine install stream\nsvn: E720003: 系统找不到指定的路径。",
+            }
+            prof_svc = VcsProfileService(checker, storage=storage)
+            res = prof_svc.sync_profile_repos("p1", allow_pull=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(len(res["blocked"]), 1)
+            self.assertIn("1 个外部仓库需要处理或同步失败", res["error"])
+            self.assertIn("UCS2507", res["error"])
+            self.assertIn("Unable to create pristine install stream", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

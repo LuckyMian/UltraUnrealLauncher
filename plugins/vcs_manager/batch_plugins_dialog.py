@@ -33,6 +33,7 @@ from .svn_client import (
     build_propget_args,
     build_status_args,
     build_update_args,
+    ensure_svn_tmp_dir,
     is_out_of_date_error,
     needs_cleanup_from_error,
     parse_svn_status_xml,
@@ -772,6 +773,7 @@ class BatchPluginsVcsDialog(QDialog):
         self._update_row_cells(idx)
         total = len((self._current_summary or SvnStatusSummary()).remote_updates)
         self._start_transfer_monitor("update", total)
+        ensure_svn_tmp_dir(wc_root)
         args = build_update_args(wc_root)
         self.log_pane.log_command(self.svn_exe, args)
         self.runner.run(self.svn_exe, args, self._on_one_update_done, timeout_ms=600000)

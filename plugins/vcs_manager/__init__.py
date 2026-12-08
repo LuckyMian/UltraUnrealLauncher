@@ -46,6 +46,8 @@ from .svn_client import (
     build_cleanup_args,
     build_status_args,
     build_update_args,
+    ensure_svn_tmp_dir,
+    needs_cleanup_from_error,
     parse_svn_status_xml,
 )
 from .svn_panel import SvnRepoDialog
@@ -188,6 +190,7 @@ class VcsCheckerService:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
             return {"ok": False, "stdout": "", "stderr": "", "error": "未检测到 svn.exe 命令行工具"}
+        ensure_svn_tmp_dir(target_path)
         code, stdout, stderr = _run_cli_sync(svn_exe, build_cleanup_args(target_path))
         return {
             "ok": code == 0,
@@ -200,7 +203,12 @@ class VcsCheckerService:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
             return {"ok": False, "updated": False, "conflicts": [], "stdout": "", "stderr": "", "error": "未检测到 svn.exe"}
+        ensure_svn_tmp_dir(target_path)
         code, stdout, stderr = _run_cli_sync(svn_exe, build_update_args(target_path), timeout=1800)
+        if code != 0 and needs_cleanup_from_error(stderr):
+            ensure_svn_tmp_dir(target_path)
+            self.cleanup_svn_repo(target_path)
+            code, stdout, stderr = _run_cli_sync(svn_exe, build_update_args(target_path), timeout=1800)
         if code != 0:
             return {
                 "ok": False,
@@ -730,6 +738,15 @@ class VcsProfileService:
             results.append(row)
             if row["status"] in {"dirty", "conflict", "error", "missing"}:
                 blocked.append(row)
+        error_text = ""
+        if blocked:
+            details: list[str] = []
+            for item in blocked:
+                repo_label = str(item.get("name") or item.get("path") or "未知仓库")
+                raw_msg = str(item.get("message") or item.get("status") or "同步失败").strip()
+                compact_msg = " / ".join(line.strip() for line in raw_msg.splitlines() if line.strip())
+                details.append(f"{repo_label}: {compact_msg}")
+            error_text = f"{len(blocked)} 个外部仓库需要处理或同步失败（{'；'.join(details)}）"
         return {
             "ok": (not cancelled) and len(blocked) == 0,
             "profile_name": profile["name"],
@@ -737,7 +754,7 @@ class VcsProfileService:
             "results": results,
             "blocked": blocked,
             "cancelled": cancelled,
-            "error": "" if not blocked else f"{len(blocked)} 个外部仓库需要处理或同步失败",
+            "error": error_text,
         }
 
 
@@ -746,7 +763,7 @@ class VcsManagerPlugin(LauncherPlugin):
         "vcs.manager",
         "版本控制",
         "SVN 仓库全局管理、冲突解决、过滤规则初始化与工具环境设置",
-        version="1.1",
+        version="1.2",
         order=8,
     )
 

@@ -49,6 +49,7 @@ from .svn_client import (
     build_resolve_args,
     build_status_args,
     build_update_args,
+    ensure_svn_tmp_dir,
     is_out_of_date_error,
     needs_cleanup_from_error,
     parse_svn_info_xml,
@@ -602,6 +603,7 @@ class SvnRepoDialog(QDialog):
         self.state_label.setText("步骤 3/4：正在拉取远端更新（svn update --accept postpone）…")
         total = len(self.status_summary.remote_updates)
         self._start_transfer_monitor("update", total)
+        ensure_svn_tmp_dir(self.wc_root)
         args = build_update_args(self.wc_root)
         self.log_pane.log_command(self.svn_exe, args)
         self.runner.run(self.svn_exe, args, self._wf_after_update, timeout_ms=600000)

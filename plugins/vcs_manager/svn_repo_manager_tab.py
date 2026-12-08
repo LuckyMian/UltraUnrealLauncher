@@ -62,6 +62,7 @@ from .svn_client import (
     build_propget_args,
     build_status_args,
     build_update_args,
+    ensure_svn_tmp_dir,
     needs_cleanup_from_error,
     parse_svn_status_xml,
     prepare_add_command,
@@ -1686,6 +1687,7 @@ class SvnRepoManagerTab(QWidget):
         wc_root = (row.detection.root_path if row.detection else "") or row.path
         row.overview_text = "拉取更新中…"
         self._fill_row_cells(idx)
+        ensure_svn_tmp_dir(wc_root)
         args = build_update_args(wc_root)
         self.runner.run(self.svn_exe, args, self._on_sync_update_done, timeout_ms=600000)
 
