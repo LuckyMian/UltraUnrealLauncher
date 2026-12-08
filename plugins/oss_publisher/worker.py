@@ -67,10 +67,11 @@ class EventWriter:
         self.secrets = secret_values(params)
         self._lock = threading.RLock()
         self._log = None
-        if log_file:
-            path = Path(log_file)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._log = path.open('a', encoding='utf-8', newline='\n')
+        self.log_file = Path(log_file) if log_file else None
+        self.log_dir = self.log_file.parent if self.log_file else None
+        if self.log_file:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            self._log = self.log_file.open('a', encoding='utf-8', newline='\n')
 
     def __call__(self, event):
         with self._lock:
@@ -84,6 +85,17 @@ class EventWriter:
     def close(self):
         if self._log:
             self._log.close()
+
+
+def _resolve_operation_log_file(params, emit, filename: str) -> str | None:
+    """优先使用显式 params['log_file']，其次落盘到当前 UUL 任务日志目录（与 worker.log 同目录）。"""
+    explicit = params.get('log_file')
+    if explicit:
+        return str(explicit)
+    log_dir = getattr(emit, 'log_dir', None)
+    if log_dir:
+        return str(Path(log_dir) / filename)
+    return None
 
 
 def resolve_storage_targets(params) -> tuple[bool, bool]:
@@ -346,7 +358,7 @@ def execute(operation, params, emit, cancel_event):
             configuration=params.get('configuration', 'Development'),
             target=params.get('target', ''),
             msvc_version=params.get('msvc_version', ''),
-            log_file=params.get('log_file'),
+            log_file=_resolve_operation_log_file(params, emit, 'build_editor.log'),
         )
         return run_build_editor(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'cook':
@@ -361,7 +373,7 @@ def execute(operation, params, emit, cancel_event):
             strategy=params.get('strategy', 'patch'), iterate=params.get('iterate'),
             platform=params.get('platform', 'Win64'),
             shader_formats=params.get('shader_formats'),
-            log_file=params.get('log_file'),
+            log_file=_resolve_operation_log_file(params, emit, 'cook.log'),
             clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
             refresh_ufs_manifest=bool(params.get('refresh_ufs_manifest', True)),
         )
@@ -377,7 +389,7 @@ def execute(operation, params, emit, cancel_event):
             platform=params.get('platform', 'Win64'),
             skip_cook=params.get('skip_cook'),
             shader_formats=params.get('shader_formats'),
-            log_file=params.get('log_file'),
+            log_file=_resolve_operation_log_file(params, emit, 'stage.log'),
             clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
             prune_orphan_cooked_after_stage=bool(params.get('prune_orphan_cooked_after_stage', True)),
         )

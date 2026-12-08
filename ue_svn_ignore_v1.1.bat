@@ -158,6 +158,9 @@ findstr /x /c:"Release" "%RIGN_FILE%" >nul 2>&1 || echo Release>> "%RIGN_FILE%"
 findstr /x /c:"release" "%RIGN_FILE%" >nul 2>&1 || echo release>> "%RIGN_FILE%"
 findstr /x /c:"Build" "%RIGN_FILE%" >nul 2>&1 || echo Build>> "%RIGN_FILE%"
 findstr /x /c:"build" "%RIGN_FILE%" >nul 2>&1 || echo build>> "%RIGN_FILE%"
+findstr /x /c:"build_editor.log" "%RIGN_FILE%" >nul 2>&1 || echo build_editor.log>> "%RIGN_FILE%"
+findstr /x /c:"cook.log" "%RIGN_FILE%" >nul 2>&1 || echo cook.log>> "%RIGN_FILE%"
+findstr /x /c:"stage.log" "%RIGN_FILE%" >nul 2>&1 || echo stage.log>> "%RIGN_FILE%"
 svn propset svn:ignore --file "%RIGN_FILE%" "%WCROOT%"
 set "RPS_RC=%ERRORLEVEL%"
 del /f /q "%RIGN_FILE%" >nul 2>&1
@@ -173,6 +176,7 @@ rem ================= 第 2 步：处理白名单（不排除的路径） =================
 echo [2/3] 正在处理白名单（不排除的路径）...
 set /a KEEP_FAILED=0
 set /a PROT_COUNT=0
+set /a PROT_DIR_COUNT=0
 if %KEEP_COUNT%==0 goto KEEP_SKIP
 echo       白名单条目：
 for /l %%I in (1,1,%KEEP_COUNT%) do echo           !KEEP_%%I!
@@ -257,14 +261,23 @@ goto END
 rem  递归收集"已经在版本控制里"的目标，结果放在 VC_COUNT / VC_1..VC_n
 set /a VC_COUNT=0
 
-rem  .vsconfig 及根目录打包输出目录（Windows / Release / release）直接按根目录路径检查
+rem  .vsconfig、根目录编译/打包日志及根目录打包输出目录（Windows / Release / Build）直接按根目录路径检查
 call :CHECK_VER "%WCROOT%\.vsconfig"
+call :CHECK_VER "%WCROOT%\build_editor.log"
+call :CHECK_VER "%WCROOT%\cook.log"
+call :CHECK_VER "%WCROOT%\stage.log"
 for /f "usebackq delims=" %%D in (`dir /b /ad "%WCROOT%" 2^>nul ^| findstr /i /x "Windows Release Build"`) do call :CHECK_VER "%WCROOT%\%%D"
 
 rem  递归扫描整棵工作副本找同名目录
 rem  先用 findstr 按目录名过滤（只看目录，含隐藏目录，名字不匹配的会被丢掉），
 rem  剩下的候选再逐个用 svn info 判断有没有被纳入版本控制
 for /f "usebackq delims=" %%D in (`dir /s /b /ad "%WCROOT%" 2^>nul ^| findstr /i /r "\\Binaries$ \\DerivedDataCache$ \\Intermediate$ \\Saved$ \\.vs$"`) do call :CHECK_VER "%%~fD"
+
+rem  因白名单受保护的排除目录（如 Plugins\UnrealPackTimeVerification\Binaries、Release）无法整目录移出，
+rem  继续扫描其直接子项，将非受保护且已版本化的同级目录/文件（如 Win64）移出版本控制
+if not "!PROT_DIR_COUNT!"=="0" (
+    for /l %%P in (1,1,!PROT_DIR_COUNT!) do call :COLLECT_PROT_DIR "!PROT_DIR_%%P!"
+)
 
 rem  *.sln 同样递归找
 for /f "usebackq delims=" %%F in (`dir /s /b /a-d "%WCROOT%\*.sln" 2^>nul`) do call :CHECK_VER "%%~fF"
@@ -298,8 +311,21 @@ call :GET_SCHED "%TP%"
 if /i "!SCHED!"=="delete" exit /b 0
 call :IS_PROT "%TP%"
 if not errorlevel 1 exit /b 0
+if not "!VC_COUNT!"=="0" (
+    for /l %%K in (1,1,!VC_COUNT!) do if /i "!TP!"=="!VC_%%K!" exit /b 0
+)
 set /a VC_COUNT+=1
 set "VC_!VC_COUNT!=%TP%"
+exit /b 0
+
+
+:COLLECT_PROT_DIR
+rem  %1 受保护的白名单祖先目录；收集其下所有非受保护且已纳入版本控制的直接子项
+set "CPD=%~1"
+if not exist "!CPD!\" exit /b 0
+for /f "usebackq delims=" %%C in (`dir /b /a "!CPD!" 2^>nul`) do (
+    if /i not "%%C"==".svn" call :CHECK_VER "!CPD!\%%C"
+)
 exit /b 0
 
 
@@ -339,6 +365,17 @@ rem  %1 受保护的路径（白名单路径本身或其父目录），"移出版本控制"阶段会跳过它们
 set "PA=%~1"
 set /a PROT_COUNT+=1
 set "PROT_!PROT_COUNT!=%PA%"
+exit /b 0
+
+
+:PROT_DIR_ADD
+rem  %1 受保护的白名单祖先目录（位于被排除目录之内），供 :COLLECT 清理同级非白名单已版本化子项
+set "PD=%~1"
+if not "!PROT_DIR_COUNT!"=="0" (
+    for /l %%J in (1,1,!PROT_DIR_COUNT!) do if /i "!PD!"=="!PROT_DIR_%%J!" exit /b 0
+)
+set /a PROT_DIR_COUNT+=1
+set "PROT_DIR_!PROT_DIR_COUNT!=!PD!"
 exit /b 0
 
 
@@ -480,6 +517,7 @@ for /l %%I in (1,1,%ANC_COUNT%) do (
 for /l %%I in (1,1,%ANC_TOP%) do (
     set "ANC_ITEM=!ANC_%%I!"
     call :PROT_ADD "!ANC_ITEM!"
+    call :PROT_DIR_ADD "!ANC_ITEM!"
     call :IGNORE_STAR "!ANC_ITEM!"
 )
 exit /b 0

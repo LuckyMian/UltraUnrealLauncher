@@ -1,18 +1,17 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（当前占用中）**：
-> - **当前正在处理**：将 `build_editor.log` / `cook.log` / `stage.log` 默认落盘目录从 UE 工程仓库根目录迁移至 UUL 自身日志目录（`logs/oss_publisher/<task_id>/` 或 UUL 侧回退日志目录），避免污染 UE 工程 SVN/Git 仓库；同时修复根目录 `ue_svn_ignore_v1.1.bat` 白名单目录清理盲区。
-> - **预计改动文件范围**：
->   - `plugins/oss_publisher/worker.py`
->   - `plugins/oss_publisher/packer/cooker.py`（检查并兜底默认日志路径，确保不写入 UE 工程仓库）
->   - `plugins/oss_publisher/README.md` 与 `plugins/oss_publisher/__init__.py`（版本号 `1.5` → `1.6`）
->   - `ue_svn_ignore_v1.1.bat`（同步保护白名单并清理白名单祖先目录下已版本化的非白名单兄弟目录/文件）
->   - `tests/`（补充日志落盘与忽略脚本相关单元测试）
-> - **当前阶段**：代码改造与测试验证进行中，完成后将同步释放占用并推送。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机已完成 **构建/烘焙日志迁移至 UUL 目录（`v1.6`）与 `ue_svn_ignore_v1.1.bat` 白名单目录清理修复**，`oss_publisher` 已升级至 `v1.6` 并同步更新 `README.md`，新增 `tests/test_oss_operation_logs.py` 及 `tests/test_vcs_manager.py` 真实 SVN 端到端测试全部通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **构建与烘焙日志迁移至 UUL 目录 & SVN 忽略脚本白名单目录清理修复（`v1.6`）**：
+  - `plugins/oss_publisher/worker.py`：`EventWriter` 记录当前任务日志目录（`log_dir`），新增 `_resolve_operation_log_file()`，未显式传入 `params['log_file']` 时自动将 `build_editor.log`、`cook.log`、`stage.log` 落盘到当前 UUL 任务日志目录（`<UUL>/logs/oss_publisher/<task_id>/`，与 `worker.log` 同目录）；
+  - `plugins/oss_publisher/packer/cooker.py`：新增 `default_operation_log_path()`，CLI/直接调用默认落盘至 `<UUL>/logs/oss_publisher/standalone/<工程名>/`（支持 `UUL_OSS_LOG_DIR` 覆写），不再写入 UE 工程根目录；
+  - `ue_svn_ignore_v1.1.bat`（GBK 编码）：根目录 `svn:ignore` 与清理列表补充 `build_editor.log`、`cook.log`、`stage.log`；新增 `:PROT_DIR_ADD` / `:COLLECT_PROT_DIR`，对因白名单受保护的排除目录（如 `Plugins\UnrealPackTimeVerification\Binaries`、`Release`）继续扫描直接子项，移出非白名单且已版本化的兄弟目录/文件（如 `Win64\`），同时完整保留白名单文件；
+  - 新增 `tests/test_oss_operation_logs.py` 并扩展 `tests/test_vcs_manager.py`，全量相关测试与插件版本一致性测试全部通过。
 
 - **UUL 启动与预设切换主线程卡顿性能优化（`v1.5`）**：
   - `plugins/oss_publisher/service.py`：新增 `inspect_preset_summary()` 轻量预设摘要接口与 `_read_manifest_version_fast()` 顶层版本号快速提取；重构 `_inspect_cooked_shader_mismatch()` 为 `os.scandir` 两阶段浅层优先扫描 + 早退，49,355 文件工程耗时从 `3.34s` 降至 `< 1ms`；

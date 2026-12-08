@@ -26,6 +26,20 @@ _PRESERVED_COOKED_FILENAMES = frozenset({"assetregistry.bin"})
 _PRESERVED_COOKED_SUFFIXES = (".uproject", ".uplugin", ".upluginmanifest", ".stinfo")
 
 
+def _uul_oss_log_root() -> Path:
+    override = str(os.environ.get("UUL_OSS_LOG_DIR") or "").strip()
+    if override:
+        return Path(override).resolve()
+    return Path(__file__).resolve().parents[3] / "logs" / "oss_publisher"
+
+
+def default_operation_log_path(project_root: str | Path, filename: str) -> Path:
+    """将 build_editor/cook/stage 日志默认落盘到 UUL 自身日志目录，避免污染 UE 工程仓库。"""
+    root = Path(project_root).resolve()
+    safe_name = re.sub(r"[^A-Za-z0-9._\u4e00-\u9fff-]+", "_", root.name).strip("._ ") or "project"
+    return _uul_oss_log_root() / "standalone" / safe_name / filename
+
+
 def normalize_shader_formats(value) -> tuple[str, ...]:
     """规范化目标着色器格式，默认仅 SM6，PROJECT 沿用工程设置。"""
     if value is None:
@@ -754,7 +768,7 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
     if emit:
         shader_label = "沿用工程设置" if shader_formats == ("PROJECT",) else ", ".join(shader_formats)
         emit({"event": "log", "level": "INFO", "message": f"Cook 目标着色器格式：{shader_label}"})
-    log_path = Path(request.log_file) if request.log_file else root / "cook.log"
+    log_path = Path(request.log_file) if request.log_file else default_operation_log_path(root, "cook.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     cooked = 0
@@ -962,7 +976,7 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
             "phase": "stage",
             "message": f"正在无头构建运行时 (Build+Stage，{'跳过 Cook' if skip_cook else '含 Cook · 着色器 ' + ', '.join(shader_formats)})",
         })
-    log_path = Path(request.log_file) if request.log_file else root / "stage.log"
+    log_path = Path(request.log_file) if request.log_file else default_operation_log_path(root, "stage.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     code = -1
@@ -1156,7 +1170,7 @@ def run_build_editor(request: BuildRequest, emit=None, cancel_event=None) -> Bui
             "message": f"正在编译工程 Editor ({target} {request.platform} {request.configuration} · {toolchain['compiler']} {toolchain['version']})",
         })
 
-    log_path = Path(request.log_file) if request.log_file else root / "build_editor.log"
+    log_path = Path(request.log_file) if request.log_file else default_operation_log_path(root, "build_editor.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     code = -1
@@ -1232,6 +1246,6 @@ def run_build_editor(request: BuildRequest, emit=None, cancel_event=None) -> Bui
 __all__ = [
     "BuildRequest", "BuildResult", "CleanCookedResult", "CookedInspectResult",
     "CookRequest", "CookResult", "DEFAULT_COOKED_BLOAT_WARN_BYTES", "PruneOrphansResult",
-    "StageRequest", "StageResult", "clean_cooked_dir", "inspect_cooked_dir",
+    "StageRequest", "StageResult", "clean_cooked_dir", "default_operation_log_path", "inspect_cooked_dir",
     "prune_orphan_cooked_files", "run_build_editor", "run_cook", "run_stage",
 ]

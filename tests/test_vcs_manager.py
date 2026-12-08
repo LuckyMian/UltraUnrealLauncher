@@ -405,7 +405,12 @@ class VcsManagerGuiTests(unittest.TestCase):
         self.assertIn('echo release>> "%RIGN_FILE%"', content)
         self.assertIn('echo Build>> "%RIGN_FILE%"', content)
         self.assertIn('echo build>> "%RIGN_FILE%"', content)
+        self.assertIn('echo build_editor.log>> "%RIGN_FILE%"', content)
+        self.assertIn('echo cook.log>> "%RIGN_FILE%"', content)
+        self.assertIn('echo stage.log>> "%RIGN_FILE%"', content)
         self.assertIn('findstr /i /x "Windows Release Build"', content)
+        self.assertIn("\n:COLLECT_PROT_DIR\n", content)
+        self.assertIn("\n:PROT_DIR_ADD\n", content)
 
     def test_end_to_end_bat_fix_and_targets_commit_on_temp_svn_repo(self):
         if not shutil.which("svn") or not shutil.which("svnadmin"):
@@ -496,6 +501,88 @@ class VcsManagerGuiTests(unittest.TestCase):
             self.assertTrue((wc / "Build" / "LocalBuild.txt").is_file())
             self.assertTrue((wc / "Plugins" / "P1" / "Intermediate" / "a.obj").is_file())
             self.assertTrue((wc / "Content" / "Windows" / "WindowMesh.uasset").is_file())
+
+    def test_ue_svn_ignore_bat_cleans_versioned_siblings_under_whitelisted_binaries_and_logs(self):
+        if not shutil.which("svn") or not shutil.which("svnadmin"):
+            self.skipTest("未安装 svn / svnadmin，跳过真实仓库端到端测试")
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            wc = base / "wc"
+            cfg = base / "cfg"
+            cfg.mkdir()
+
+            def run_cmd(cmd, cwd=None, inp=None):
+                res = subprocess.run(cmd, cwd=cwd, input=inp, capture_output=True)
+                return (
+                    res.returncode,
+                    res.stdout.decode("gbk", errors="replace"),
+                    res.stderr.decode("gbk", errors="replace"),
+                )
+
+            rc, _, err = run_cmd(["svnadmin", "create", str(repo)])
+            self.assertEqual(rc, 0, err)
+            rc, _, err = run_cmd(["svn", "checkout", "--config-dir", str(cfg), repo.as_uri(), str(wc)])
+            self.assertEqual(rc, 0, err)
+
+            # 构造与真实工程一致的场景：
+            # 1) 白名单文件 + 同级已入库 Win64 编译产物
+            tp_dll = wc / "Plugins" / "UnrealPackTimeVerification" / "Binaries" / "ThirdParty" / "Win64" / "TimeVerificationCrypto.dll"
+            tp_dll.parent.mkdir(parents=True)
+            tp_dll.write_bytes(b"crypto")
+            win64_dir = wc / "Plugins" / "UnrealPackTimeVerification" / "Binaries" / "Win64"
+            win64_dir.mkdir(parents=True)
+            (win64_dir / "UnrealEditor-TimeVerification.dll").write_bytes(b"dll")
+            (win64_dir / "UnrealEditor-TimeVerification.pdb").write_bytes(b"pdb")
+            # 2) Release 白名单 PakManifest.json + 同级已入库产物
+            (wc / "Release").mkdir()
+            (wc / "Release" / "PakManifest.json").write_text("{}", encoding="utf-8")
+            (wc / "Release" / "Game.pak").write_bytes(b"pak")
+            # 3) 根目录已入库编译/打包日志
+            for log_name in ("build_editor.log", "cook.log", "stage.log"):
+                (wc / log_name).write_text("old log", encoding="utf-8")
+
+            rc, _, err = run_cmd([
+                "svn", "add", "--config-dir", str(cfg), "--force",
+                str(wc / "Plugins"), str(wc / "Release"),
+                str(wc / "build_editor.log"), str(wc / "cook.log"), str(wc / "stage.log"),
+            ])
+            self.assertEqual(rc, 0, err)
+            rc, _, err = run_cmd(["svn", "commit", "--config-dir", str(cfg), "-m", "initial dirty commit", str(wc)])
+            self.assertEqual(rc, 0, err)
+
+            # 执行 ue_svn_ignore_v1.1.bat /fix
+            bat = ROOT / "ue_svn_ignore_v1.1.bat"
+            rc, out, err = run_cmd(["cmd.exe", "/d", "/c", "call", str(bat), "/path", str(wc), "/fix"], cwd=str(wc), inp=b"\r\n")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(err.strip(), "", f"bat stderr 不应有错误：{err}")
+
+            rc, _, err = run_cmd(["svn", "update", "--config-dir", str(cfg), str(wc)])
+            self.assertEqual(rc, 0, err)
+            rc, _, err = run_cmd(["svn", "commit", "--config-dir", str(cfg), "-m", "apply fixed ignore rules", str(wc)])
+            self.assertEqual(rc, 0, err)
+
+            # 1) 修改 Win64 产物、Release/Game.pak 及三个日志文件，svn status 必须保持完全干净
+            (win64_dir / "UnrealEditor-TimeVerification.dll").write_bytes(b"dll-rebuilt")
+            (win64_dir / "UnrealEditor-TimeVerification.pdb").write_bytes(b"pdb-rebuilt")
+            (wc / "Release" / "Game.pak").write_bytes(b"pak-rebuilt")
+            for log_name in ("build_editor.log", "cook.log", "stage.log"):
+                (wc / log_name).write_text("new log", encoding="utf-8")
+            rc, st, err = run_cmd(["svn", "status", "--config-dir", str(cfg), str(wc)])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(st.strip(), "", f"重构非白名单文件后工作副本应保持干净，实际：{st}")
+
+            # 2) 白名单文件仍受版本控制，修改它们应正常出现在 svn status 中
+            tp_dll.write_bytes(b"crypto-v2")
+            (wc / "Release" / "PakManifest.json").write_text('{"v":2}', encoding="utf-8")
+            rc, st, err = run_cmd(["svn", "status", "--config-dir", str(cfg), str(wc)])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("TimeVerificationCrypto.dll", st)
+            self.assertIn("PakManifest.json", st)
+            self.assertNotIn("UnrealEditor-TimeVerification", st)
+            self.assertNotIn("Game.pak", st)
+            self.assertNotIn(".log", st)
 
 
 if __name__ == "__main__":

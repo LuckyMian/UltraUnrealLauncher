@@ -1,7 +1,7 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.5`
+- **当前版本**：`1.6`
 - **最近更新**：`2026-12-08`
 
 ## 功能简介
@@ -9,6 +9,11 @@
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.6（2026-12-08）
+- **构建与烘焙日志迁移至 UUL 日志目录，不再污染 UE 工程仓库**：
+  - `worker.py`：`EventWriter` 记录当前任务日志目录（`log_dir`），并新增 `_resolve_operation_log_file()`；当调用方未显式传入 `params['log_file']` 时，`build_editor`、`cook`、`stage` 自动将 `build_editor.log`、`cook.log`、`stage.log` 写入当前 UUL 任务日志目录（`<UUL>/logs/oss_publisher/<task_id>/`，与 `worker.log` 同目录，点击“打开日志目录”即可直接查看）。
+  - `packer/cooker.py`：新增 `default_operation_log_path()`，CLI 或直接调用未指定 `log_file` 时默认落盘至 `<UUL>/logs/oss_publisher/standalone/<工程名>/`（支持 `UUL_OSS_LOG_DIR` 环境变量覆写），彻底避免在 UE 工程根目录生成未忽略的 `.log` 文件导致 SVN/Git 反复提交。
 
 ### v1.5（2026-12-08）
 - **修复启动及切换预设时的主线程长时间卡顿（5–8 秒 → < 1 秒）**：
