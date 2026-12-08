@@ -10,11 +10,13 @@ from typing import Any
 
 from PySide6.QtCore import QStandardPaths
 
-from .models import DEFAULT_MIN_FREE_DISK_GB, serialize_enabled_steps
+from .models import DEFAULT_MIN_FREE_DISK_GB, DEFAULT_SLIM_MODE, SlimMode, serialize_enabled_steps
 
 SCHEMA_VERSION = 1
 EXPORT_KIND = "auto_pack_config"
 MAX_CONFIG_BYTES = 1 << 20
+
+VALID_SLIM_MODES = frozenset(mode.value for mode in SlimMode)
 
 CONFIG_FIELDS = frozenset(
     {
@@ -27,6 +29,7 @@ CONFIG_FIELDS = frozenset(
         "min_free_disk_gb",
         "auto_continue_after_preview",
         "enabled_steps",
+        "slim_mode",
     }
 )
 
@@ -52,6 +55,7 @@ def default_config_values() -> dict[str, Any]:
         "min_free_disk_gb": DEFAULT_MIN_FREE_DISK_GB,
         "auto_continue_after_preview": True,
         "enabled_steps": serialize_enabled_steps(None),
+        "slim_mode": DEFAULT_SLIM_MODE.value,
     }
 
 
@@ -96,6 +100,12 @@ def _clean_single_config(raw: Any, *, require_id: bool = True) -> dict[str, Any]
         item["enabled_steps"] = serialize_enabled_steps(steps_raw)
     else:
         item["enabled_steps"] = serialize_enabled_steps(None)
+
+    if "slim_mode" in raw:
+        slim_raw = raw["slim_mode"]
+        if not isinstance(slim_raw, str) or slim_raw.strip().lower() not in VALID_SLIM_MODES:
+            raise ValueError("slim_mode 必须为有效的项目瘦身选项")
+        item["slim_mode"] = slim_raw.strip().lower()
 
     return item
 

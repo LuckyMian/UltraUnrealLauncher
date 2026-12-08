@@ -9,12 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from .models import (
+    DEFAULT_SLIM_MODE,
+    SLIM_MODE_CATEGORIES,
+    SLIM_MODE_LABELS,
     Decision,
     NodeStatus,
     PackStrategy,
+    SlimMode,
     StepId,
     StepValidationResult,
     normalize_enabled_steps,
+    normalize_slim_mode,
     resolve_oss_publish_targets,
 )
 from .pre_check import run_pre_checks
@@ -243,6 +248,8 @@ def validate_pipeline_steps(
     enabled_steps: Mapping[Any, Any] | None,
     preset: Mapping[str, Any] | None = None,
     project_state: Mapping[str, Any] | None = None,
+    *,
+    slim_mode: SlimMode | str = DEFAULT_SLIM_MODE,
 ) -> StepValidationResult:
     """在启动自动打包前，根据步骤勾选组合与当前工程磁盘状态检查前置依赖问题。
 
@@ -318,18 +325,36 @@ def validate_pipeline_steps(
             "未勾选「7. 打包预览与策略」但勾选了「8. 执行打包」：将跳过变更预览与自动策略判定（含敏感删除自动转 COMPACT），直接按基线兼容性或 OSS 预设策略打包。"
         )
 
-    # 6. 前置步骤 8（执行打包）未勾选，但勾选了步骤 9b（执行发布）
+    # 6. 前置步骤 8（执行打包）未勾选，但勾选了步骤 10（执行发布）
     enable_local, enable_cloud = resolve_oss_publish_targets(preset_map)
     if steps[StepId.PUBLISH]:
         if not steps[StepId.PACK] and (enable_local or enable_cloud) and state:
             manifest_ok = _bool(state.get("manifest_exists")) and _bool(state.get("manifest_valid"))
             if not manifest_ok:
                 blocking.append(
-                    "未勾选「8. 执行打包」但勾选了「9b. 执行发布」，且当前 Release 目录缺少有效的 PakManifest.json 打包产物，无法直接发布。请勾选步骤 8 或先完成本地打包。"
+                    "未勾选「8. 执行打包」但勾选了「10. 执行发布」，且当前 Release 目录缺少有效的 PakManifest.json 打包产物，无法直接发布。请勾选步骤 8 或先完成本地打包。"
                 )
         if enable_local and not str(preset_map.get("local_store_dir") or preset_map.get("local_store") or "").strip():
             warnings.append(
-                "已勾选「9b. 执行发布」且 OSS 预设启用了本地存储，但未填写本地存储目录，执行发布时将会失败。"
+                "已勾选「10. 执行发布」且 OSS 预设启用了本地存储，但未填写本地存储目录，执行发布时将会失败。"
+            )
+
+    # 7. 步骤 11（项目瘦身）的瘦身模式安全校验
+    if steps[StepId.SLIM]:
+        resolved_mode = normalize_slim_mode(slim_mode)
+        svn_url = str(preset_map.get("svn_url") or state.get("svn_url") or "").strip()
+        has_svn = _bool(state.get("has_svn"))
+        if resolved_mode == SlimMode.REMOVE_ALL and state and not svn_url and not has_svn:
+            blocking.append(
+                "已勾选「11. 项目瘦身（全部移除，仅保留配置）」，但未配置 SVN 仓库地址且本地不存在 .svn，全部移除后下次将无法从远端拉取 SVN 工程。请先在 OSS 预设中填写 SVN 地址或改选其他瘦身模式。"
+            )
+        if resolved_mode == SlimMode.KEEP_SVN_ONLY and state and not has_svn and not steps[StepId.PROJECT_SYNC]:
+            blocking.append(
+                "已勾选「11. 项目瘦身（仅保留 .svn 文件夹）」，但当前工程目录未检测到 .svn 且未勾选「3. 项目同步 / 初始化」，无法保留 .svn 瘦身。"
+            )
+        if resolved_mode in {SlimMode.KEEP_SVN_ONLY, SlimMode.REMOVE_ALL} and steps[StepId.PACK] and not steps[StepId.PUBLISH]:
+            warnings.append(
+                "已勾选「8. 执行打包」和「11. 项目瘦身」（当前瘦身模式会清理 Release 目录），但未勾选「10. 执行发布」，打包产物在未发布前即会被清理。"
             )
 
     return StepValidationResult(blocking=blocking, warnings=warnings)
@@ -345,20 +370,20 @@ decide_strategy = decide_pack_strategy
 
 
 def decide_pre_publish(pack_mode: str) -> Decision:
-    """发布前检查分支（与发布动作并行；当前暂未开发，不阻塞发布）。"""
+    """步骤 9：发布前检查（当前暂未开发，顺序跳过不阻塞后续步骤 10 执行发布）。"""
     if str(pack_mode) == "publish":
         return Decision(
             True,
             "skip",
-            "发布前检查暂未开发，本次跳过（与执行发布并行，不阻塞发布）",
+            "发布前检查暂未开发，本次跳过并继续执行步骤 10（执行发布）",
             NodeStatus.SKIPPED,
-            {"parallel_with": "publish", "implemented": False},
+            {"implemented": False},
         )
     return Decision(True, "skip", "本地打包模式，无需发布前检查", NodeStatus.SKIPPED)
 
 
 def decide_publish(pack_mode: str, preset: Mapping[str, Any] | None = None) -> Decision:
-    """执行发布分支（与发布前检查并行），结合 OSS 预设的本地/云端存储勾选判定实际发布动作。"""
+    """步骤 10：执行发布，结合 OSS 预设的本地/云端存储勾选判定实际发布动作。"""
     if str(pack_mode) != "publish":
         return Decision(True, "skip", "本地打包模式，跳过发布", NodeStatus.SKIPPED)
     if preset is not None:
@@ -369,7 +394,7 @@ def decide_publish(pack_mode: str, preset: Mapping[str, Any] | None = None) -> D
                 "skip",
                 "OSS 预设未勾选本地存储或云端存储，跳过上传发布",
                 NodeStatus.SKIPPED,
-                {"parallel_with": "pre_publish", "enable_local_store": False, "enable_cloud_store": False},
+                {"enable_local_store": False, "enable_cloud_store": False},
             )
         targets: list[str] = []
         if enable_local:
@@ -383,7 +408,6 @@ def decide_publish(pack_mode: str, preset: Mapping[str, Any] | None = None) -> D
             f"将按 OSS 预设执行发布（目标：{target_summary}）",
             NodeStatus.RUNNING,
             {
-                "parallel_with": "pre_publish",
                 "enable_local_store": enable_local,
                 "enable_cloud_store": enable_cloud,
             },
@@ -391,9 +415,49 @@ def decide_publish(pack_mode: str, preset: Mapping[str, Any] | None = None) -> D
     return Decision(
         True,
         "publish",
-        "打包并发布模式，将执行发布（与发布前检查并行）",
+        "打包并发布模式，将执行发布",
         NodeStatus.RUNNING,
-        {"parallel_with": "pre_publish"},
+        {},
+    )
+
+
+def decide_slim(
+    slim_mode: SlimMode | str = DEFAULT_SLIM_MODE,
+    preset: Mapping[str, Any] | None = None,
+    project_state: Mapping[str, Any] | None = None,
+) -> Decision:
+    """步骤 11：根据所选瘦身模式判定要清理的目录分类与执行参数。"""
+    mode = normalize_slim_mode(slim_mode)
+    categories = list(SLIM_MODE_CATEGORIES[mode])
+    label = SLIM_MODE_LABELS[mode]
+    preset_map = dict(preset or {})
+    state = dict(project_state or {})
+    svn_url = str(preset_map.get("svn_url") or state.get("svn_url") or "").strip()
+
+    if mode == SlimMode.REMOVE_ALL and state and not svn_url and not _bool(state.get("has_svn")):
+        return Decision(
+            False,
+            "missing_svn_url",
+            "未配置 SVN 仓库地址且本地不存在 .svn，禁止执行「全部移除」瘦身（避免下次无法从远端拉取 SVN 工程）",
+            NodeStatus.FAILED,
+            {"slim_mode": mode.value, "categories": categories},
+        )
+
+    # 删除 Release 时由 oss_publisher 原子备份 PakManifest.json 到应用数据目录，
+    # 此处设 preserve_pak_manifest=False 确保磁盘目录严格符合「仅保留 .svn」或「全部移除」，
+    # 下次自动打包通过 slim_restore 时会自动从备份恢复 PakManifest.json。
+    preserve_pak_manifest = mode == SlimMode.SAVED_ONLY
+    return Decision(
+        True,
+        "slim",
+        f"将执行项目瘦身：{label}",
+        NodeStatus.RUNNING,
+        {
+            "slim_mode": mode.value,
+            "label": label,
+            "categories": categories,
+            "preserve_pak_manifest": preserve_pak_manifest,
+        },
     )
 
 

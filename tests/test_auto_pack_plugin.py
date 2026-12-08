@@ -16,13 +16,15 @@ from launcher.plugin_api import PluginContext
 from launcher.plugin_manager import PluginManager
 from plugins.auto_pack.config_store import AutoPackConfigStore, export_config_file, import_config_file
 from plugins.auto_pack.decision import decide_pre_publish, decide_publish
-from plugins.auto_pack.flowchart_widget import FlowchartWidget
+from plugins.auto_pack.flowchart_widget import FlowchartWidget, STATUS_DOT_COLORS
 from plugins.auto_pack.models import (
     DEFAULT_MIN_FREE_DISK_GB,
+    DEFAULT_SLIM_MODE,
     NodeStatus,
     PackMode,
     PipelineConfig,
     PipelineContext,
+    SlimMode,
     StepId,
     default_enabled_steps,
 )
@@ -99,20 +101,36 @@ class AutoPackPluginTests(unittest.TestCase):
         self.assertEqual(header.sectionResizeMode(0), header.ResizeMode.Interactive)
         self.assertFalse(header.stretchLastSection())
 
-    def test_flowchart_has_eleven_nodes_with_pre_check_and_parallel_publish_tail(self):
+    def test_flowchart_ordered_list_twelve_steps_with_colored_status_dots(self):
         widget = FlowchartWidget()
         self.addCleanup(widget.deleteLater)
-        self.assertEqual(len(widget._nodes), 11)
+        self.assertEqual(len(widget._nodes), 12)
         self.assertIn("0.", widget._nodes[StepId.PRE_CHECK].text())
         self.assertIn("前置检查", widget._nodes[StepId.PRE_CHECK].text())
+        self.assertIn("9.", widget._nodes[StepId.PRE_PUBLISH].text())
+        self.assertNotIn("9a.", widget._nodes[StepId.PRE_PUBLISH].text())
+        self.assertIn("10.", widget._nodes[StepId.PUBLISH].text())
+        self.assertNotIn("9b.", widget._nodes[StepId.PUBLISH].text())
+        self.assertIn("11.", widget._nodes[StepId.SLIM].text())
+        self.assertIn("项目瘦身", widget._nodes[StepId.SLIM].text())
+
+        # 默认 0..10 勾选，步骤 11 默认不勾选
+        self.assertTrue(widget.is_step_enabled(StepId.PRE_CHECK))
+        self.assertTrue(widget.is_step_enabled(StepId.PUBLISH))
+        self.assertFalse(widget.is_step_enabled(StepId.SLIM))
+
+        # 状态圆点可展示绿/红状态与自定义染色
         widget.set_node_status(StepId.PRE_CHECK, NodeStatus.SUCCESS, "空间充足")
         widget.set_node_status(StepId.PRE_PUBLISH, NodeStatus.SKIPPED, "暂未开发")
-        widget.set_node_status(StepId.PUBLISH, NodeStatus.SUCCESS, "发布完成")
+        widget.set_node_status(StepId.PUBLISH, NodeStatus.FAILED, "发布失败")
         self.assertEqual(widget.status(StepId.PRE_CHECK), NodeStatus.SUCCESS)
+        self.assertEqual(widget.dot_color(StepId.PRE_CHECK), STATUS_DOT_COLORS[NodeStatus.SUCCESS])
         self.assertEqual(widget.status(StepId.PRE_PUBLISH), NodeStatus.SKIPPED)
-        self.assertEqual(widget.status(StepId.PUBLISH), NodeStatus.SUCCESS)
-        self.assertIn("9a.", widget._nodes[StepId.PRE_PUBLISH].text())
-        self.assertIn("9b.", widget._nodes[StepId.PUBLISH].text())
+        self.assertEqual(widget.status(StepId.PUBLISH), NodeStatus.FAILED)
+        self.assertEqual(widget.dot_color(StepId.PUBLISH), STATUS_DOT_COLORS[NodeStatus.FAILED])
+
+        widget.set_dot_color(StepId.SLIM, "#22cc66")
+        self.assertEqual(widget.dot_color(StepId.SLIM), "#22cc66")
 
     def test_parallel_publish_decisions(self):
         pre = decide_pre_publish("publish")
@@ -128,9 +146,11 @@ class AutoPackPluginTests(unittest.TestCase):
         *,
         diagnostic: bool = False,
         publish_result: dict | None = None,
+        slim_result: dict | None = None,
         free_disk_gb: int = 500,
         min_free_disk_gb: int = DEFAULT_MIN_FREE_DISK_GB,
         enabled_steps: dict[StepId, bool] | None = None,
+        slim_mode: SlimMode = DEFAULT_SLIM_MODE,
         preset_overrides: dict | None = None,
     ):
         calls: list[tuple[str, dict]] = []
@@ -141,6 +161,7 @@ class AutoPackPluginTests(unittest.TestCase):
             "pack_dry_run": {"ok": True, "added_count": 1, "modified_count": 0, "deleted_count": 0, "version": "1.01"},
             "pack": {"ok": True, "version": "1.01"},
             "publish": publish_result or {"ok": True, "version": "1.01", "targets": ["local"]},
+            "slim_execute": slim_result or {"ok": True, "freed_bytes": 2 * 1024 ** 3},
         }
         oss_service = {
             "inspect_project_state": lambda _preset: {
@@ -198,6 +219,7 @@ class AutoPackPluginTests(unittest.TestCase):
                 auto_continue_after_preview=True,
                 min_free_disk_gb=min_free_disk_gb,
                 enabled_steps=enabled_steps if enabled_steps is not None else default_enabled_steps(),
+                slim_mode=slim_mode,
             ),
             preset=preset,
         )
@@ -238,14 +260,20 @@ class AutoPackPluginTests(unittest.TestCase):
             page = AutoPackPage(_Context(ROOT), storage=storage)
             self.addCleanup(page.shutdown)
             self.assertEqual(page.min_disk_spin.value(), 200)
-            self.assertTrue(all(page.flowchart.enabled_steps().values()))
+            self.assertEqual(page.selected_slim_mode(), SlimMode.KEEP_SVN_ONLY)
+            self.assertFalse(page.flowchart.is_step_enabled(StepId.SLIM))
+            self.assertTrue(all(v for k, v in page.flowchart.enabled_steps().items() if k != StepId.SLIM))
 
             # 显式保存：未点保存前仅本次生效，点击保存后写入本地配置
             page.config_name_edit.setText("日常发包配置")
             page.min_disk_spin.setValue(350)
             page.flowchart.set_step_enabled(StepId.COOK, False)
+            page.flowchart.set_step_enabled(StepId.SLIM, True)
+            page.set_slim_mode(SlimMode.REMOVE_ALL)
             self.assertEqual(page._config().min_free_disk_gb, 350)
             self.assertFalse(page._config().is_step_enabled(StepId.COOK))
+            self.assertTrue(page._config().is_step_enabled(StepId.SLIM))
+            self.assertEqual(page._config().slim_mode, SlimMode.REMOVE_ALL)
             page.save_config()
 
             reloaded = AutoPackPage(_Context(ROOT), storage=storage)
@@ -254,6 +282,8 @@ class AutoPackPluginTests(unittest.TestCase):
             self.assertEqual(reloaded.config_name_edit.text(), "日常发包配置")
             self.assertFalse(reloaded.flowchart.is_step_enabled(StepId.COOK))
             self.assertTrue(reloaded.flowchart.is_step_enabled(StepId.PACK))
+            self.assertTrue(reloaded.flowchart.is_step_enabled(StepId.SLIM))
+            self.assertEqual(reloaded.selected_slim_mode(), SlimMode.REMOVE_ALL)
 
             with (
                 mock.patch("plugins.auto_pack.page.QMessageBox.critical") as mock_critical,
@@ -399,7 +429,8 @@ class AutoPackPluginTests(unittest.TestCase):
     def test_flowchart_checkboxes_default_checked_and_preserved_across_reset(self):
         widget = FlowchartWidget()
         self.addCleanup(widget.deleteLater)
-        self.assertTrue(all(widget.enabled_steps().values()))
+        self.assertFalse(widget.is_step_enabled(StepId.SLIM))
+        self.assertTrue(all(v for k, v in widget.enabled_steps().items() if k != StepId.SLIM))
         widget.set_step_enabled(StepId.EDITOR_BUILD, False)
         widget.set_step_enabled(StepId.PUBLISH, False)
         self.assertFalse(widget.is_step_enabled(StepId.EDITOR_BUILD))
@@ -410,6 +441,70 @@ class AutoPackPluginTests(unittest.TestCase):
         self.assertFalse(widget.is_step_enabled(StepId.EDITOR_BUILD))
         widget.set_all_steps_enabled(True)
         self.assertTrue(all(widget.enabled_steps().values()))
+
+    def test_orchestrator_step_11_slim_modes_and_failure(self):
+        # 1. 仅移除 Saved 及构建缓存
+        steps = default_enabled_steps()
+        steps[StepId.SLIM] = True
+        calls, pipeline, result = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            enabled_steps=steps,
+            slim_mode=SlimMode.SAVED_ONLY,
+        )
+        slim_calls = [params for op, params in calls if op == "slim_execute"]
+        self.assertEqual(len(slim_calls), 1)
+        self.assertEqual(slim_calls[0]["categories"], ["saved"])
+        self.assertTrue(slim_calls[0]["preserve_pak_manifest"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(pipeline.step_states[StepId.SLIM].status, NodeStatus.SUCCESS)
+        self.assertIn("2.00 GB", pipeline.step_states[StepId.SLIM].message)
+
+        # 2. 仅保留 .svn 文件夹
+        calls2, pipeline2, result2 = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            enabled_steps=steps,
+            slim_mode=SlimMode.KEEP_SVN_ONLY,
+        )
+        slim_calls2 = [params for op, params in calls2 if op == "slim_execute"]
+        self.assertEqual(slim_calls2[0]["categories"], ["saved", "release", "project_content"])
+        self.assertFalse(slim_calls2[0]["preserve_pak_manifest"])
+        self.assertTrue(result2["ok"])
+        self.assertEqual(pipeline2.step_states[StepId.SLIM].status, NodeStatus.SUCCESS)
+
+        # 3. 全部移除（仅保留配置，需提供 svn_url）
+        calls3, pipeline3, result3 = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            enabled_steps=steps,
+            slim_mode=SlimMode.REMOVE_ALL,
+            preset_overrides={"svn_url": "https://svn.example/demo"},
+        )
+        slim_calls3 = [params for op, params in calls3 if op == "slim_execute"]
+        self.assertEqual(slim_calls3[0]["categories"], ["saved", "release", "project_content", "svn_meta"])
+        self.assertFalse(slim_calls3[0]["preserve_pak_manifest"])
+        self.assertTrue(result3["ok"])
+
+        # 4. 瘦身失败时中断并标红步骤 11
+        calls4, pipeline4, result4 = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            enabled_steps=steps,
+            slim_mode=SlimMode.KEEP_SVN_ONLY,
+            slim_result={"ok": False, "error": "检测到未提交改动，已硬拦截瘦身操作"},
+        )
+        self.assertFalse(result4["ok"])
+        self.assertEqual(result4["interrupted_step"], int(StepId.SLIM))
+        self.assertEqual(result4["interrupted_step_label"], "11. 项目瘦身")
+        self.assertEqual(pipeline4.step_states[StepId.SLIM].status, NodeStatus.FAILED)
+
+        # 5. 预检诊断模式跳过真实 slim_execute
+        calls5, pipeline5, result5 = self._run_pipeline_with_mocks(
+            PackMode.PUBLISH,
+            diagnostic=True,
+            enabled_steps=steps,
+            slim_mode=SlimMode.KEEP_SVN_ONLY,
+        )
+        self.assertEqual(calls5, [])
+        self.assertTrue(result5["ok"])
+        self.assertEqual(pipeline5.step_states[StepId.SLIM].status, NodeStatus.SKIPPED)
 
     def test_orchestrator_skips_unchecked_steps_and_handles_9b_oss_targets(self):
         steps = default_enabled_steps()
@@ -471,13 +566,17 @@ class AutoPackPluginTests(unittest.TestCase):
             self.assertEqual(migrated_store.configs[0]["oss_preset_id"], "oss-1")
             self.assertEqual(migrated_store.configs[0]["min_free_disk_gb"], 150)
             self.assertFalse(migrated_store.configs[0]["auto_continue_after_preview"])
-            self.assertTrue(all(migrated_store.configs[0]["enabled_steps"].values()))
+            self.assertEqual(migrated_store.configs[0]["slim_mode"], SlimMode.KEEP_SVN_ONLY.value)
+            self.assertFalse(migrated_store.configs[0]["enabled_steps"]["SLIM"])
+            self.assertTrue(all(v for k, v in migrated_store.configs[0]["enabled_steps"].items() if k != "SLIM"))
 
             export_path = Path(tmp) / "demo.auto_pack.json"
             cfg = dict(migrated_store.configs[0])
             cfg["config_name"] = "测试导出方案"
             cfg["oss_preset_name"] = "DemoProject"
             cfg["enabled_steps"]["COOK"] = False
+            cfg["enabled_steps"]["SLIM"] = True
+            cfg["slim_mode"] = SlimMode.SAVED_ONLY.value
             export_config_file(export_path, cfg)
             imported = import_config_file(export_path)
             self.assertNotIn("id", imported)
@@ -485,6 +584,8 @@ class AutoPackPluginTests(unittest.TestCase):
             self.assertEqual(imported["oss_preset_name"], "DemoProject")
             self.assertFalse(imported["enabled_steps"]["COOK"])
             self.assertTrue(imported["enabled_steps"]["PACK"])
+            self.assertTrue(imported["enabled_steps"]["SLIM"])
+            self.assertEqual(imported["slim_mode"], SlimMode.SAVED_ONLY.value)
 
             broken_path = Path(tmp) / "broken.json"
             broken_path.write_text("{not-valid-json", encoding="utf-8")
@@ -548,7 +649,8 @@ class AutoPackPluginTests(unittest.TestCase):
                     "vcs_profile_name": "ArtRepos",
                     "min_free_disk_gb": 120,
                     "auto_continue_after_preview": False,
-                    "enabled_steps": {"PRE_CHECK": False, "PREVIEW": False},
+                    "enabled_steps": {"PRE_CHECK": False, "PREVIEW": False, "SLIM": True},
+                    "slim_mode": SlimMode.SAVED_ONLY.value,
                 },
             )
             with mock.patch("plugins.auto_pack.page.QFileDialog.getOpenFileName", return_value=(str(import_file), "JSON (*.json)")):
@@ -560,6 +662,8 @@ class AutoPackPluginTests(unittest.TestCase):
             self.assertFalse(page.flowchart.is_step_enabled(StepId.PRE_CHECK))
             self.assertFalse(page.flowchart.is_step_enabled(StepId.PREVIEW))
             self.assertTrue(page.flowchart.is_step_enabled(StepId.PACK))
+            self.assertTrue(page.flowchart.is_step_enabled(StepId.SLIM))
+            self.assertEqual(page.selected_slim_mode(), SlimMode.SAVED_ONLY)
 
             with (
                 mock.patch("plugins.auto_pack.page.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as mock_q,

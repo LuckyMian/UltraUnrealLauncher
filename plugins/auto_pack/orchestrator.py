@@ -17,12 +17,31 @@ from .decision import (
     decide_pack_strategy,
     decide_publish,
     decide_runtime_build,
+    decide_slim,
 )
-from .models import Decision, NodeStatus, PackMode, PipelineConfig, PipelineContext, PipelineResult, StepId
+from .models import (
+    Decision,
+    NodeStatus,
+    PackMode,
+    PipelineConfig,
+    PipelineContext,
+    PipelineResult,
+    SLIM_MODE_LABELS,
+    StepId,
+)
 from .pre_check import run_pre_checks
 
 
 SOURCE = "自动打包"
+
+
+def _format_bytes(size: int) -> str:
+    value = float(max(0, int(size)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{value:.2f} TB"
 
 
 class _PipelineTask(QObject):
@@ -104,7 +123,7 @@ class _PipelineTask(QObject):
         params = self._call(oss, "build_operation_params", preset, operation, overrides or {})
         if params is None:
             return None
-        if self.diagnostic and operation in {"build_editor", "stage", "cook", "pack", "pack_dry_run", "publish", "slim_restore"}:
+        if self.diagnostic and operation in {"build_editor", "stage", "cook", "pack", "pack_dry_run", "publish", "slim_restore", "slim_execute"}:
             return {"ok": True, "diagnostic": True, "operation": operation}
         job = self._call(oss, "create_worker_job", None)
         if job is None or not hasattr(job, "completed"):
@@ -437,8 +456,16 @@ class _PipelineTask(QObject):
                 return
 
         if self.diagnostic:
-            for tail_step in (StepId.PACK, StepId.PRE_PUBLISH, StepId.PUBLISH):
-                self._skip_if_disabled(tail_step)
+            for tail_step in (StepId.PACK, StepId.PRE_PUBLISH, StepId.PUBLISH, StepId.SLIM):
+                if not self._skip_if_disabled(tail_step) and tail_step == StepId.SLIM:
+                    mode_label = SLIM_MODE_LABELS.get(cfg.slim_mode, cfg.slim_mode.value)
+                    self._set_step(
+                        StepId.SLIM,
+                        NodeStatus.SKIPPED,
+                        f"预检诊断模式跳过真实项目瘦身（当前配置：{mode_label}）",
+                        diagnostic=True,
+                        slim_mode=cfg.slim_mode.value,
+                    )
             self._finish(True, NodeStatus.SUCCESS, "预检诊断完成")
             return
 
@@ -471,56 +498,85 @@ class _PipelineTask(QObject):
 
         version = packed_version or str((state.get("manifest") or {}).get("version") or preview.get("version") or "")
 
-        # 步骤 9a / 9b（并行关系）：发布前检查（暂留未开发，不阻塞发布）与执行发布
+        # 步骤 9：发布前检查（暂留，顺序执行，不阻塞步骤 10）
         if not self._skip_if_disabled(StepId.PRE_PUBLISH):
             pre_check = decide_pre_publish(effective_pack_mode.value)
             self._set_step(StepId.PRE_PUBLISH, pre_check.status, pre_check.reason, version=version, **pre_check.details)
 
+        # 步骤 10：执行发布
+        final_version = version
         if self._skip_if_disabled(StepId.PUBLISH):
-            done_text = f"本地打包完成（版本 {version or '未知'}）" if did_pack else "自动打包流程完成（已按勾选步骤执行）"
-            self._finish(True, NodeStatus.SUCCESS, done_text, version=version)
-            return
-
-        publish_decision = decide_publish(cfg.pack_mode.value, preset)
-        if publish_decision.action != "publish":
-            self._set_step(StepId.PUBLISH, publish_decision.status, publish_decision.reason, version=version, **publish_decision.details)
-            done_text = (
-                f"本地打包完成（版本 {version or '未知'}；{publish_decision.reason}）"
-                if did_pack
-                else f"流程完成（{publish_decision.reason}）"
-            )
-            self._finish(True, NodeStatus.SUCCESS, done_text, version=version)
-            return
-
-        if self._abort_if_cancelled(StepId.PUBLISH, version=version):
-            return
-
-        self._set_step(StepId.PUBLISH, NodeStatus.RUNNING, publish_decision.reason, version=version, **publish_decision.details)
-        publish_overrides = {"version": packed_version} if packed_version else {}
-        published = self._run_worker("publish", publish_overrides)
-        if self._abort_if_cancelled(StepId.PUBLISH, version=version):
-            return
-        if not published or published.get("ok") is False:
-            err_msg = str((published or {}).get("error") or "发布失败")
-            self._set_step(StepId.PUBLISH, NodeStatus.FAILED, err_msg, version=version, result=published or {})
-            self._finish(False, NodeStatus.FAILED, err_msg, version=version, interrupted_step=StepId.PUBLISH)
-            return
-
-        pub_version = str(published.get("version") or version or "")
-        raw_targets = published.get("targets")
-        target_keys: list[str] = []
-        if isinstance(raw_targets, dict):
-            target_keys = [str(k) for k in raw_targets.keys()]
-        elif isinstance(raw_targets, (list, tuple)):
-            target_keys = [str(k) for k in raw_targets]
-        if target_keys:
-            target_labels = {"local": "本地存储", "cloud": "云端存储"}
-            target_summary = " + ".join(target_labels.get(k, k) for k in target_keys)
-            done_msg = f"发布完成（版本 {pub_version or '未知'} · {target_summary}）"
+            done_msg = f"本地打包完成（版本 {version or '未知'}）" if did_pack else "自动打包流程完成（已按勾选步骤执行）"
         else:
-            done_msg = f"发布完成（版本 {pub_version or '未知'}）"
-        self._set_step(StepId.PUBLISH, NodeStatus.SUCCESS, done_msg, version=pub_version, result=published)
-        self._finish(True, NodeStatus.SUCCESS, done_msg, version=pub_version)
+            publish_decision = decide_publish(cfg.pack_mode.value, preset)
+            if publish_decision.action != "publish":
+                self._set_step(StepId.PUBLISH, publish_decision.status, publish_decision.reason, version=version, **publish_decision.details)
+                done_msg = (
+                    f"本地打包完成（版本 {version or '未知'}；{publish_decision.reason}）"
+                    if did_pack
+                    else f"流程完成（{publish_decision.reason}）"
+                )
+            else:
+                if self._abort_if_cancelled(StepId.PUBLISH, version=version):
+                    return
+                self._set_step(StepId.PUBLISH, NodeStatus.RUNNING, publish_decision.reason, version=version, **publish_decision.details)
+                publish_overrides = {"version": packed_version} if packed_version else {}
+                published = self._run_worker("publish", publish_overrides)
+                if self._abort_if_cancelled(StepId.PUBLISH, version=version):
+                    return
+                if not published or published.get("ok") is False:
+                    err_msg = str((published or {}).get("error") or "发布失败")
+                    self._set_step(StepId.PUBLISH, NodeStatus.FAILED, err_msg, version=version, result=published or {})
+                    self._finish(False, NodeStatus.FAILED, err_msg, version=version, interrupted_step=StepId.PUBLISH)
+                    return
+
+                final_version = str(published.get("version") or version or "")
+                raw_targets = published.get("targets")
+                target_keys: list[str] = []
+                if isinstance(raw_targets, dict):
+                    target_keys = [str(k) for k in raw_targets.keys()]
+                elif isinstance(raw_targets, (list, tuple)):
+                    target_keys = [str(k) for k in raw_targets]
+                if target_keys:
+                    target_labels = {"local": "本地存储", "cloud": "云端存储"}
+                    target_summary = " + ".join(target_labels.get(k, k) for k in target_keys)
+                    done_msg = f"发布完成（版本 {final_version or '未知'} · {target_summary}）"
+                else:
+                    done_msg = f"发布完成（版本 {final_version or '未知'}）"
+                self._set_step(StepId.PUBLISH, NodeStatus.SUCCESS, done_msg, version=final_version, result=published)
+                if self._abort_if_cancelled(StepId.PUBLISH, version=final_version):
+                    return
+
+        # 步骤 11：项目瘦身
+        if not self._skip_if_disabled(StepId.SLIM):
+            slim_decision = decide_slim(cfg.slim_mode, preset, state)
+            self.pipeline.step_states[StepId.SLIM].parameters = dict(slim_decision.details)
+            if not slim_decision.ok:
+                self._set_step(StepId.SLIM, slim_decision.status, slim_decision.reason, **slim_decision.details)
+                self._finish(False, slim_decision.status, slim_decision.reason, version=final_version, interrupted_step=StepId.SLIM)
+                return
+            if self._abort_if_cancelled(StepId.SLIM, version=final_version):
+                return
+            self._set_step(StepId.SLIM, NodeStatus.RUNNING, slim_decision.reason, **slim_decision.details)
+            slim_overrides = {
+                "categories": list(slim_decision.details["categories"]),
+                "preserve_pak_manifest": bool(slim_decision.details.get("preserve_pak_manifest", False)),
+            }
+            slimmed = self._run_worker("slim_execute", slim_overrides)
+            if self._abort_if_cancelled(StepId.SLIM, version=final_version):
+                return
+            if not slimmed or slimmed.get("ok") is False:
+                err_msg = self._format_worker_error("项目瘦身失败", slimmed)
+                self._set_step(StepId.SLIM, NodeStatus.FAILED, err_msg, result=slimmed or {}, **slim_decision.details)
+                self._finish(False, NodeStatus.FAILED, err_msg, version=final_version, interrupted_step=StepId.SLIM)
+                return
+            freed_bytes = int(slimmed.get("freed_bytes") or 0)
+            slim_label = str(slim_decision.details.get("label") or cfg.slim_mode.value)
+            slim_msg = f"项目瘦身完成（{slim_label}，释放 {_format_bytes(freed_bytes)}）"
+            self._set_step(StepId.SLIM, NodeStatus.SUCCESS, slim_msg, result=slimmed, **slim_decision.details)
+            done_msg = f"{done_msg}；{slim_msg}" if done_msg else slim_msg
+
+        self._finish(True, NodeStatus.SUCCESS, done_msg, version=final_version)
 
     def _finish(
         self,

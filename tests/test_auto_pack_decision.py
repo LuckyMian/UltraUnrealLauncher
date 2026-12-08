@@ -17,9 +17,19 @@ from plugins.auto_pack.decision import (
     decide_project_sync,
     decide_publish,
     decide_runtime_build,
+    decide_slim,
     validate_pipeline_steps,
 )
-from plugins.auto_pack.models import DEFAULT_MIN_FREE_DISK_GB, NodeStatus, PackMode, StepId, default_enabled_steps
+from plugins.auto_pack.models import (
+    DEFAULT_MIN_FREE_DISK_GB,
+    DEFAULT_SLIM_MODE,
+    NodeStatus,
+    PackMode,
+    SlimMode,
+    StepId,
+    default_enabled_steps,
+    normalize_enabled_steps,
+)
 from plugins.auto_pack.pre_check import BYTES_PER_GB, PreCheckItem, check_disk_space, run_pre_checks
 
 _DiskUsage = namedtuple("_DiskUsage", ("total", "used", "free"))
@@ -312,13 +322,89 @@ class AutoPackDecisionTests(unittest.TestCase):
         has_manifest = validate_pipeline_steps(steps, preset, ready_state)
         self.assertTrue(has_manifest.ok)
 
-        # 未勾步骤 8 但勾了步骤 9b，且 OSS 预设本地/云端均未勾 -> 通过（将自动跳过上传）
+        # 未勾步骤 8 但勾了步骤 10，且 OSS 预设本地/云端均未勾 -> 通过（将自动跳过上传）
         no_targets = validate_pipeline_steps(
             steps,
             {"enable_local_store": False, "enable_cloud_store": False},
             {**ready_state, "manifest_exists": False, "manifest_valid": False},
         )
         self.assertTrue(no_targets.ok)
+
+        # 步骤 11 瘦身校验
+        steps_slim = default_enabled_steps()
+        steps_slim[StepId.SLIM] = True
+        # SAVED_ONLY 无需 SVN -> 直接通过
+        self.assertTrue(
+            validate_pipeline_steps(steps_slim, preset, {**ready_state, "has_svn": False}, slim_mode=SlimMode.SAVED_ONLY).ok
+        )
+        # REMOVE_ALL 无 SVN 地址且无 .svn -> 阻断
+        remove_all_bad = validate_pipeline_steps(
+            steps_slim,
+            preset,
+            {**ready_state, "has_svn": False, "svn_url": ""},
+            slim_mode=SlimMode.REMOVE_ALL,
+        )
+        self.assertTrue(remove_all_bad.has_blocking)
+        # REMOVE_ALL 有 SVN 地址 -> 通过
+        remove_all_ok = validate_pipeline_steps(
+            steps_slim,
+            {**preset, "svn_url": "https://svn.example/repo"},
+            {**ready_state, "has_svn": False},
+            slim_mode=SlimMode.REMOVE_ALL,
+        )
+        self.assertTrue(remove_all_ok.ok)
+        # KEEP_SVN_ONLY 未勾步骤 3 且本地无 .svn -> 阻断
+        steps_slim_no_sync = dict(steps_slim)
+        steps_slim_no_sync[StepId.PROJECT_SYNC] = False
+        keep_svn_bad = validate_pipeline_steps(
+            steps_slim_no_sync,
+            preset,
+            {**ready_state, "has_svn": False},
+            slim_mode=SlimMode.KEEP_SVN_ONLY,
+        )
+        self.assertTrue(keep_svn_bad.has_blocking)
+        # 勾选打包 + 清理 Release 的瘦身但未勾步骤 10 发布 -> 警告
+        steps_slim_no_pub = dict(steps_slim)
+        steps_slim_no_pub[StepId.PUBLISH] = False
+        warn_res = validate_pipeline_steps(
+            steps_slim_no_pub,
+            {**preset, "svn_url": "https://svn.example/repo"},
+            {**ready_state, "has_svn": True},
+            slim_mode=SlimMode.KEEP_SVN_ONLY,
+        )
+        self.assertFalse(warn_res.has_blocking)
+        self.assertTrue(warn_res.has_warnings)
+
+    def test_decide_slim_modes_and_legacy_step_normalization(self):
+        self.assertEqual(DEFAULT_SLIM_MODE, SlimMode.KEEP_SVN_ONLY)
+        defaults = default_enabled_steps()
+        self.assertFalse(defaults[StepId.SLIM])
+        self.assertTrue(all(defaults[s] for s in StepId if s != StepId.SLIM))
+
+        # 兼容旧 9a/9b 键名
+        legacy_norm = normalize_enabled_steps({"9a": False, "9b": False})
+        self.assertFalse(legacy_norm[StepId.PRE_PUBLISH])
+        self.assertFalse(legacy_norm[StepId.PUBLISH])
+        self.assertFalse(legacy_norm[StepId.SLIM])
+
+        d_saved = decide_slim(SlimMode.SAVED_ONLY)
+        self.assertTrue(d_saved.ok)
+        self.assertEqual(d_saved.details["categories"], ["saved"])
+        self.assertTrue(d_saved.details["preserve_pak_manifest"])
+
+        d_svn = decide_slim(SlimMode.KEEP_SVN_ONLY)
+        self.assertTrue(d_svn.ok)
+        self.assertEqual(d_svn.details["categories"], ["saved", "release", "project_content"])
+        self.assertFalse(d_svn.details["preserve_pak_manifest"])
+
+        d_all = decide_slim(SlimMode.REMOVE_ALL, {"svn_url": "https://svn.example/repo"}, {"has_svn": False})
+        self.assertTrue(d_all.ok)
+        self.assertEqual(d_all.details["categories"], ["saved", "release", "project_content", "svn_meta"])
+        self.assertFalse(d_all.details["preserve_pak_manifest"])
+
+        d_all_fail = decide_slim(SlimMode.REMOVE_ALL, {}, {"has_svn": False, "svn_url": ""})
+        self.assertFalse(d_all_fail.ok)
+        self.assertEqual(d_all_fail.status, NodeStatus.FAILED)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ class StepId(IntEnum):
     PACK = 8
     PRE_PUBLISH = 9
     PUBLISH = 10
+    SLIM = 11
 
     @property
     def label(self) -> str:
@@ -41,8 +42,14 @@ STEP_CODES = {
     StepId.COOK: "6",
     StepId.PREVIEW: "7",
     StepId.PACK: "8",
-    StepId.PRE_PUBLISH: "9a",
-    StepId.PUBLISH: "9b",
+    StepId.PRE_PUBLISH: "9",
+    StepId.PUBLISH: "10",
+    StepId.SLIM: "11",
+}
+
+LEGACY_STEP_CODE_ALIASES = {
+    "9a": StepId.PRE_PUBLISH,
+    "9b": StepId.PUBLISH,
 }
 
 
@@ -58,7 +65,47 @@ STEP_LABELS = {
     StepId.PACK: "执行打包",
     StepId.PRE_PUBLISH: "发布前检查（暂留）",
     StepId.PUBLISH: "执行发布",
+    StepId.SLIM: "项目瘦身",
 }
+
+
+class SlimMode(StrEnum):
+    SAVED_ONLY = "saved_only"
+    KEEP_SVN_ONLY = "keep_svn_only"
+    REMOVE_ALL = "remove_all"
+
+
+DEFAULT_SLIM_MODE = SlimMode.KEEP_SVN_ONLY
+
+SLIM_MODE_LABELS: dict[SlimMode, str] = {
+    SlimMode.SAVED_ONLY: "仅移除 Saved 及构建缓存",
+    SlimMode.KEEP_SVN_ONLY: "仅保留 .svn 文件夹",
+    SlimMode.REMOVE_ALL: "全部移除（仅保留配置）",
+}
+
+SLIM_MODE_DESCRIPTIONS: dict[SlimMode, str] = {
+    SlimMode.SAVED_ONLY: "移除 Saved、Intermediate、Binaries、DerivedDataCache 等构建缓存文件，严格区分并保留 Release 与核心工程文件。",
+    SlimMode.KEEP_SVN_ONLY: "移除 Saved/构建缓存、Release 与核心工程内容，仅保留 .svn 文件夹（PakManifest.json 自动备份，下次打包离线 revert 还原）。",
+    SlimMode.REMOVE_ALL: "移除工程目录内全部内容（含 .svn），仅保留启动器中的打包配置，下次自动打包将从远端重新拉取 SVN 工程。",
+}
+
+SLIM_MODE_CATEGORIES: dict[SlimMode, tuple[str, ...]] = {
+    SlimMode.SAVED_ONLY: ("saved",),
+    SlimMode.KEEP_SVN_ONLY: ("saved", "release", "project_content"),
+    SlimMode.REMOVE_ALL: ("saved", "release", "project_content", "svn_meta"),
+}
+
+
+def normalize_slim_mode(raw: Any) -> SlimMode:
+    """将任意值规范化为有效的 SlimMode（无效时回退默认值）。"""
+    if isinstance(raw, SlimMode):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        for mode in SlimMode:
+            if mode.value == cleaned or mode.name.lower() == cleaned:
+                return mode
+    return DEFAULT_SLIM_MODE
 
 
 class NodeStatus(StrEnum):
@@ -94,17 +141,18 @@ class StepState:
 
 
 def default_enabled_steps() -> dict[StepId, bool]:
-    """返回全部步骤默认勾选的映射。"""
-    return {step: True for step in StepId}
+    """返回默认步骤勾选映射（0..10 默认勾选，11 项目瘦身默认不勾选）。"""
+    return {step: (step != StepId.SLIM) for step in StepId}
 
 
 def normalize_enabled_steps(raw: Any) -> dict[StepId, bool]:
-    """将任意步骤勾选映射规范化为完整的 StepId -> bool 字典（缺省步骤默认 True）。"""
+    """将任意步骤勾选映射规范化为完整的 StepId -> bool 字典（缺省步骤沿用默认值）。"""
     result = default_enabled_steps()
     if not isinstance(raw, dict):
         return result
     by_name = {step.name.upper(): step for step in StepId}
     by_code = {step.display_code.lower(): step for step in StepId}
+    by_code.update(LEGACY_STEP_CODE_ALIASES)
     for key, value in raw.items():
         step: StepId | None = None
         if isinstance(key, StepId):
@@ -185,12 +233,15 @@ class PipelineConfig:
     auto_continue_after_preview: bool = True
     min_free_disk_gb: int = DEFAULT_MIN_FREE_DISK_GB
     enabled_steps: dict[StepId, bool] = field(default_factory=default_enabled_steps)
+    slim_mode: SlimMode = DEFAULT_SLIM_MODE
 
     def __post_init__(self) -> None:
         self.enabled_steps = normalize_enabled_steps(self.enabled_steps)
+        self.slim_mode = normalize_slim_mode(self.slim_mode)
 
     def is_step_enabled(self, step: StepId | int) -> bool:
-        return bool(self.enabled_steps.get(StepId(int(step)), True))
+        step_id = StepId(int(step))
+        return bool(self.enabled_steps.get(step_id, step_id != StepId.SLIM))
 
     @property
     def publish_enabled(self) -> bool:

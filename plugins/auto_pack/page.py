@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from PySide6.QtCore import QTimer, Qt, Slot
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -41,10 +43,15 @@ from .decision import validate_pipeline_steps
 from .flowchart_widget import FlowchartWidget
 from .models import (
     DEFAULT_MIN_FREE_DISK_GB,
+    DEFAULT_SLIM_MODE,
     NodeStatus,
     PackMode,
     PipelineConfig,
+    SLIM_MODE_DESCRIPTIONS,
+    SLIM_MODE_LABELS,
+    SlimMode,
     StepId,
+    normalize_slim_mode,
     resolve_oss_publish_targets,
     serialize_enabled_steps,
 )
@@ -235,16 +242,47 @@ class AutoPackPage(QWidget):
         root_layout.addWidget(self.service_notice)
 
         flow_header = QHBoxLayout()
-        flow_hint = QLabel("执行步骤（勾选执行，未勾选跳过；9b 按 OSS 预设存储目标决定上传）")
+        flow_hint = QLabel("执行步骤（勾选执行，未勾选跳过；10 按 OSS 预设存储目标决定上传；11 按下方瘦身配置执行）")
         flow_hint.setStyleSheet("color: #9aa7b8;")
         self.select_all_steps_button = QPushButton("全部勾选")
-        self.select_all_steps_button.setToolTip("将全部步骤恢复为默认勾选状态")
+        self.select_all_steps_button.setToolTip("勾选全部步骤（含步骤 11 项目瘦身）")
         flow_header.addWidget(flow_hint, 1)
         flow_header.addWidget(self.select_all_steps_button)
         root_layout.addLayout(flow_header)
 
         self.flowchart = FlowchartWidget()
         root_layout.addWidget(self.flowchart)
+
+        # 下方任务 11 项目瘦身配置区（三选一）
+        slim_box = QGroupBox("步骤 11 · 打包后项目瘦身配置（勾选步骤 11 时生效）")
+        slim_layout = QVBoxLayout(slim_box)
+        slim_layout.setContentsMargins(10, 6, 10, 8)
+        slim_layout.setSpacing(4)
+        slim_radio_row = QHBoxLayout()
+        slim_radio_row.setSpacing(14)
+        self.slim_mode_group = QButtonGroup(self)
+        self.slim_saved_only_radio = QRadioButton(SLIM_MODE_LABELS[SlimMode.SAVED_ONLY])
+        self.slim_keep_svn_radio = QRadioButton(SLIM_MODE_LABELS[SlimMode.KEEP_SVN_ONLY])
+        self.slim_remove_all_radio = QRadioButton(SLIM_MODE_LABELS[SlimMode.REMOVE_ALL])
+        self._slim_mode_buttons: dict[SlimMode, QRadioButton] = {
+            SlimMode.SAVED_ONLY: self.slim_saved_only_radio,
+            SlimMode.KEEP_SVN_ONLY: self.slim_keep_svn_radio,
+            SlimMode.REMOVE_ALL: self.slim_remove_all_radio,
+        }
+        for mode, radio in self._slim_mode_buttons.items():
+            radio.setToolTip(SLIM_MODE_DESCRIPTIONS[mode])
+            self.slim_mode_group.addButton(radio)
+            slim_radio_row.addWidget(radio)
+        slim_radio_row.addStretch(1)
+        slim_layout.addLayout(slim_radio_row)
+
+        self.slim_mode_hint = QLabel()
+        self.slim_mode_hint.setWordWrap(True)
+        self.slim_mode_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.slim_mode_hint.setStyleSheet("color: #9aa7b8; font-size: 12px;")
+        slim_layout.addWidget(self.slim_mode_hint)
+        self.set_slim_mode(DEFAULT_SLIM_MODE)
+        root_layout.addWidget(slim_box)
 
         action_row = QHBoxLayout()
         self.start_button = QPushButton("一键开始打包")
@@ -270,7 +308,7 @@ class AutoPackPage(QWidget):
         details_layout = QVBoxLayout(details_panel)
         self.details = QPlainTextEdit()
         self.details.setReadOnly(True)
-        self.details.setPlaceholderText("点击流程图节点查看步骤详情")
+        self.details.setPlaceholderText("点击步骤列表项查看步骤详情")
         details_layout.addWidget(self.details)
         self.open_svn_button = QPushButton("打开 SVN 仓库检查窗口")
         self.open_svn_button.setEnabled(False)
@@ -313,6 +351,7 @@ class AutoPackPage(QWidget):
         self.cancel_button.clicked.connect(self.cancel_pipeline)
         self.flowchart.node_selected.connect(self._select_step)
         self.flowchart.step_toggled.connect(self._on_step_toggled)
+        self.slim_mode_group.buttonClicked.connect(self._on_slim_mode_changed)
         self.open_svn_button.clicked.connect(self._open_repo_checker)
         self.orchestrator.step_updated.connect(self._step_updated)
         self.orchestrator.log_message.connect(self._log)
@@ -341,6 +380,26 @@ class AutoPackPage(QWidget):
         except Exception:
             return None
 
+    # ---------- 步骤 11 项目瘦身模式读写 ----------
+
+    def selected_slim_mode(self) -> SlimMode:
+        for mode, radio in self._slim_mode_buttons.items():
+            if radio.isChecked():
+                return mode
+        return DEFAULT_SLIM_MODE
+
+    def set_slim_mode(self, mode: SlimMode | str | None) -> None:
+        resolved = normalize_slim_mode(mode)
+        radio = self._slim_mode_buttons[resolved]
+        radio.setChecked(True)
+        self.slim_mode_hint.setText(SLIM_MODE_DESCRIPTIONS[resolved])
+
+    def _on_slim_mode_changed(self, _button=None) -> None:
+        mode = self.selected_slim_mode()
+        self.slim_mode_hint.setText(SLIM_MODE_DESCRIPTIONS[mode])
+        if self._selected_step == StepId.SLIM:
+            self._select_step(int(StepId.SLIM))
+
     # ---------- 自动打包配置管理（新建 / 保存 / 另存为 / 读取 / 删除） ----------
 
     def _reset_config_fields(self) -> None:
@@ -353,6 +412,7 @@ class AutoPackPage(QWidget):
         self.min_disk_spin.setValue(int(defaults["min_free_disk_gb"]))
         self.auto_continue_check.setChecked(bool(defaults["auto_continue_after_preview"]))
         self.flowchart.set_enabled_steps(defaults["enabled_steps"])
+        self.set_slim_mode(defaults["slim_mode"])
 
     def _apply_config_dict(self, cfg: dict[str, Any]) -> list[str]:
         """将配置字典回填到界面控件，返回跨机匹配缺失时的提示列表。"""
@@ -361,6 +421,7 @@ class AutoPackPage(QWidget):
         self.min_disk_spin.setValue(int(cfg.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
         self.auto_continue_check.setChecked(bool(cfg.get("auto_continue_after_preview", True)))
         self.flowchart.set_enabled_steps(cfg.get("enabled_steps"))
+        self.set_slim_mode(cfg.get("slim_mode", DEFAULT_SLIM_MODE.value))
 
         self._desired_oss_preset_id = str(cfg.get("oss_preset_id") or "")
         self._desired_oss_preset_name = str(cfg.get("oss_preset_name") or "")
@@ -401,6 +462,7 @@ class AutoPackPage(QWidget):
             "min_free_disk_gb": max(0, int(self.min_disk_spin.value())),
             "auto_continue_after_preview": self.auto_continue_check.isChecked(),
             "enabled_steps": serialize_enabled_steps(self.flowchart.enabled_steps()),
+            "slim_mode": self.selected_slim_mode().value,
         }
 
     def _refresh_configs(self, selected: str | None = None) -> None:
@@ -446,7 +508,7 @@ class AutoPackPage(QWidget):
         self.delete_config_button.setEnabled(False)
         self._update_preset_summary()
         self._update_profile_summary()
-        self._set_status_text("已新建自动打包配置（默认全部勾选），填写并调整后点击「保存配置」持久化。")
+        self._set_status_text("已新建自动打包配置（默认勾选步骤 0~10，步骤 11 默认不勾选），填写并调整后点击「保存配置」持久化。")
 
     @Slot()
     def save_config(self) -> None:
@@ -678,7 +740,7 @@ class AutoPackPage(QWidget):
             return "仅本地存储"
         if enable_cloud:
             return "仅云端存储"
-        return "未勾选（9b 将跳过上传）"
+        return "未勾选（10 将跳过上传）"
 
     def _update_preset_summary(self) -> None:
         preset = self._selected_preset()
@@ -735,12 +797,13 @@ class AutoPackPage(QWidget):
             auto_continue_after_preview=self.auto_continue_check.isChecked(),
             min_free_disk_gb=min_free_disk_gb,
             enabled_steps=enabled_steps,
+            slim_mode=self.selected_slim_mode(),
         )
 
     def _validate_before_start(self, preset: dict[str, Any], config: PipelineConfig) -> bool:
         """在开始打包前校验勾选步骤的前置依赖，发现问题弹窗提示。"""
         state = self._call(self._service("oss.publisher"), "inspect_project_state", preset) or {}
-        report = validate_pipeline_steps(config.enabled_steps, preset, state)
+        report = validate_pipeline_steps(config.enabled_steps, preset, state, slim_mode=config.slim_mode)
         if report.has_blocking:
             lines = ["检测到以下必须修正的步骤依赖问题：", ""]
             for idx, item in enumerate(report.blocking, start=1):
@@ -843,9 +906,13 @@ class AutoPackPage(QWidget):
                 f"执行状态：{state.status.value}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
             )
         else:
+            extra = ""
+            if self._selected_step == StepId.SLIM:
+                cur_mode = self.selected_slim_mode()
+                extra = f"\n瘦身选项：{SLIM_MODE_LABELS[cur_mode]}\n说明：{SLIM_MODE_DESCRIPTIONS[cur_mode]}"
             self.details.setPlainText(
                 f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
-                f"勾选状态：{enabled_text}\n尚未执行"
+                f"勾选状态：{enabled_text}{extra}\n尚未执行"
             )
         self.open_svn_button.setEnabled(self._selected_step == StepId.PROJECT_SYNC and self._service("vcs.checker") is not None)
 
@@ -932,6 +999,8 @@ class AutoPackPage(QWidget):
                 button.setEnabled(not running)
         self.select_all_steps_button.setEnabled(not running)
         self.flowchart.set_editing_enabled(not running)
+        for radio in self._slim_mode_buttons.values():
+            radio.setEnabled(not running)
         self.quick_init_button.setEnabled(not running and self._service("oss.publisher") is not None)
         self.profile_combo.setEnabled(not running and self._service("vcs.profiles") is not None)
         self.start_button.setEnabled(not running and bool(self._presets))
