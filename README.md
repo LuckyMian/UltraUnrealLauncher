@@ -81,9 +81,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -SmokeTest
 | 硬件设备信息 | `v1.0` | 首次读取 CPU、显卡、内存、磁盘、主板、BIOS、UUID 和物理网卡并保存，后续使用缓存，支持手动刷新和一键复制全部报告 | [README.md](plugins/hardware_info/README.md) |
 | 引擎管理 | `v1.0` | 自动扫描 Unreal Engine 版本和安装路径，支持手动添加、持久保存及移除手动记录，双击引擎查看、安装、备份、还原和编译额外插件 | [README.md](plugins/engine_manager/README.md) |
 | 工程管理 | `v1.0` | 合并 UE / Epic 本机记录和已知目录中的工程，支持搜索、手动添加、持久移除、恢复、编译工程、清理二进制、管理工程插件及检查项目 SVN | [README.md](plugins/project_manager/README.md) |
-| 自动打包（AutoPack） | `v1.4` | 11 节点可视化自动化打包编排（含步骤 0 硬盘前置检查与 9a/9b 并行发布），支持逐步骤勾选跳过、启动前依赖校验弹窗、多配置方案新建/保存/导入导出、一键初始化预设及按 OSS 存储目标自动发布 | [README.md](plugins/auto_pack/README.md) |
-| OSS 发布管理 | `v1.5` | UE 本地构建/Cook/分包（UnrealPak/IoStore，`FULL`/`COMPACT`/`PATCH`）、自定义工程名兼容、本地与云端（多吉云/阿里云 OSS）双选并行存储发布及项目空间瘦身 | [README.md](plugins/oss_publisher/README.md) |
-| 版本控制 | `v1.0` | 统一管理本机 SVN/Git 工具环境、混管 SVN/Git 仓库清单、一键检查状态与同步拉取、独立 SVN/Git 管理面板及 `.gitignore`/`svn:ignore` 规则初始化 | [README.md](plugins/vcs_manager/README.md) |
+| 自动打包（AutoPack） | `v1.6` | 0–11 严格串行有序步骤列表自动化打包编排（含步骤 0 硬盘前置检查、实时同步 OSS 预设、按 OSS 存储目标执行发布及步骤 11 项目瘦身），支持逐步骤勾选跳过、启动前依赖校验弹窗、多配置方案新建/保存/导入导出及一键初始化预设 | [README.md](plugins/auto_pack/README.md) |
+| OSS 发布管理 | `v1.6` | UE 本地构建/Cook/分包（UnrealPak/IoStore，`FULL`/`COMPACT`/`PATCH`）、构建日志落盘至 UUL 日志目录、自定义工程名兼容、本地与云端（多吉云/阿里云 OSS）双选并行存储发布及项目空间瘦身 | [README.md](plugins/oss_publisher/README.md) |
+| 版本控制 | `v1.2` | 统一管理本机 SVN/Git 工具环境、混管 SVN/Git 仓库清单、SVN「仅拉取不提交」状态、`.svn/tmp` 缺失自动修复与失败自愈重试、独立 SVN/Git 管理面板及 `.gitignore`/`svn:ignore` 规则初始化 | [README.md](plugins/vcs_manager/README.md) |
 | 外观设置 | `v1.0` | 切换启动器深色/浅色主题皮肤、自定义字体与右侧可折叠日志 CMD 面板配色 | [README.md](plugins/appearance_settings/README.md) |
 | Debug · 运行信息 | `v1.0` | 查看并刷新 Python、PySide6、操作系统和项目路径 | [README.md](plugins/debug_info/README.md) |
 | Debug · 交互测试 | `v1.0` | 测试消息输入、发送计数、重置以及切换后的状态保留 | [README.md](plugins/debug_actions/README.md) |
