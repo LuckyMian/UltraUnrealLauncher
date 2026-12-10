@@ -97,12 +97,56 @@ def build_stylesheet(config: ThemeConfig, registry: SkinRegistry | None = None) 
     family = config.font_family.replace("'", "\\'")
     link_color = "#6b4ce6" if is_light else "#bd93f9"
     link_hover = "#5235c2" if is_light else "#ff79c6"
+    rail_bg = "#eef0f7" if is_light else "#21252b"
+    rail_border = "#cfd4e6" if is_light else "#44475a"
+    rail_btn_bg = "#ffffff" if is_light else "#2c313c"
+    rail_btn_fg = "#282a36" if is_light else "#f8f8f2"
+    rail_btn_hover_bg = "#6272a4" if is_light else "#3c4454"
+    rail_btn_hover_fg = "#ffffff" if is_light else "#ff79c6"
+    badge_fg = "#d93025" if is_light else "#ff79c6"
     # 末尾附加全局字体字号覆盖与三色日志终端底色保护，确保自定义 .qss 也不会破坏可读性
     overrides = f"""
 /* 全局字体覆盖与三色日志终端保护 */
 QMainWindow, QDialog, QWidget {{
     font-family: '{family}';
     font-size: {config.font_size}px;
+}}
+QFrame#bgApp {{
+    border: none;
+    border-radius: 0px;
+}}
+QFrame#contentTopBg {{
+    padding: 0px;
+}}
+QFrame#logCollapsedRail {{
+    background-color: {rail_bg};
+    border-left: 1px solid {rail_border};
+}}
+QToolButton#logExpandRailBtn {{
+    background-color: {rail_btn_bg};
+    color: {rail_btn_fg};
+    border: 1px solid {rail_border};
+    border-radius: 6px;
+    padding: 10px 2px;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QToolButton#logExpandRailBtn:hover {{
+    background-color: {rail_btn_hover_bg};
+    color: {rail_btn_hover_fg};
+    border-color: {link_hover};
+}}
+QLabel#logRailBadge {{
+    color: {badge_fg};
+    font-size: 10px;
+    font-weight: 700;
+    background: transparent;
+}}
+QSplitter::handle {{
+    width: 4px;
+}}
+QSplitter::handle:hover {{
+    background-color: {link_hover};
 }}
 QLabel#title {{
     font-size: {config.font_size + 10}px;

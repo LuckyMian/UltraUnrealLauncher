@@ -1,7 +1,7 @@
 """PyDracula 现代主窗口外壳，仅负责导航、通用主题、窗口布局持久化与共享日志容器，不实现插件业务。
 
-窗口壳层与自定义顶栏交互参考 Wanderson M. Pimenta 的开源项目
-Modern_GUI_PyDracula_PySide6_or_PyQt6（MIT License）。
+窗口无边框底座基于 PySideSix-Frameless-Window（LGPLv3）；视觉风格参考
+Wanderson M. Pimenta 的 Modern_GUI_PyDracula_PySide6_or_PyQt6（MIT License）。
 """
 
 from __future__ import annotations
@@ -9,8 +9,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QSize, Qt
-from PySide6.QtGui import QCloseEvent, QIcon, QMouseEvent, QResizeEvent, QShowEvent
+from PySide6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QSize, Qt
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from qframelesswindow import FramelessMainWindow, TitleBarBase
 
-from launcher.custom_grips import CustomGrip
 from launcher.home import HomePage
 from launcher.input_guards import install_spinbox_wheel_guard
 from launcher.layout_state import (
@@ -36,7 +36,7 @@ from launcher.layout_state import (
     WindowLayoutConfig,
     WindowLayoutManager,
 )
-from launcher.log_panel import LogDrawerPanel
+from launcher.log_panel import LogCollapsedRail, LogDrawerPanel
 from launcher.plugin_api import PluginContext
 from launcher.plugin_manager import PluginManager
 from launcher.theme import ThemeConfig, ThemeManager
@@ -45,6 +45,7 @@ from launcher.themes import ICONS_DIR
 
 class _QtLogHandler(logging.Handler):
     def __init__(self, context: PluginContext) -> None:
+        self._custom_titlebar_enabled = True
         super().__init__()
         self.context = context
 
@@ -55,52 +56,85 @@ class _QtLogHandler(logging.Handler):
             pass
 
 
-class _TitleBarFrame(QFrame):
-    """支持鼠标左键拖动移动窗口与双击最大化/还原的自定义顶栏。"""
-
-    def __init__(self, window: "LauncherWindow") -> None:
-        super().__init__(window)
-        self._window = window
-        self._drag_offset: QPoint | None = None
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._window.uses_custom_titlebar():
-            if not self._window.isMaximized():
-                self._drag_offset = event.globalPosition().toPoint() - self._window.frameGeometry().topLeft()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if (
-            self._drag_offset is not None
-            and event.buttons() & Qt.MouseButton.LeftButton
-            and self._window.uses_custom_titlebar()
-            and not self._window.isMaximized()
-        ):
-            self._window.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        self._drag_offset = None
-        super().mouseReleaseEvent(event)
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._window.uses_custom_titlebar():
-            self._window.toggle_maximize_restore()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
-
-
 def _load_icon(filename: str) -> QIcon:
     path = ICONS_DIR / filename
     return QIcon(str(path)) if path.is_file() else QIcon()
 
 
-class LauncherWindow(QMainWindow):
+class _LauncherTitleBar(TitleBarBase):
+    """基于 TitleBarBase 的自定义顶栏，支持原生拖动、双击最大化与最大化拖下还原。"""
+
+    TITLEBAR_HEIGHT = 40
+
+    def __init__(self, window: "LauncherWindow") -> None:
+        super().__init__(window)
+        self.setObjectName("contentTopBg")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(self.TITLEBAR_HEIGHT)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 0, 0)
+        layout.setSpacing(8)
+
+        self.icon_label = QLabel(self)
+        self.icon_label.setPixmap(_load_icon("app_logo.svg").pixmap(QSize(20, 20)))
+        self.icon_label.setFixedSize(20, 20)
+        self.icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.icon_label)
+
+        self.title_info = QLabel("Ultra Unreal Launcher · 首页", self)
+        self.title_info.setObjectName("titleRightInfo")
+        self.title_info.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.title_info)
+        layout.addStretch(1)
+
+        self.right_buttons = QFrame(self)
+        self.right_buttons.setObjectName("rightButtons")
+        buttons_layout = QHBoxLayout(self.right_buttons)
+        buttons_layout.setContentsMargins(0, 0, 0, 0)
+        buttons_layout.setSpacing(0)
+
+        self.minBtn.setObjectName("minimizeAppBtn")
+        self.minBtn.setFixedSize(46, self.TITLEBAR_HEIGHT)
+        self.minBtn.setToolTip("最小化")
+
+        self.maxBtn.setObjectName("maximizeRestoreAppBtn")
+        self.maxBtn.setFixedSize(46, self.TITLEBAR_HEIGHT)
+        self.maxBtn.setToolTip("最大化")
+
+        self.closeBtn.setObjectName("closeAppBtn")
+        self.closeBtn.setFixedSize(46, self.TITLEBAR_HEIGHT)
+        self.closeBtn.setToolTip("关闭")
+
+        buttons_layout.addWidget(self.minBtn)
+        buttons_layout.addWidget(self.maxBtn)
+        buttons_layout.addWidget(self.closeBtn)
+        layout.addWidget(self.right_buttons)
+
+        self.apply_palette(is_light=False)
+
+    def apply_palette(self, is_light: bool) -> None:
+        # PyDracula 浅色皮肤顶栏为紫灰 #6272a4，深色皮肤为深色顶栏，均使用浅色矢量图标保证高对比
+        icon_color = QColor("#f8f8f2")
+        hover_bg = QColor(255, 255, 255, 36 if is_light else 24)
+        pressed_bg = QColor(255, 255, 255, 64 if is_light else 48)
+        for btn in (self.minBtn, self.maxBtn):
+            btn.setNormalColor(icon_color)
+            btn.setHoverColor(QColor("#ffffff"))
+            btn.setPressedColor(QColor("#ffffff"))
+            btn.setNormalBackgroundColor(QColor(0, 0, 0, 0))
+            btn.setHoverBackgroundColor(hover_bg)
+            btn.setPressedBackgroundColor(pressed_bg)
+        self.closeBtn.setNormalColor(icon_color)
+
+    def eventFilter(self, obj, e):
+        result = super().eventFilter(obj, e)
+        if obj is self.window() and e.type() == QEvent.Type.WindowStateChange:
+            self.maxBtn.setToolTip("还原" if self.window().isMaximized() else "最大化")
+        return result
+
+
+class LauncherWindow(FramelessMainWindow):
     SIDEBAR_EXPANDED_WIDTH = 236
     SIDEBAR_COLLAPSED_WIDTH = 68
 
@@ -111,6 +145,7 @@ class LauncherWindow(QMainWindow):
         persist_layout: bool = True,
         theme_manager: ThemeManager | None = None,
     ) -> None:
+        self._custom_titlebar_enabled = True
         super().__init__()
         install_spinbox_wheel_guard()
         self.setWindowTitle("Ultra Unreal Launcher · UE 启动器")
@@ -145,13 +180,28 @@ class LauncherWindow(QMainWindow):
         self._log_handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
         logging.getLogger().addHandler(self._log_handler)
 
+        # 自定义顶部标题栏（由 FramelessMainWindow 统一接管拖动、八向缩放、双击与最大化拖下还原）
+        self.top_bar = _LauncherTitleBar(self)
+        self.setTitleBar(self.top_bar)
+        self.title_info = self.top_bar.title_info
+        self.right_buttons = self.top_bar.right_buttons
+        self.minimize_btn = self.top_bar.minBtn
+        self.maximize_btn = self.top_bar.maxBtn
+        self.close_btn = self.top_bar.closeBtn
+
         # PyDracula 壳层外框 (#bgApp)
         self.bg_app = QFrame(self)
         self.bg_app.setObjectName("bgApp")
         self.bg_app.setProperty("maximized", False)
-        root_layout = QHBoxLayout(self.bg_app)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        self._root_layout = QHBoxLayout(self.bg_app)
+        self._root_layout.setContentsMargins(
+            0,
+            _LauncherTitleBar.TITLEBAR_HEIGHT if self._custom_titlebar_enabled else 0,
+            0,
+            0,
+        )
+        self._root_layout.setSpacing(0)
+        root_layout = self._root_layout
 
         # 左侧可折叠导航栏 (#leftMenuBg)
         self.sidebar = QFrame(self.bg_app)
@@ -220,57 +270,11 @@ class LauncherWindow(QMainWindow):
         sidebar_layout.addWidget(self.left_menu_frame, 1)
         root_layout.addWidget(self.sidebar)
 
-        # 右侧主体（顶栏 + 内容区）
+        # 右侧主体（内容区，顶栏由 FramelessMainWindow 横跨窗口顶部承载）
         right_column = QWidget(self.bg_app)
         right_layout = QVBoxLayout(right_column)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
-
-        # 自定义顶部标题栏 (#contentTopBg)
-        self.top_bar = _TitleBarFrame(self)
-        self.top_bar.setObjectName("contentTopBg")
-        self.top_bar.setFixedHeight(46)
-        top_layout = QHBoxLayout(self.top_bar)
-        top_layout.setContentsMargins(16, 0, 10, 0)
-        top_layout.setSpacing(10)
-
-        self.title_info = QLabel("Ultra Unreal Launcher · 首页", self.top_bar)
-        self.title_info.setObjectName("titleRightInfo")
-        top_layout.addWidget(self.title_info)
-        top_layout.addStretch()
-
-        self.right_buttons = QFrame(self.top_bar)
-        self.right_buttons.setObjectName("rightButtons")
-        buttons_layout = QHBoxLayout(self.right_buttons)
-        buttons_layout.setContentsMargins(0, 0, 0, 0)
-        buttons_layout.setSpacing(4)
-
-        self.minimize_btn = QPushButton(self.right_buttons)
-        self.minimize_btn.setObjectName("minimizeAppBtn")
-        self.minimize_btn.setIcon(_load_icon("window_minimize.svg"))
-        self.minimize_btn.setIconSize(QSize(14, 14))
-        self.minimize_btn.setToolTip("最小化")
-        self.minimize_btn.clicked.connect(self.showMinimized)
-
-        self.maximize_btn = QPushButton(self.right_buttons)
-        self.maximize_btn.setObjectName("maximizeRestoreAppBtn")
-        self.maximize_btn.setIcon(_load_icon("window_maximize.svg"))
-        self.maximize_btn.setIconSize(QSize(14, 14))
-        self.maximize_btn.setToolTip("最大化")
-        self.maximize_btn.clicked.connect(self.toggle_maximize_restore)
-
-        self.close_btn = QPushButton(self.right_buttons)
-        self.close_btn.setObjectName("closeAppBtn")
-        self.close_btn.setIcon(_load_icon("window_close.svg"))
-        self.close_btn.setIconSize(QSize(14, 14))
-        self.close_btn.setToolTip("关闭")
-        self.close_btn.clicked.connect(self.close)
-
-        buttons_layout.addWidget(self.minimize_btn)
-        buttons_layout.addWidget(self.maximize_btn)
-        buttons_layout.addWidget(self.close_btn)
-        top_layout.addWidget(self.right_buttons)
-        right_layout.addWidget(self.top_bar)
 
         # 内容底板 (#contentBottom)
         self.content_bottom = QFrame(right_column)
@@ -282,15 +286,22 @@ class LauncherWindow(QMainWindow):
         self.pages = QStackedWidget(self.content_bottom)
         self.pages.setObjectName("pagesContainer")
         self.log_panel = LogDrawerPanel(self.content_bottom)
+        self.log_collapsed_rail = LogCollapsedRail(self.content_bottom)
+        self.log_panel.expand_button = self.log_collapsed_rail.expand_button
+        self.log_panel.view.counts_changed.connect(self.log_collapsed_rail.update_counts)
+        self.log_collapsed_rail.expand_requested.connect(lambda: self.set_log_panel_visible(True))
         self.log_panel.visibility_changed.connect(self._log_panel_state_changed)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self.content_bottom)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(4)
         self.splitter.addWidget(self.pages)
         self.splitter.addWidget(self.log_panel)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 0)
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
         bottom_layout.addWidget(self.splitter, 1)
+        bottom_layout.addWidget(self.log_collapsed_rail, 0)
         right_layout.addWidget(self.content_bottom, 1)
 
         root_layout.addWidget(right_column, 1)
@@ -300,14 +311,10 @@ class LauncherWindow(QMainWindow):
 
         # 恢复右侧日志栏折叠/展开与宽度
         self.log_panel.set_expanded(saved_layout.log_panel_expanded)
+        self._sync_log_panel_widgets(saved_layout.log_panel_expanded)
         if saved_layout.log_panel_expanded:
             self._apply_log_panel_width()
 
-        # 无边框窗口四边缩放手柄
-        self.left_grip = CustomGrip(self, Qt.Edge.LeftEdge)
-        self.right_grip = CustomGrip(self, Qt.Edge.RightEdge)
-        self.top_grip = CustomGrip(self, Qt.Edge.TopEdge)
-        self.bottom_grip = CustomGrip(self, Qt.Edge.BottomEdge)
         self._sidebar_anim = QPropertyAnimation(self.sidebar, b"minimumWidth", self)
         self._sidebar_anim.setDuration(180)
         self._sidebar_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -331,6 +338,7 @@ class LauncherWindow(QMainWindow):
 
         self._apply_titlebar_mode(self._custom_titlebar_enabled, initial=True)
         self.theme_manager.apply(self.theme_manager.config, save=False, target=self)
+        self._sync_titlebar_theme()
 
         if self.manager.errors:
             self.plugin_count.setText(f"已加载 {count} 个 · 失败 {len(self.manager.errors)} 个")
@@ -339,6 +347,7 @@ class LauncherWindow(QMainWindow):
 
     def show_with_saved_state(self) -> None:
         if self._initial_maximized:
+            self.show()
             self.showMaximized()
         else:
             self.show()
@@ -351,26 +360,40 @@ class LauncherWindow(QMainWindow):
         changed = initial or (enabled != self._custom_titlebar_enabled)
         self._custom_titlebar_enabled = enabled
         self.top_bar.setVisible(enabled)
-        for grip in (self.left_grip, self.right_grip, self.top_grip, self.bottom_grip):
-            grip.setVisible(enabled and not self.isMaximized())
+        self.setResizeEnabled(enabled)
+        self._root_layout.setContentsMargins(
+            0,
+            _LauncherTitleBar.TITLEBAR_HEIGHT if enabled else 0,
+            0,
+            0,
+        )
         if changed:
             was_visible = self.isVisible()
-            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, enabled)
-            if was_visible:
-                self.show()
-        self._position_grips()
+            if enabled:
+                if not initial:
+                    self.updateFrameless()
+                self.top_bar.raise_()
+                if was_visible and not initial:
+                    self.show()
+            else:
+                self.setWindowFlag(Qt.WindowType.FramelessWindowHint, False)
+                if was_visible:
+                    self.show()
 
-    def _position_grips(self) -> None:
-        t = CustomGrip.EDGE_THICKNESS
-        w, h = self.width(), self.height()
-        self.top_grip.setGeometry(0, 0, w, t)
-        self.bottom_grip.setGeometry(0, max(0, h - t), w, t)
-        self.left_grip.setGeometry(0, t, t, max(0, h - 2 * t))
-        self.right_grip.setGeometry(max(0, w - t), t, t, max(0, h - 2 * t))
+    def _sync_titlebar_theme(self) -> None:
+        skin = self.theme_manager.get_skin()
+        is_light = skin is not None and skin.category == "light"
+        self.top_bar.apply_palette(is_light=is_light)
 
     def _on_theme_changed(self, config: ThemeConfig) -> None:
         if config.use_custom_titlebar != self._custom_titlebar_enabled:
             self._apply_titlebar_mode(config.use_custom_titlebar)
+        self._sync_titlebar_theme()
+
+    def nativeEvent(self, eventType, message):
+        if not getattr(self, "_custom_titlebar_enabled", True):
+            return QMainWindow.nativeEvent(self, eventType, message)
+        return super().nativeEvent(eventType, message)
 
     def toggle_sidebar(self) -> None:
         self._sidebar_expanded = not self._sidebar_expanded
@@ -403,10 +426,7 @@ class LauncherWindow(QMainWindow):
         self.bg_app.setProperty("maximized", maximized)
         self.bg_app.style().unpolish(self.bg_app)
         self.bg_app.style().polish(self.bg_app)
-        self.maximize_btn.setIcon(_load_icon("window_restore.svg" if maximized else "window_maximize.svg"))
         self.maximize_btn.setToolTip("还原" if maximized else "最大化")
-        for grip in (self.left_grip, self.right_grip, self.top_grip, self.bottom_grip):
-            grip.setVisible(self._custom_titlebar_enabled and not maximized)
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -414,11 +434,11 @@ class LauncherWindow(QMainWindow):
             self._layout_applied = True
             if self.log_panel.is_expanded():
                 self._apply_log_panel_width()
-        self._position_grips()
+        if self._custom_titlebar_enabled:
+            self.top_bar.raise_()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._position_grips()
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
@@ -445,13 +465,19 @@ class LauncherWindow(QMainWindow):
         if len(sizes) > 1 and sizes[1] >= MIN_LOG_PANEL_WIDTH:
             self._log_panel_width = sizes[1]
 
+    def _sync_log_panel_widgets(self, expanded: bool) -> None:
+        self.log_panel.setVisible(expanded)
+        self.log_collapsed_rail.setVisible(not expanded)
+
     def _log_panel_state_changed(self, visible: bool) -> None:
         if visible:
+            self._sync_log_panel_widgets(True)
             self._apply_log_panel_width()
         else:
             sizes = self.splitter.sizes()
-            if len(sizes) > 1 and sizes[1] >= MIN_LOG_PANEL_WIDTH:
+            if self.log_panel.isVisible() and len(sizes) > 1 and sizes[1] >= MIN_LOG_PANEL_WIDTH:
                 self._log_panel_width = sizes[1]
+            self._sync_log_panel_widgets(False)
 
     def set_log_panel_visible(self, visible: bool) -> None:
         self.log_panel.set_expanded(bool(visible))

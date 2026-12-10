@@ -170,6 +170,40 @@ class WindowLayoutTests(unittest.TestCase):
                 self.assertEqual(restored.normalGeometry().width(), saved.width)
                 self.assertEqual(restored.normalGeometry().height(), saved.height)
 
+    def test_collapsed_log_panel_has_no_dead_space_on_resize_or_maximize(self):
+        with TemporaryDirectory() as temporary:
+            layout_path = self._paths(temporary)[1]
+            project_root = Path(temporary) / "project"
+            (project_root / "plugins").mkdir(parents=True)
+            with patch.dict(os.environ, {"LOCALAPPDATA": temporary}, clear=False):
+                window = self._window(project_root, layout_path)
+                self.addCleanup(window.close)
+                window.resize(1400, 800)
+                window.show()
+                APP.processEvents()
+
+                window.set_log_panel_visible(False)
+                APP.processEvents()
+                self.assertFalse(window.log_panel.isVisible())
+                self.assertTrue(window.log_collapsed_rail.isVisible())
+                self.assertEqual(window.pages.width(), window.splitter.width())
+                self.assertGreaterEqual(
+                    window.log_collapsed_rail.expand_button.width(),
+                    window.log_collapsed_rail.expand_button.sizeHint().width(),
+                )
+
+                window.resize(1900, 900)
+                APP.processEvents()
+                self.assertFalse(window.log_panel.isVisible())
+                self.assertTrue(window.log_collapsed_rail.isVisible())
+                self.assertEqual(window.pages.width(), window.splitter.width())
+
+                window.showMaximized()
+                APP.processEvents()
+                self.assertFalse(window.log_panel.isVisible())
+                self.assertTrue(window.log_collapsed_rail.isVisible())
+                self.assertEqual(window.pages.width(), window.splitter.width())
+
     def test_persist_layout_false_does_not_write_layout_file(self):
         with TemporaryDirectory() as temporary:
             layout_path = self._paths(temporary)[1]

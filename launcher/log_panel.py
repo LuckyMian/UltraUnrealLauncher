@@ -6,7 +6,18 @@ import re
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 LOG_COLORS = {"ERROR": "#ff5c5c", "WARNING": "#f5c542", "LOG": "#f0f4f8"}
 
@@ -67,14 +78,62 @@ class ColorLogView(QPlainTextEdit):
     def copy_all(self) -> None:
         QApplication.clipboard().setText(self.toPlainText())
 
-class LogDrawerPanel(QWidget):
+class LogCollapsedRail(QFrame):
+    """放置在 QSplitter 外侧的独立竖向展开条，避免收起后占用分栏槽位产生空白死区。"""
+
+    expand_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("logCollapsedRail")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedWidth(36)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 10, 2, 10)
+        layout.setSpacing(8)
+        layout.addStretch(1)
+
+        self.expand_button = QToolButton(self)
+        self.expand_button.setObjectName("logExpandRailBtn")
+        self.expand_button.setText("展\n开\n日\n志")
+        self.expand_button.setToolTip("展开日志终端")
+        self.expand_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expand_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.expand_button.clicked.connect(self.expand_requested.emit)
+        layout.addWidget(self.expand_button)
+
+        self.count_badge = QLabel("", self)
+        self.count_badge.setObjectName("logRailBadge")
+        self.count_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.count_badge.hide()
+        layout.addWidget(self.count_badge)
+
+        layout.addStretch(1)
+
+    def update_counts(self, errors: int, warnings: int) -> None:
+        if errors > 0 or warnings > 0:
+            self.expand_button.setToolTip(f"展开日志终端（错误 {errors} · 警告 {warnings}）")
+            self.count_badge.setText(f"E:{errors}\nW:{warnings}")
+            self.count_badge.show()
+        else:
+            self.expand_button.setToolTip("展开日志终端")
+            self.count_badge.clear()
+            self.count_badge.hide()
+
+
+class LogDrawerPanel(QFrame):
     visibility_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("logDrawerPanel")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumWidth(280)
+        self.setMaximumWidth(16777215)
         self._expanded = True
+        self.expand_button: QToolButton | None = None
+
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
@@ -102,13 +161,6 @@ class LogDrawerPanel(QWidget):
         self.view.counts_changed.connect(self._update_badges)
         expanded_layout.addWidget(self.view, 1)
         root.addWidget(self.expanded, 1)
-        self.expand_button = QToolButton(self)
-        self.expand_button.setText("展开\n日志")
-        self.expand_button.setToolTip("展开日志终端")
-        self.expand_button.clicked.connect(lambda: self.set_expanded(True))
-        self.expand_button.setMinimumWidth(34)
-        self.expand_button.hide()
-        root.addWidget(self.expand_button, 1, Qt.AlignmentFlag.AlignCenter)
 
     @property
     def error_count(self) -> int:
@@ -135,15 +187,7 @@ class LogDrawerPanel(QWidget):
         if self._expanded == expanded:
             return
         self._expanded = expanded
-        self.expanded.setVisible(expanded)
-        self.expand_button.setVisible(not expanded)
-        if expanded:
-            self.setMinimumWidth(280)
-            self.setMaximumWidth(16777215)
-        else:
-            self.setMinimumWidth(44)
-            self.setMaximumWidth(52)
         self.visibility_changed.emit(expanded)
 
     def is_expanded(self) -> bool:
-        return self.expanded.isVisible()
+        return bool(self._expanded)
