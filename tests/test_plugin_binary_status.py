@@ -72,3 +72,27 @@ class BinaryStatusTests(unittest.TestCase):
             self.assertEqual(binary_status(root, data, ("UE4Editor", "ue4", ""))["status"], "正常")
             data["Modules"].append({"Name": "MissingEditor", "Type": "Editor"})
             self.assertEqual(binary_status(root, data, ("UE4Editor", "ue4", ""))["status"], "没有编译")
+
+    def test_binary_status_and_editor_manifest_accept_str_paths(self):
+        from plugins.engine_manager.binary_status import binary_status, editor_manifest
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            engine_bin = root / "Engine/Binaries/Win64"
+            engine_bin.mkdir(parents=True)
+            (engine_bin / "UnrealEditor.exe").touch()
+            (engine_bin / "UnrealEditor.modules").write_text(json.dumps({"BuildId": "str-build-id"}))
+            self.assertEqual(editor_manifest(str(root)), ("UnrealEditor", "str-build-id", ""))
+
+            plugin = root / "PluginA"
+            binaries = plugin / "Binaries/Win64"
+            binaries.mkdir(parents=True)
+            (binaries / "UnrealEditor.modules").write_text(json.dumps({
+                "BuildId": "str-build-id",
+                "Modules": {"PluginA": "UnrealEditor-PluginA.dll"},
+            }))
+            (binaries / "UnrealEditor-PluginA.dll").write_bytes(b"ok")
+            descriptor = {"Modules": [{"Name": "PluginA", "Type": "Runtime"}]}
+            self.assertEqual(
+                binary_status(str(plugin), descriptor, ("UnrealEditor", "str-build-id", ""))["status"],
+                "正常",
+            )

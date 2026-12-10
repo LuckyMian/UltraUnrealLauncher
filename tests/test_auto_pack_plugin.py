@@ -774,6 +774,94 @@ class AutoPackPluginTests(unittest.TestCase):
             page.hide()
             self.assertIn("http://172.16.1.13:3690/WH_BYBinJiangYuan_v3", page.preset_summary.text())
 
+    def test_orchestrator_passes_path_to_editor_manifest_service(self):
+        from plugins.engine_manager.binary_status import editor_manifest
+
+        received_args: list[object] = []
+
+        def _wrapped_editor_manifest(engine_root):
+            received_args.append(engine_root)
+            return editor_manifest(engine_root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine_root = Path(tmp) / "UE_5.7"
+            binaries = engine_root / "Engine/Binaries/Win64"
+            binaries.mkdir(parents=True)
+            (binaries / "UnrealEditor.exe").touch()
+            (binaries / "UnrealEditor.modules").write_text(
+                json.dumps({"BuildId": "engine-build-new"}),
+                encoding="utf-8",
+            )
+
+            calls: list[tuple[str, dict]] = []
+            oss_service = {
+                "inspect_project_state": lambda _preset: {
+                    "project_root": tmp,
+                    "root_exists": True,
+                    "has_svn": False,
+                    "has_uproject": True,
+                    "engine": {"version": "5.7.4", "path": str(engine_root)},
+                    "engine_association": "5.7",
+                    "manifest_exists": True,
+                    "manifest_valid": True,
+                    "manifest": {"mode": "io", "split_size_mb": 256, "io_response_version": 2, "version": "1.00"},
+                    "cooked": {"target_exists": True, "has_metadata": True, "shader_mismatch": False},
+                    "editor": {
+                        "editor_targets": ["MockProjEditor"],
+                        "receipt_exists": True,
+                        "modules_valid": True,
+                        "modules_build_id": "engine-build-old",
+                        "source_newer": False,
+                        "plugin_binaries_valid": True,
+                    },
+                    "runtime": {"runtime_ready": True},
+                },
+                "build_operation_params": lambda preset, op, overrides=None: {**preset, "operation": op, **(overrides or {})},
+                "create_worker_job": lambda _parent=None: _FakeWorkerJob(calls, {"build_editor": {"ok": True}}),
+                "get_active_credentials": lambda _preset=None: {},
+            }
+            ctx = _Context(
+                ROOT,
+                {
+                    "oss.publisher": oss_service,
+                    "engine.discovery": {
+                        "inspect_engine": lambda path: {"version": "5.7.4", "path": path},
+                        "scan_engines": lambda: {"engines": [{"version": "5.7.4", "path": str(engine_root)}]},
+                    },
+                    "engine.toolchains": {
+                        "discover_toolchains": lambda: [{"version": "14.44.35230", "family": "14.44"}],
+                    },
+                    "engine.binary_status": {
+                        "editor_manifest": _wrapped_editor_manifest,
+                    },
+                },
+            )
+            enabled = {step: False for step in StepId}
+            enabled[StepId.EDITOR_BUILD] = True
+            pipeline = PipelineContext(
+                config=PipelineConfig(
+                    preset_id="p1",
+                    pack_mode=PackMode.LOCAL,
+                    enabled_steps=enabled,
+                ),
+                preset={
+                    "project_root": tmp,
+                    "engine_dir": str(engine_root),
+                    "pack_mode": "io",
+                    "split_pak_size_mb": 256,
+                },
+            )
+            logs: list[tuple[str, str]] = []
+            task = _PipelineTask(ctx, pipeline, diagnostic=False, cancel_event=threading.Event())
+            task.log_message.connect(lambda msg, lvl: logs.append((msg, lvl)))
+            task.run()
+
+            self.assertEqual(len(received_args), 1)
+            self.assertIsInstance(received_args[0], Path)
+            self.assertEqual(received_args[0], engine_root)
+            self.assertFalse(any("调用服务 editor_manifest 失败" in msg for msg, _ in logs))
+            self.assertTrue(any("BuildId 与当前引擎不一致" in msg for msg, _ in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

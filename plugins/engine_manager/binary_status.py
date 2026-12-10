@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 
 
-def editor_manifest(engine: Path) -> tuple[str, str, str]:
+def editor_manifest(engine: Path | str) -> tuple[str, str, str]:
+    engine = Path(engine)
     binaries = engine / "Engine/Binaries/Win64"
     editor = "UnrealEditor" if (binaries / "UnrealEditor.exe").is_file() else "UE4Editor"
     try:
@@ -35,7 +36,8 @@ def supports_editor(module: dict) -> bool:
     return module.get("Type") not in {"Program", "CookedOnly"}
 
 
-def binary_status(folder: Path, descriptor: dict, engine_info: tuple[str, str, str]) -> dict:
+def binary_status(folder: Path | str, descriptor: dict, engine_info: tuple[str, str, str]) -> dict:
+    folder = Path(folder)
     def result(status, detail):
         return {"status": status, "status_detail": detail}
 

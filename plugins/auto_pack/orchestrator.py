@@ -1,6 +1,7 @@
 """AutoPack 异步流水线编排器。"""
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -362,7 +363,7 @@ class _PipelineTask(QObject):
             engine_info = state.get("engine") if isinstance(state.get("engine"), dict) else {}
             engine_path = str(engine_info.get("path") or preset.get("engine_dir") or "")
             if binary_service is not None and engine_path and editor_state.get("modules_build_id"):
-                manifest_info = self._call(binary_service, "editor_manifest", engine_path)
+                manifest_info = self._call(binary_service, "editor_manifest", Path(engine_path))
                 if isinstance(manifest_info, tuple) and len(manifest_info) >= 2:
                     editor_state["build_id_match"] = bool(manifest_info[1]) and manifest_info[1] == editor_state.get("modules_build_id")
             editor_decision = decide_editor_build(editor_state)
