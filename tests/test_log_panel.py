@@ -5,10 +5,18 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from PySide6.QtCore import QItemSelectionModel
 from PySide6.QtWidgets import QApplication
 
-from launcher.log_panel import ColorLogView, LOG_COLORS, detect_log_level
-from launcher.theme import ThemeManager
+from launcher.log_panel import (
+    ColorLogView,
+    LOG_COLORS,
+    LogDrawerPanel,
+    LogEntry,
+    UnityLogListView,
+    detect_log_level,
+)
+from launcher.theme import ThemeConfig, ThemeManager
 from launcher.window import LauncherWindow
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +100,82 @@ class LogPanelTests(unittest.TestCase):
             window.set_log_panel_visible(True)
             APP.processEvents()
             self.assertTrue(window.is_log_panel_visible())
+
+    def test_unity_log_panel_filters_selection_copy_detail_and_colors(self):
+        panel = LogDrawerPanel()
+        self.addCleanup(panel.deleteLater)
+        panel.show()
+        APP.processEvents()
+
+        panel.append_log("开始编译编辑器", "LOG", "UBT")
+        panel.append_log("warning C4100: unused param", source="UBT")
+        panel.append_log("Error: cook failed", source="Cook")
+        panel.append_log("上传完成", "LOG", "OSS")
+        APP.processEvents()
+
+        self.assertEqual(panel.view.total_count(), 4)
+        self.assertEqual(panel.view.visible_count(), 4)
+        self.assertEqual(panel.error_count, 1)
+        self.assertEqual(panel.warning_count, 1)
+        self.assertEqual(panel.view.entry_model.prefixes(), ["UBT", "Cook", "OSS"])
+
+        # 屏蔽普通日志与警告，只保留报错
+        panel.btn_filter_log.click()
+        panel.btn_filter_warning.click()
+        APP.processEvents()
+        self.assertEqual(panel.view.visible_count(), 1)
+        only_row = panel.view.proxy_model.index(0, 0).data(panel.view.entry_model.ENTRY_ROLE)
+        self.assertIsInstance(only_row, LogEntry)
+        self.assertEqual(only_row.source, "Cook")
+
+        # 恢复级别开关，按前缀「只看」与「屏蔽」筛选
+        panel.reset_filters()
+        APP.processEvents()
+        self.assertEqual(panel.view.visible_count(), 4)
+
+        panel.set_only_prefix("UBT")
+        APP.processEvents()
+        self.assertEqual(panel.view.visible_count(), 2)
+
+        panel.set_only_prefix(None)
+        panel.set_prefix_muted("UBT", True)
+        APP.processEvents()
+        self.assertEqual(panel.view.visible_count(), 2)
+
+        # 关键词搜索
+        panel.reset_filters()
+        panel.search_input.setText("cook")
+        APP.processEvents()
+        self.assertEqual(panel.view.visible_count(), 1)
+
+        # 选中行联动底部详情 + 单选/多选复制
+        panel.reset_filters()
+        APP.processEvents()
+        sel_model = panel.view.selectionModel()
+        idx0 = panel.view.proxy_model.index(0, 0)
+        idx2 = panel.view.proxy_model.index(2, 0)
+        sel_model.setCurrentIndex(idx0, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+        APP.processEvents()
+        self.assertTrue(panel.detail_copy_btn.isEnabled())
+        self.assertIn("[UBT] 开始编译编辑器", panel.detail_view.toPlainText())
+
+        panel.view.copy_selected(full=False)
+        self.assertEqual(APP.clipboard().text(), "开始编译编辑器")
+
+        sel_model.select(idx2, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        APP.processEvents()
+        panel.view.copy_selected(full=True)
+        copied = APP.clipboard().text()
+        self.assertIn("[UBT] 开始编译编辑器", copied)
+        self.assertIn("[Cook] Error: cook failed", copied)
+
+        # 自定义颜色联动
+        custom_colors = {"LOG": "#112233", "WARNING": "#445566", "ERROR": "#778899"}
+        panel.apply_log_colors(custom_colors, row_tint=False)
+        APP.processEvents()
+        self.assertEqual(panel.view.delegate._colors["ERROR"], "#778899")
+        self.assertFalse(panel.view.delegate._row_tint)
+        self.assertIn("#112233", panel.btn_filter_log.styleSheet())
 
 
 if __name__ == "__main__":

@@ -339,6 +339,7 @@ class LauncherWindow(FramelessMainWindow):
         self._apply_titlebar_mode(self._custom_titlebar_enabled, initial=True)
         self.theme_manager.apply(self.theme_manager.config, save=False, target=self)
         self._sync_titlebar_theme()
+        self._sync_log_colors(self.theme_manager.config)
 
         if self.manager.errors:
             self.plugin_count.setText(f"已加载 {count} 个 · 失败 {len(self.manager.errors)} 个")
@@ -385,10 +386,14 @@ class LauncherWindow(FramelessMainWindow):
         is_light = skin is not None and skin.category == "light"
         self.top_bar.apply_palette(is_light=is_light)
 
+    def _sync_log_colors(self, config: ThemeConfig) -> None:
+        self.log_panel.apply_log_colors(config.log_colors(), row_tint=config.log_row_tint)
+
     def _on_theme_changed(self, config: ThemeConfig) -> None:
         if config.use_custom_titlebar != self._custom_titlebar_enabled:
             self._apply_titlebar_mode(config.use_custom_titlebar)
         self._sync_titlebar_theme()
+        self._sync_log_colors(config)
 
     def nativeEvent(self, eventType, message):
         if not getattr(self, "_custom_titlebar_enabled", True):

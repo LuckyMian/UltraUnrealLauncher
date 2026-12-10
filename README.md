@@ -84,7 +84,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -SmokeTest
 | 自动打包（AutoPack） | `v1.8` | 0–11 严格串行有序步骤列表自动化打包编排（含步骤 0 硬盘前置检查、实时同步 OSS 预设、按 OSS 存储目标执行发布及步骤 11 项目瘦身），支持分阶段计时/双时间进度条/历史与首次耗时估算及 CSV 导出、逐步骤勾选跳过、启动前依赖校验弹窗、多配置方案新建/保存/导入导出及一键初始化预设 | [README.md](plugins/auto_pack/README.md) |
 | OSS 发布管理 | `v1.6` | UE 本地构建/Cook/分包（UnrealPak/IoStore，`FULL`/`COMPACT`/`PATCH`）、构建日志落盘至 UUL 日志目录、自定义工程名兼容、本地与云端（多吉云/阿里云 OSS）双选并行存储发布及项目空间瘦身 | [README.md](plugins/oss_publisher/README.md) |
 | 版本控制 | `v1.2` | 统一管理本机 SVN/Git 工具环境、混管 SVN/Git 仓库清单、SVN「仅拉取不提交」状态、`.svn/tmp` 缺失自动修复与失败自愈重试、独立 SVN/Git 管理面板及 `.gitignore`/`svn:ignore` 规则初始化 | [README.md](plugins/vcs_manager/README.md) |
-| 外观设置 | `v1.0` | 切换启动器深色/浅色主题皮肤、自定义字体与右侧可折叠日志 CMD 面板配色 | [README.md](plugins/appearance_settings/README.md) |
+| 外观设置 | `v1.1` | 切换启动器深色/浅色主题皮肤、自定义字体、顶栏模式与右侧日志终端各级别配色及行高亮 | [README.md](plugins/appearance_settings/README.md) |
 | Debug · 运行信息 | `v1.0` | 查看并刷新 Python、PySide6、操作系统和项目路径 | [README.md](plugins/debug_info/README.md) |
 | Debug · 交互测试 | `v1.0` | 测试消息输入、发送计数、重置以及切换后的状态保留 | [README.md](plugins/debug_actions/README.md) |
 

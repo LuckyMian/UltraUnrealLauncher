@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont, QMouseEvent
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QMouseEvent
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QFontComboBox,
     QFrame,
     QGridLayout,
@@ -18,8 +19,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from launcher.log_panel import LOG_COLOR_PRESETS
 from launcher.plugin_api import LauncherPlugin, PluginContext, PluginInfo
-from launcher.theme import ThemeConfig
+from launcher.theme import (
+    DEFAULT_LOG_COLOR_ERROR,
+    DEFAULT_LOG_COLOR_INFO,
+    DEFAULT_LOG_COLOR_WARNING,
+    ThemeConfig,
+)
 from launcher.themes import DEFAULT_SKIN_ID, SkinInfo
 
 SOURCE_LABELS = {
@@ -121,6 +128,11 @@ class AppearancePage(QWidget):
         self.context = context
         self._loading = False
         self._selected_skin_id = DEFAULT_SKIN_ID
+        self._log_colors = {
+            "LOG": DEFAULT_LOG_COLOR_INFO,
+            "WARNING": DEFAULT_LOG_COLOR_WARNING,
+            "ERROR": DEFAULT_LOG_COLOR_ERROR,
+        }
         self.skin_cards: dict[str, SkinCard] = {}
 
         layout = QVBoxLayout(self)
@@ -187,6 +199,29 @@ class AppearancePage(QWidget):
         options_top.addWidget(self.custom_titlebar_check)
         options_root.addLayout(options_top)
 
+        log_color_row = QHBoxLayout()
+        log_color_row.setSpacing(8)
+        log_color_row.addWidget(QLabel("日志终端配色", options_bar))
+
+        self.log_info_color_btn = self._create_color_button("普通", "LOG", options_bar)
+        self.log_warning_color_btn = self._create_color_button("警告", "WARNING", options_bar)
+        self.log_error_color_btn = self._create_color_button("报错", "ERROR", options_bar)
+        log_color_row.addWidget(self.log_info_color_btn)
+        log_color_row.addWidget(self.log_warning_color_btn)
+        log_color_row.addWidget(self.log_error_color_btn)
+
+        self.log_preset_classic_btn = QPushButton("经典三色", options_bar)
+        self.log_preset_soft_btn = QPushButton("护眼柔和", options_bar)
+        self.log_preset_neon_btn = QPushButton("高对比霓虹", options_bar)
+        log_color_row.addWidget(self.log_preset_classic_btn)
+        log_color_row.addWidget(self.log_preset_soft_btn)
+        log_color_row.addWidget(self.log_preset_neon_btn)
+
+        self.log_row_tint_check = QCheckBox("警告/报错行微弱底色高亮", options_bar)
+        log_color_row.addWidget(self.log_row_tint_check)
+        log_color_row.addStretch(1)
+        options_root.addLayout(log_color_row)
+
         options_bottom = QHBoxLayout()
         options_bottom.setSpacing(10)
         self.status = QLabel("", options_bar)
@@ -207,9 +242,60 @@ class AppearancePage(QWidget):
         self.font_combo.currentFontChanged.connect(lambda _font: self._preview())
         self.font_size_spin.valueChanged.connect(lambda _value: self._preview())
         self.custom_titlebar_check.toggled.connect(lambda _checked: self._preview())
+        self.log_row_tint_check.toggled.connect(lambda _checked: self._preview())
+        self.log_preset_classic_btn.clicked.connect(lambda: self.apply_log_color_preset("classic"))
+        self.log_preset_soft_btn.clicked.connect(lambda: self.apply_log_color_preset("soft"))
+        self.log_preset_neon_btn.clicked.connect(lambda: self.apply_log_color_preset("neon"))
 
         self._rebuild_skin_cards()
         self.load_config(context.get_theme())
+
+    def _create_color_button(self, label: str, level: str, parent: QWidget) -> QPushButton:
+        btn = QPushButton(parent)
+        btn.setProperty("logLevel", level)
+        btn.setProperty("colorLabel", label)
+        btn.setToolTip(f"点击选择「{label}」日志文字颜色")
+        btn.clicked.connect(lambda _checked=False, lvl=level: self._pick_log_color(lvl))
+        return btn
+
+    def _sync_log_color_buttons(self) -> None:
+        mapping = {
+            "LOG": self.log_info_color_btn,
+            "WARNING": self.log_warning_color_btn,
+            "ERROR": self.log_error_color_btn,
+        }
+        for level, btn in mapping.items():
+            hex_color = self._log_colors[level]
+            label = str(btn.property("colorLabel") or level)
+            btn.setText(f"{label} {hex_color}")
+            btn.setStyleSheet(
+                f"background-color: #0f131a; color: {hex_color}; border: 1px solid {hex_color}; "
+                "border-radius: 5px; padding: 4px 10px; font-weight: 600;"
+            )
+
+    def _pick_log_color(self, level: str) -> None:
+        current = QColor(self._log_colors.get(level, DEFAULT_LOG_COLOR_INFO))
+        chosen = QColorDialog.getColor(current, self, f"选择{level}日志颜色")
+        if not chosen.isValid():
+            return
+        self.set_log_color(level, chosen.name().lower())
+
+    def set_log_color(self, level: str, hex_color: str) -> None:
+        lvl = str(level or "").upper()
+        if lvl not in self._log_colors:
+            return
+        self._log_colors[lvl] = str(hex_color).strip().lower()
+        self._sync_log_color_buttons()
+        self._preview()
+
+    def apply_log_color_preset(self, preset_key: str) -> None:
+        preset = LOG_COLOR_PRESETS.get(preset_key)
+        if not preset:
+            return
+        self._log_colors.update(preset)
+        self._sync_log_color_buttons()
+        self._preview()
+        self.status.setText(f"已预览日志配色预设：{preset_key}（点击保存以持久化）")
 
     def _rebuild_skin_cards(self) -> None:
         while self.cards_grid.count():
@@ -241,6 +327,9 @@ class AppearancePage(QWidget):
             self.font_combo.setCurrentFont(QFont(config.font_family))
             self.font_size_spin.setValue(config.font_size)
             self.custom_titlebar_check.setChecked(config.use_custom_titlebar)
+            self._log_colors = config.log_colors()
+            self.log_row_tint_check.setChecked(config.log_row_tint)
+            self._sync_log_color_buttons()
             self._sync_selected_card()
         finally:
             self._loading = False
@@ -251,6 +340,10 @@ class AppearancePage(QWidget):
             font_family=self.font_combo.currentFont().family(),
             font_size=self.font_size_spin.value(),
             use_custom_titlebar=self.custom_titlebar_check.isChecked(),
+            log_color_info=self._log_colors["LOG"],
+            log_color_warning=self._log_colors["WARNING"],
+            log_color_error=self._log_colors["ERROR"],
+            log_row_tint=self.log_row_tint_check.isChecked(),
         )
 
     def select_skin(self, skin_id: str) -> None:
@@ -299,8 +392,8 @@ class AppearanceSettingsPlugin(LauncherPlugin):
     info = PluginInfo(
         "appearance.settings",
         "外观设置",
-        "选择 PyDracula 风格皮肤、全局字体与自定义顶栏外观",
-        version="1.0",
+        "选择 PyDracula 风格皮肤、全局字体、自定义顶栏与右侧日志终端配色",
+        version="1.1",
         order=8,
     )
 

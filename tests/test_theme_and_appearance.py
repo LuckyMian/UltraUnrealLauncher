@@ -9,7 +9,14 @@ from PySide6.QtWidgets import QApplication
 
 from launcher.plugin_api import PluginContext
 from launcher.plugin_manager import PluginManager
-from launcher.theme import ThemeConfig, ThemeManager, build_stylesheet
+from launcher.theme import (
+    DEFAULT_LOG_COLOR_ERROR,
+    DEFAULT_LOG_COLOR_INFO,
+    DEFAULT_LOG_COLOR_WARNING,
+    ThemeConfig,
+    ThemeManager,
+    build_stylesheet,
+)
 from launcher.themes import DEFAULT_SKIN_ID, SkinRegistry
 from launcher.window import LauncherWindow
 from plugins.appearance_settings import AppearanceSettingsPlugin
@@ -47,6 +54,8 @@ class ThemeAndAppearanceTests(unittest.TestCase):
             self.assertIn("QTableWidget", stylesheet)
             self.assertIn("font-size: 16px", stylesheet)
             self.assertIn("QPlainTextEdit#cmdLogView", stylesheet)
+            self.assertIn("QListView#unityLogList", stylesheet)
+            self.assertIn("QPlainTextEdit#logDetailView", stylesheet)
             self.assertIn("background-color: #0f131a", stylesheet)
             self.assertIn("font-family: 'Consolas'", stylesheet)
 
@@ -83,6 +92,26 @@ class ThemeAndAppearanceTests(unittest.TestCase):
             storage.write_text("{broken", encoding="utf-8")
             fallback = ThemeManager(storage=storage, user_skins_dir=user_skins)
             self.assertEqual(fallback.config, ThemeConfig())
+
+            # 自定义日志颜色持久化与非法 Hex 回退
+            colored = ThemeConfig(
+                "py_dracula_dark",
+                "Segoe UI",
+                14,
+                True,
+                log_color_info="#aabbcc",
+                log_color_warning="#ddeeff",
+                log_color_error="not-a-color",
+                log_row_tint=False,
+            )
+            self.assertEqual(colored.log_color_info, "#aabbcc")
+            self.assertEqual(colored.log_color_error, DEFAULT_LOG_COLOR_ERROR)
+            migrated_nord.save(colored)
+            reloaded_colored = ThemeManager(storage=storage, user_skins_dir=user_skins)
+            self.assertEqual(reloaded_colored.config.log_color_info, "#aabbcc")
+            self.assertEqual(reloaded_colored.config.log_color_warning, "#ddeeff")
+            self.assertEqual(reloaded_colored.config.log_color_error, DEFAULT_LOG_COLOR_ERROR)
+            self.assertFalse(reloaded_colored.config.log_row_tint)
 
     def test_custom_user_qss_skin_discovery_and_upstream_icon_rewrite(self):
         with TemporaryDirectory() as temporary:
@@ -129,15 +158,23 @@ class ThemeAndAppearanceTests(unittest.TestCase):
 
             page.font_size_spin.setValue(16)
             page.custom_titlebar_check.setChecked(False)
+            page.set_log_color("ERROR", "#ff2255")
+            page.log_row_tint_check.setChecked(False)
             page.save_button.click()
             reloaded = ThemeManager(storage=storage, user_skins_dir=user_skins)
             self.assertEqual(reloaded.config.skin_id, "py_dracula_light")
             self.assertEqual(reloaded.config.font_size, 16)
             self.assertFalse(reloaded.config.use_custom_titlebar)
+            self.assertEqual(reloaded.config.log_color_error, "#ff2255")
+            self.assertFalse(reloaded.config.log_row_tint)
 
             page.reset_button.click()
             self.assertEqual(manager.config.skin_id, DEFAULT_SKIN_ID)
             self.assertTrue(manager.config.use_custom_titlebar)
+            self.assertEqual(manager.config.log_color_info, DEFAULT_LOG_COLOR_INFO)
+            self.assertEqual(manager.config.log_color_warning, DEFAULT_LOG_COLOR_WARNING)
+            self.assertEqual(manager.config.log_color_error, DEFAULT_LOG_COLOR_ERROR)
+            self.assertTrue(manager.config.log_row_tint)
 
     def test_pydracula_window_shell_sidebar_and_titlebar_toggle(self):
         with TemporaryDirectory() as temporary:
@@ -159,6 +196,14 @@ class ThemeAndAppearanceTests(unittest.TestCase):
             self.assertFalse(window._sidebar_expanded)
             window.toggle_sidebar()
             self.assertTrue(window._sidebar_expanded)
+
+            manager.apply(
+                ThemeConfig(log_color_warning="#12ab34", log_row_tint=False),
+                save=False,
+            )
+            APP.processEvents()
+            self.assertEqual(window.log_panel.view.delegate._colors["WARNING"], "#12ab34")
+            self.assertFalse(window.log_panel.view.delegate._row_tint)
 
     def test_plugin_manager_discovers_appearance_plugin(self):
         with TemporaryDirectory() as temporary:

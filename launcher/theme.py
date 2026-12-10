@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import re
 
 from PySide6.QtCore import QIODevice, QObject, QSaveFile, Signal
 from PySide6.QtGui import QFont
@@ -31,12 +32,29 @@ LEGACY_PRESET_MAP = {
 }
 
 
+DEFAULT_LOG_COLOR_INFO = "#f0f4f8"
+DEFAULT_LOG_COLOR_WARNING = "#f5c542"
+DEFAULT_LOG_COLOR_ERROR = "#ff5c5c"
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _normalize_hex_color(value: object, default: str) -> str:
+    text = str(value or "").strip()
+    if _HEX_COLOR_RE.fullmatch(text):
+        return text.lower()
+    return default
+
+
 @dataclass
 class ThemeConfig:
     skin_id: str = DEFAULT_SKIN_ID
     font_family: str = "Microsoft YaHei UI"
     font_size: int = 14
     use_custom_titlebar: bool = True
+    log_color_info: str = DEFAULT_LOG_COLOR_INFO
+    log_color_warning: str = DEFAULT_LOG_COLOR_WARNING
+    log_color_error: str = DEFAULT_LOG_COLOR_ERROR
+    log_row_tint: bool = True
 
     def __post_init__(self) -> None:
         self.skin_id = str(self.skin_id or DEFAULT_SKIN_ID).strip() or DEFAULT_SKIN_ID
@@ -46,11 +64,31 @@ class ThemeConfig:
         except (TypeError, ValueError):
             self.font_size = 14
         self.use_custom_titlebar = bool(self.use_custom_titlebar)
+        self.log_color_info = _normalize_hex_color(self.log_color_info, DEFAULT_LOG_COLOR_INFO)
+        self.log_color_warning = _normalize_hex_color(self.log_color_warning, DEFAULT_LOG_COLOR_WARNING)
+        self.log_color_error = _normalize_hex_color(self.log_color_error, DEFAULT_LOG_COLOR_ERROR)
+        self.log_row_tint = bool(self.log_row_tint)
+
+    def log_colors(self) -> dict[str, str]:
+        return {
+            "LOG": self.log_color_info,
+            "WARNING": self.log_color_warning,
+            "ERROR": self.log_color_error,
+        }
 
     @classmethod
     def from_dict(cls, value: object) -> "ThemeConfig":
         if isinstance(value, cls):
-            return cls(value.skin_id, value.font_family, value.font_size, value.use_custom_titlebar)
+            return cls(
+                value.skin_id,
+                value.font_family,
+                value.font_size,
+                value.use_custom_titlebar,
+                value.log_color_info,
+                value.log_color_warning,
+                value.log_color_error,
+                value.log_row_tint,
+            )
         if not isinstance(value, dict):
             return cls()
         raw_skin = value.get("skin_id")
@@ -61,6 +99,10 @@ class ThemeConfig:
             font_family=str(value.get("font_family", "Microsoft YaHei UI")),
             font_size=value.get("font_size", 14),  # type: ignore[arg-type]
             use_custom_titlebar=value.get("use_custom_titlebar", True),
+            log_color_info=_normalize_hex_color(value.get("log_color_info"), DEFAULT_LOG_COLOR_INFO),
+            log_color_warning=_normalize_hex_color(value.get("log_color_warning"), DEFAULT_LOG_COLOR_WARNING),
+            log_color_error=_normalize_hex_color(value.get("log_color_error"), DEFAULT_LOG_COLOR_ERROR),
+            log_row_tint=bool(value.get("log_row_tint", True)),
         )
 
 
@@ -142,11 +184,70 @@ QLabel#logRailBadge {{
     font-weight: 700;
     background: transparent;
 }}
-QSplitter::handle {{
+QSplitter::handle:horizontal {{
     width: 4px;
+}}
+QSplitter::handle:vertical {{
+    height: 4px;
 }}
 QSplitter::handle:hover {{
     background-color: {link_hover};
+}}
+QScrollArea#logPrefixScroll {{
+    background: transparent;
+    border: none;
+}}
+QWidget#logPrefixContainer {{
+    background: transparent;
+}}
+QPushButton#logPrefixChip {{
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    min-width: 0px;
+}}
+QPushButton#logPrefixChip[chipState="only"] {{
+    background-color: {link_color};
+    color: #141622;
+    border-color: {link_color};
+    font-weight: 700;
+}}
+QPushButton#logPrefixChip[chipState="muted"] {{
+    opacity: 0.55;
+    text-decoration: line-through;
+}}
+QPushButton#logLevelBtn {{
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    min-width: 0px;
+}}
+QListView#unityLogList {{
+    background-color: #0f131a;
+    color: {config.log_color_info};
+    border: 1px solid {rail_border};
+    border-radius: 6px;
+    font-family: 'Consolas';
+    font-size: 13px;
+    outline: none;
+}}
+QFrame#logDetailPanel {{
+    background-color: #131822;
+    border: 1px solid {rail_border};
+    border-radius: 6px;
+}}
+QLabel#logDetailMeta {{
+    color: #c5d0e6;
+    font-size: 12px;
+    background: transparent;
+}}
+QPlainTextEdit#logDetailView {{
+    background-color: #131822;
+    color: {config.log_color_info};
+    border: none;
+    font-family: 'Consolas';
+    font-size: 12px;
+    padding: 2px 4px;
 }}
 QLabel#title {{
     font-size: {config.font_size + 10}px;
