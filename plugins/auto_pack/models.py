@@ -136,6 +136,11 @@ class StepState:
     reason: str = ""
     started_at: float | None = None
     elapsed_seconds: float | None = None
+    planned_seconds: float | None = None
+    sub_mode: str = ""
+    started_at_iso: str = ""
+    finished_at_iso: str = ""
+    metrics: dict[str, Any] = field(default_factory=dict)
     parameters: dict[str, Any] = field(default_factory=dict)
     result: dict[str, Any] = field(default_factory=dict)
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Any
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, QEventLoop, QThread, Signal, Slot
 
@@ -31,6 +32,8 @@ from .models import (
     StepId,
 )
 from .pre_check import run_pre_checks
+from .timing_estimator import PipelineTimingPlan, estimate_pipeline_plan
+from .timing_store import TimingLogStore, now_iso
 
 
 SOURCE = "自动打包"
@@ -47,16 +50,31 @@ def _format_bytes(size: int) -> str:
 
 class _PipelineTask(QObject):
     step_updated = Signal(int, str, dict)
+    step_progress = Signal(int, dict)
+    plan_updated = Signal(dict)
     log_message = Signal(str, str)
     completed = Signal(dict)
 
-    def __init__(self, context, pipeline: PipelineContext, *, diagnostic: bool, cancel_event: threading.Event) -> None:
+    def __init__(
+        self,
+        context,
+        pipeline: PipelineContext,
+        *,
+        diagnostic: bool,
+        cancel_event: threading.Event,
+        timing_store: TimingLogStore | None = None,
+    ) -> None:
         super().__init__()
         self.context = context
         self.pipeline = pipeline
         self.diagnostic = diagnostic
         self.cancel_event = cancel_event
+        self.timing_store = timing_store
         self._current_step: StepId | None = None
+        self._run_id: str = uuid4().hex
+        self._run_started_monotonic: float = time.monotonic()
+        self._run_started_iso: str = now_iso()
+        self._timing_plan: PipelineTimingPlan | None = None
 
     def _service(self, name: str):
         try:
@@ -83,13 +101,86 @@ class _PipelineTask(QObject):
         except Exception:
             pass
 
+    def _apply_timing_plan(self, state: dict[str, Any], *, preserve_done: bool = False) -> None:
+        """生成或刷新 12 步计划耗时并通知 UI。"""
+        ext_count = 0
+        profile_id = self.pipeline.config.vcs_profile_id.strip()
+        if profile_id:
+            profiles = self._service("vcs.profiles")
+            profile = self._call(profiles, "get_profile", profile_id) if profiles is not None else None
+            if isinstance(profile, dict):
+                root = str(state.get("project_root") or self.pipeline.preset.get("project_root") or "").casefold()
+                ext_count = sum(
+                    1
+                    for r in (profile.get("repos") or [])
+                    if isinstance(r, dict) and r.get("enabled", True) and str(r.get("path") or "").casefold() != root
+                )
+        plan = estimate_pipeline_plan(
+            self.pipeline.config,
+            self.pipeline.preset,
+            state,
+            history_store=self.timing_store,
+            external_repo_count=ext_count,
+        )
+        if preserve_done and self._timing_plan is not None:
+            for step in StepId:
+                st = self.pipeline.step_states[step]
+                if st.status in {NodeStatus.SUCCESS, NodeStatus.SKIPPED, NodeStatus.FAILED, NodeStatus.PAUSED}:
+                    old_plan = self._timing_plan.step_plan(step)
+                    if old_plan is not None:
+                        plan.steps[step] = old_plan
+            plan.planned_total_sec = round(sum(item.planned_sec for item in plan.steps.values()), 2)
+        self._timing_plan = plan
+        for step, step_plan in plan.steps.items():
+            st = self.pipeline.step_states[step]
+            st.planned_seconds = step_plan.planned_sec
+            if not st.sub_mode and step_plan.sub_mode:
+                st.sub_mode = step_plan.sub_mode
+        self.plan_updated.emit(plan.as_dict())
+
     def _set_step(self, step: StepId, status: NodeStatus, message: str = "", **details: Any) -> None:
         self._current_step = step
         state = self.pipeline.step_states[step]
+        now_mono = time.monotonic()
+        sub_mode = details.pop("sub_mode", None)
+        metrics = details.pop("metrics", None)
+        if isinstance(sub_mode, str) and sub_mode.strip():
+            state.sub_mode = sub_mode.strip()
+        if isinstance(metrics, dict) and metrics:
+            state.metrics.update(metrics)
+
+        if status == NodeStatus.RUNNING:
+            if state.started_at is None or state.status != NodeStatus.RUNNING:
+                state.started_at = now_mono
+                state.started_at_iso = now_iso()
+                state.elapsed_seconds = None
+        elif status == NodeStatus.SKIPPED:
+            if state.started_at is None:
+                state.started_at = now_mono
+                state.started_at_iso = now_iso()
+            state.elapsed_seconds = 0.0
+            state.finished_at_iso = now_iso()
+        elif status in {NodeStatus.SUCCESS, NodeStatus.FAILED, NodeStatus.PAUSED}:
+            if state.started_at is not None:
+                state.elapsed_seconds = round(max(0.0, now_mono - state.started_at), 3)
+            else:
+                state.started_at = now_mono
+                state.started_at_iso = now_iso()
+                state.elapsed_seconds = 0.0
+            state.finished_at_iso = now_iso()
+
         state.status = status
         state.message = message
         state.result.update(details)
-        self.step_updated.emit(int(step), status.value, {"message": message, **details})
+        payload = {
+            "message": message,
+            "elapsed_seconds": state.elapsed_seconds,
+            "planned_seconds": state.planned_seconds,
+            "sub_mode": state.sub_mode,
+            "started_at": state.started_at,
+            **details,
+        }
+        self.step_updated.emit(int(step), status.value, payload)
         if message:
             self._log(f"步骤 {step.display_code} {step.label}：{message}", "ERROR" if status == NodeStatus.FAILED else "LOG")
 
@@ -134,14 +225,17 @@ class _PipelineTask(QObject):
 
         def on_event(event: dict) -> None:
             if isinstance(event, dict):
-                if event.get("event") in {"log", "phase"} and event.get("message"):
+                ev_type = event.get("event")
+                if ev_type in {"log", "phase"} and event.get("message"):
                     self._log(str(event["message"]), str(event.get("level") or "LOG"))
-                if event.get("event") == "error" and event.get("message"):
+                if ev_type == "progress" and self._current_step is not None:
+                    self.step_progress.emit(int(self._current_step), dict(event))
+                if ev_type == "error" and event.get("message"):
                     result["error"] = str(event["message"])
                     if event.get("code"):
                         result["code"] = str(event["code"])
                     self._log(str(event["message"]), "ERROR")
-                if event.get("event") == "result":
+                if ev_type == "result":
                     result.update(event.get("data") or {})
 
         def on_done(ok: bool) -> None:
@@ -184,6 +278,7 @@ class _PipelineTask(QObject):
         oss = self._service("oss.publisher")
         state = self._call(oss, "inspect_project_state", preset) or {}
         self.pipeline.project_state = state
+        self._apply_timing_plan(state, preserve_done=False)
 
         # 步骤 0：前置检查（硬盘剩余空间等）
         effective_pack_mode = PackMode.PUBLISH if cfg.publish_enabled else PackMode.LOCAL
@@ -347,7 +442,13 @@ class _PipelineTask(QObject):
             sync_msg = project_decision.reason
             if restored_project and "还原" not in sync_msg:
                 sync_msg = f"已完成 SVN 还原，{sync_msg}"
-            self._set_step(StepId.PROJECT_SYNC, NodeStatus.SKIPPED if project_decision.status == NodeStatus.SKIPPED else NodeStatus.SUCCESS, sync_msg)
+            sync_sub_mode = "slim_restore" if restored_project else (project_decision.action or "ready")
+            self._set_step(
+                StepId.PROJECT_SYNC,
+                NodeStatus.SKIPPED if project_decision.status == NodeStatus.SKIPPED else NodeStatus.SUCCESS,
+                sync_msg,
+                sub_mode=sync_sub_mode,
+            )
             project_synced = True
             if self._abort_if_cancelled(StepId.PROJECT_SYNC):
                 return
@@ -355,6 +456,8 @@ class _PipelineTask(QObject):
         if project_synced:
             state = self._call(oss, "inspect_project_state", preset) or state
             self.pipeline.project_state = state
+            # 项目同步完成后工程目录已就绪，触发一次计划耗时二次刷新（尤其针对空目录首次拉取后统计资产数）
+            self._apply_timing_plan(state, preserve_done=True)
 
         # 步骤 4：工程编译
         if not self._skip_if_disabled(StepId.EDITOR_BUILD):
@@ -398,7 +501,12 @@ class _PipelineTask(QObject):
                     self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.RUNTIME_BUILD)
                     return
                 self.pipeline.full_cook_done_in_stage = runtime_decision.action == "stage_with_cook"
-                self._set_step(StepId.RUNTIME_BUILD, NodeStatus.SUCCESS, "运行时构建完成")
+                self._set_step(
+                    StepId.RUNTIME_BUILD,
+                    NodeStatus.SUCCESS,
+                    "运行时构建完成",
+                    sub_mode=runtime_decision.action,
+                )
             if self._abort_if_cancelled(StepId.RUNTIME_BUILD):
                 return
 
@@ -415,7 +523,17 @@ class _PipelineTask(QObject):
                     self._set_step(StepId.COOK, NodeStatus.FAILED, err_msg, result=cooked_result or {})
                     self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.COOK)
                     return
-                self._set_step(StepId.COOK, NodeStatus.SUCCESS, "Cook 完成")
+                effective_cook_sub = (
+                    "full_cook"
+                    if str(cooked_result.get("effective_mode") or "").lower() == "full"
+                    else ("incremental_cook" if str(cooked_result.get("effective_mode") or "").lower() == "incremental" else cook_decision.action)
+                )
+                cook_metrics = {
+                    k: cooked_result[k]
+                    for k in ("cooked_packages", "recooked_packages", "reused_packages", "effective_mode", "shader_formats")
+                    if k in cooked_result and cooked_result[k] is not None
+                }
+                self._set_step(StepId.COOK, NodeStatus.SUCCESS, "Cook 完成", sub_mode=effective_cook_sub, metrics=cook_metrics)
             if self._abort_if_cancelled(StepId.COOK):
                 return
 
@@ -500,7 +618,19 @@ class _PipelineTask(QObject):
                 return
             packed_version = str(packed.get("version") or preview.get("version") or "")
             did_pack = True
-            self._set_step(StepId.PACK, NodeStatus.SUCCESS, f"本地打包完成（版本 {packed_version or '未知'}）", result=packed)
+            pack_metrics = {
+                k: packed[k]
+                for k in ("added_count", "modified_count", "deleted_count", "pak_count")
+                if k in packed and packed[k] is not None
+            }
+            self._set_step(
+                StepId.PACK,
+                NodeStatus.SUCCESS,
+                f"本地打包完成（版本 {packed_version or '未知'}）",
+                result=packed,
+                sub_mode=str(self.pipeline.effective_strategy or "").lower(),
+                metrics=pack_metrics,
+            )
             if self._abort_if_cancelled(StepId.PACK, version=packed_version):
                 return
 
@@ -551,7 +681,19 @@ class _PipelineTask(QObject):
                     done_msg = f"发布完成（版本 {final_version or '未知'} · {target_summary}）"
                 else:
                     done_msg = f"发布完成（版本 {final_version or '未知'}）"
-                self._set_step(StepId.PUBLISH, NodeStatus.SUCCESS, done_msg, version=final_version, result=published)
+                pub_sub = (
+                    "publish_both"
+                    if ("local" in target_keys and "cloud" in target_keys)
+                    else ("publish_local" if "local" in target_keys else ("publish_cloud" if "cloud" in target_keys else "publish"))
+                )
+                pub_metrics = {
+                    k: published[k]
+                    for k in ("uploaded_objects", "reused_objects", "uploaded_bytes")
+                    if k in published and published[k] is not None
+                }
+                if target_keys:
+                    pub_metrics["targets"] = list(target_keys)
+                self._set_step(StepId.PUBLISH, NodeStatus.SUCCESS, done_msg, version=final_version, result=published, sub_mode=pub_sub, metrics=pub_metrics)
                 if self._abort_if_cancelled(StepId.PUBLISH, version=final_version):
                     return
 
@@ -581,10 +723,78 @@ class _PipelineTask(QObject):
             freed_bytes = int(slimmed.get("freed_bytes") or 0)
             slim_label = str(slim_decision.details.get("label") or cfg.slim_mode.value)
             slim_msg = f"项目瘦身完成（{slim_label}，释放 {_format_bytes(freed_bytes)}）"
-            self._set_step(StepId.SLIM, NodeStatus.SUCCESS, slim_msg, result=slimmed, **slim_decision.details)
+            self._set_step(
+                StepId.SLIM,
+                NodeStatus.SUCCESS,
+                slim_msg,
+                result=slimmed,
+                sub_mode=cfg.slim_mode.value,
+                metrics={"freed_bytes": freed_bytes},
+                **slim_decision.details,
+            )
             done_msg = f"{done_msg}；{slim_msg}" if done_msg else slim_msg
 
         self._finish(True, NodeStatus.SUCCESS, done_msg, version=final_version)
+
+    def _persist_timing_record(
+        self,
+        *,
+        ok: bool,
+        status: NodeStatus,
+        version: str,
+        resolved_step: StepId | None,
+    ) -> dict[str, Any]:
+        total_actual = round(max(0.0, time.monotonic() - self._run_started_monotonic), 3)
+        planned_total = round(
+            sum(
+                float(st.planned_seconds or 0.0)
+                for st in self.pipeline.step_states.values()
+                if st.status != NodeStatus.SKIPPED
+            ),
+            2,
+        )
+        preset = self.pipeline.preset
+        state = self.pipeline.project_state
+        steps_rows: list[dict[str, Any]] = []
+        for step in StepId:
+            st = self.pipeline.step_states[step]
+            steps_rows.append(
+                {
+                    "step_id": int(step),
+                    "step_code": step.display_code,
+                    "step_name": step.label,
+                    "enabled": self.pipeline.config.is_step_enabled(step),
+                    "status": st.status.value,
+                    "sub_mode": st.sub_mode,
+                    "planned_sec": round(float(st.planned_seconds), 2) if st.planned_seconds is not None else None,
+                    "actual_sec": round(float(st.elapsed_seconds), 3) if st.elapsed_seconds is not None else None,
+                    "started_at": st.started_at_iso,
+                    "finished_at": st.finished_at_iso,
+                    "metrics": dict(st.metrics),
+                }
+            )
+        record = {
+            "run_id": self._run_id,
+            "started_at": self._run_started_iso,
+            "finished_at": now_iso(),
+            "overall_status": status.value,
+            "ok": bool(ok),
+            "interrupted_step": int(resolved_step) if (not ok and resolved_step is not None) else None,
+            "diagnostic": bool(self.diagnostic),
+            "preset_id": str(preset.get("id") or self.pipeline.config.preset_id or ""),
+            "preset_name": str(preset.get("preset_name") or preset.get("name") or ""),
+            "project_name": str(state.get("project_name") or preset.get("project_name") or ""),
+            "pack_mode": self.pipeline.config.pack_mode.value,
+            "effective_strategy": str(self.pipeline.effective_strategy or ""),
+            "version": str(version or ""),
+            "estimate_source": self._timing_plan.estimate_source if self._timing_plan is not None else "heuristic",
+            "planned_total_sec": planned_total,
+            "actual_total_sec": total_actual,
+            "steps": steps_rows,
+        }
+        if self.timing_store is not None and not self.diagnostic:
+            self.timing_store.append_run(record)
+        return record
 
     def _finish(
         self,
@@ -603,6 +813,12 @@ class _PipelineTask(QObject):
                     break
             if resolved_step is None:
                 resolved_step = self._current_step
+        timing_record = self._persist_timing_record(
+            ok=ok,
+            status=status,
+            version=version,
+            resolved_step=resolved_step,
+        )
         step_label = f"{resolved_step.display_code}. {resolved_step.label}" if (not ok and resolved_step is not None) else ""
         result = PipelineResult(
             ok,
@@ -611,10 +827,14 @@ class _PipelineTask(QObject):
             str(self.pipeline.effective_strategy or ""),
             version,
             {
-                int(step): state.__dict__.copy() if hasattr(state, "__dict__") else {
+                int(step): {
                     "status": state.status.value,
                     "message": state.message,
                     "reason": state.reason,
+                    "elapsed_seconds": state.elapsed_seconds,
+                    "planned_seconds": state.planned_seconds,
+                    "sub_mode": state.sub_mode,
+                    "metrics": dict(state.metrics),
                     "result": dict(state.result),
                 }
                 for step, state in self.pipeline.step_states.items()
@@ -623,20 +843,25 @@ class _PipelineTask(QObject):
             int(resolved_step) if (not ok and resolved_step is not None) else None,
             step_label,
         )
-        self.completed.emit(result.as_dict())
+        payload = result.as_dict()
+        payload["timing"] = timing_record
+        self.completed.emit(payload)
 
 
 class AutoPackOrchestrator(QObject):
     """拥有线程、取消事件和断点状态的流水线控制器。"""
 
     step_updated = Signal(int, str, dict)
+    step_progress = Signal(int, dict)
+    plan_updated = Signal(dict)
     log_message = Signal(str, str)
     completed = Signal(dict)
     running_changed = Signal(bool)
 
-    def __init__(self, context, parent=None) -> None:
+    def __init__(self, context, parent=None, *, timing_store: TimingLogStore | None = None) -> None:
         super().__init__(parent)
         self.context = context
+        self.timing_store = timing_store if timing_store is not None else TimingLogStore()
         self.thread: QThread | None = None
         self.task: _PipelineTask | None = None
         self.cancel_event = threading.Event()
@@ -656,10 +881,18 @@ class AutoPackOrchestrator(QObject):
         self._last_preset = dict(preset or {})
         self.pipeline = PipelineContext(config=self._last_config, preset=self._last_preset)
         self.thread = QThread(self)
-        self.task = _PipelineTask(self.context, self.pipeline, diagnostic=diagnostic, cancel_event=self.cancel_event)
+        self.task = _PipelineTask(
+            self.context,
+            self.pipeline,
+            diagnostic=diagnostic,
+            cancel_event=self.cancel_event,
+            timing_store=self.timing_store,
+        )
         self.task.moveToThread(self.thread)
         self.thread.started.connect(self.task.run)
         self.task.step_updated.connect(self.step_updated)
+        self.task.step_progress.connect(self.step_progress)
+        self.task.plan_updated.connect(self.plan_updated)
         self.task.log_message.connect(self.log_message)
         self.task.completed.connect(self._completed)
         self.task.completed.connect(self.thread.quit)

@@ -327,13 +327,22 @@ class FlowchartWidget(QWidget):
         status: NodeStatus | str,
         message: str = "",
         elapsed: float | None = None,
+        planned: float | None = None,
     ) -> None:
         step = StepId(int(step))
         status = NodeStatus(status)
         self._states[step] = status
         text = f"{step.display_code}. {STEP_LABELS[step]}"
         if elapsed is not None and status == NodeStatus.SUCCESS:
-            text += f"  ✓ {elapsed:.1f}s"
+            if planned is not None and planned > 0.5:
+                text += f"  ✓ {elapsed:.1f}s（计划 {planned:.0f}s）"
+            else:
+                text += f"  ✓ {elapsed:.1f}s"
+        elif status == NodeStatus.RUNNING and planned is not None and planned > 0.5:
+            if elapsed is not None:
+                text += f"  {elapsed:.0f}s / ~{planned:.0f}s"
+            else:
+                text += f"  ~{planned:.0f}s"
         self._messages[step] = message
         self._nodes[step].set_visual_status(status, text)
         self.update()

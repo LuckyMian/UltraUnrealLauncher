@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +57,8 @@ from .models import (
     serialize_enabled_steps,
 )
 from .orchestrator import AutoPackOrchestrator
+from .timing_estimator import PipelineTimingPlan, StepTimingPlan, compute_live_progress, format_duration
+from .timing_progress_widget import TimingProgressWidget
 
 
 class QuickInitAutoPackDialog(QDialog):
@@ -152,6 +155,13 @@ class AutoPackPage(QWidget):
         self._desired_vcs_profile_name: str = ""
         self._selected_step = StepId.PRE_CHECK
         self._shutting_down = False
+        self._timing_plan: PipelineTimingPlan | None = None
+        self._active_step: StepId | None = None
+        self._active_step_started_mono: float | None = None
+        self._active_sub_progress: dict[str, Any] | None = None
+        self._timing_timer = QTimer(self)
+        self._timing_timer.setInterval(1000)
+        self._timing_timer.timeout.connect(self._on_timing_tick)
         self._build_ui()
         self._connect_signals()
         self._refresh_configs(self.store.last_config_id)
@@ -294,10 +304,9 @@ class AutoPackPage(QWidget):
         for button in (self.start_button, self.continue_button, self.diagnostic_button, self.cancel_button):
             action_row.addWidget(button)
         root_layout.addLayout(action_row)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, len(StepId))
-        self.progress.setValue(0)
-        root_layout.addWidget(self.progress)
+        self.timing_widget = TimingProgressWidget(self)
+        self.progress = self.timing_widget.progress_bar
+        root_layout.addWidget(self.timing_widget)
         self.status_label = QLabel("就绪")
         self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.status_label.setMinimumWidth(0)
@@ -354,9 +363,12 @@ class AutoPackPage(QWidget):
         self.slim_mode_group.buttonClicked.connect(self._on_slim_mode_changed)
         self.open_svn_button.clicked.connect(self._open_repo_checker)
         self.orchestrator.step_updated.connect(self._step_updated)
+        self.orchestrator.step_progress.connect(self._step_progress)
+        self.orchestrator.plan_updated.connect(self._plan_updated)
         self.orchestrator.log_message.connect(self._log)
         self.orchestrator.completed.connect(self._completed)
         self.orchestrator.running_changed.connect(self._running_changed)
+        self.timing_widget.export_csv_requested.connect(self.export_timing_csv)
 
     def _service(self, name: str):
         try:
@@ -871,7 +883,7 @@ class AutoPackPage(QWidget):
         if not self._validate_before_start(preset, config):
             return
         self.flowchart.reset()
-        self.progress.setValue(0)
+        self._reset_timing_ui()
         self._set_status_text("正在启动自动打包…")
         self.continue_button.setEnabled(False)
         self.orchestrator.start(preset, config)
@@ -885,7 +897,7 @@ class AutoPackPage(QWidget):
         if not self._validate_before_start(preset, config):
             return
         self.flowchart.reset()
-        self.progress.setValue(0)
+        self._reset_timing_ui()
         self._set_status_text("正在继续执行自动打包…")
         if self.orchestrator.continue_current(config, preset=preset):
             self.continue_button.setEnabled(False)
@@ -904,7 +916,7 @@ class AutoPackPage(QWidget):
         if not self._validate_before_start(preset, config):
             return
         self.flowchart.reset()
-        self.progress.setValue(0)
+        self._reset_timing_ui()
         self._set_status_text("正在执行预检诊断…")
         self.orchestrator.run_diagnostic(preset, config)
 
@@ -919,10 +931,18 @@ class AutoPackPage(QWidget):
         enabled_text = "已勾选（执行）" if self.flowchart.is_step_enabled(self._selected_step) else "未勾选（跳过）"
         state = self.orchestrator.pipeline.step_states.get(self._selected_step) if self.orchestrator.pipeline else None
         if state:
+            timing_lines: list[str] = []
+            if state.planned_seconds is not None:
+                timing_lines.append(f"计划耗时：{format_duration(state.planned_seconds, include_decimal=True)}")
+            if state.elapsed_seconds is not None:
+                timing_lines.append(f"实际耗时：{format_duration(state.elapsed_seconds, include_decimal=True)}")
+            if state.sub_mode:
+                timing_lines.append(f"执行模式：{state.sub_mode}")
+            timing_block = ("\n" + "  |  ".join(timing_lines)) if timing_lines else ""
             self.details.setPlainText(
                 f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
                 f"勾选状态：{enabled_text}\n"
-                f"执行状态：{state.status.value}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
+                f"执行状态：{state.status.value}{timing_block}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
             )
         else:
             extra = ""
@@ -942,15 +962,121 @@ class AutoPackPage(QWidget):
         root = str(preset.get("project_root") or "")
         self._call(checker, "open_repo_checker", root, "项目工程", parent=self)
 
+    def _reset_timing_ui(self) -> None:
+        self._timing_timer.stop()
+        self._timing_plan = None
+        self._active_step = None
+        self._active_step_started_mono = None
+        self._active_sub_progress = None
+        self.timing_widget.reset()
+
+    @Slot(dict)
+    def _plan_updated(self, plan_dict: dict) -> None:
+        steps_map: dict[StepId, StepTimingPlan] = {}
+        for raw_key, raw_item in (plan_dict.get("steps") or {}).items():
+            try:
+                sid = StepId(int(raw_key))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(raw_item, dict):
+                steps_map[sid] = StepTimingPlan(
+                    step_id=sid,
+                    enabled=bool(raw_item.get("enabled", True)),
+                    sub_mode=str(raw_item.get("sub_mode") or ""),
+                    planned_sec=float(raw_item.get("planned_sec") or 0.0),
+                    source=str(raw_item.get("source") or "heuristic"),
+                    reason=str(raw_item.get("reason") or ""),
+                )
+        self._timing_plan = PipelineTimingPlan(
+            steps=steps_map,
+            planned_total_sec=float(plan_dict.get("planned_total_sec") or 0.0),
+            estimate_source=str(plan_dict.get("estimate_source") or "heuristic"),
+            cook_asset_count=plan_dict.get("cook_asset_count"),
+        )
+        self.timing_widget.apply_plan(plan_dict)
+        if self.orchestrator.running and not self._timing_timer.isActive():
+            self._timing_timer.start()
+        self._refresh_live_timing()
+
+    @Slot(int, dict)
+    def _step_progress(self, step: int, event: dict) -> None:
+        try:
+            sid = StepId(int(step))
+        except (TypeError, ValueError):
+            return
+        if self._active_step == sid:
+            self._active_sub_progress = dict(event)
+            self._refresh_live_timing()
+
+    @Slot()
+    def _on_timing_tick(self) -> None:
+        if not self.orchestrator.running:
+            self._timing_timer.stop()
+            return
+        self._refresh_live_timing()
+
+    def _refresh_live_timing(self) -> None:
+        if self._timing_plan is None or self.orchestrator.pipeline is None:
+            return
+        cur_elapsed = 0.0
+        if self._active_step is not None and self._active_step_started_mono is not None:
+            cur_elapsed = max(0.0, time.monotonic() - self._active_step_started_mono)
+        snapshot = compute_live_progress(
+            self._timing_plan,
+            self.orchestrator.pipeline.step_states,
+            current_step=self._active_step,
+            current_elapsed_sec=cur_elapsed,
+            current_sub_progress=self._active_sub_progress,
+        )
+        self.timing_widget.apply_snapshot(snapshot)
+        if self._active_step is not None:
+            cur_state = self.orchestrator.pipeline.step_states.get(self._active_step)
+            if cur_state is not None and cur_state.status == NodeStatus.RUNNING:
+                self.flowchart.set_node_status(
+                    self._active_step,
+                    NodeStatus.RUNNING,
+                    cur_state.message,
+                    elapsed=cur_elapsed,
+                    planned=cur_state.planned_seconds,
+                )
+
+    @Slot()
+    def export_timing_csv(self) -> None:
+        default_name = str(self.orchestrator.timing_store.path.with_suffix(".csv"))
+        filename, _ = QFileDialog.getSaveFileName(self, "导出自动打包耗时日志 (CSV)", default_name, "CSV (*.csv)")
+        if not filename:
+            return
+        try:
+            rows = self.orchestrator.timing_store.export_csv(filename)
+            self._set_status_text(f"已导出 {rows} 条阶段耗时记录到 {filename}")
+        except OSError as exc:
+            QMessageBox.warning(self, "导出耗时 CSV 失败", str(exc))
+            self._set_status_text(f"导出耗时 CSV 失败：{exc}")
+
     @Slot(int, str, dict)
     def _step_updated(self, step: int, status: str, details: dict) -> None:
-        self.flowchart.set_node_status(step, status, str(details.get("message") or ""))
-        done_count = sum(
-            1
-            for node_status in self.flowchart.node_states.values()
-            if node_status in {NodeStatus.SUCCESS, NodeStatus.SKIPPED}
+        step_id = StepId(step)
+        node_status = NodeStatus(status)
+        elapsed = details.get("elapsed_seconds")
+        planned = details.get("planned_seconds")
+        if node_status == NodeStatus.RUNNING:
+            self._active_step = step_id
+            self._active_step_started_mono = details.get("started_at") or time.monotonic()
+            self._active_sub_progress = None
+            if not self._timing_timer.isActive():
+                self._timing_timer.start()
+        elif self._active_step == step_id:
+            self._active_step = None
+            self._active_step_started_mono = None
+            self._active_sub_progress = None
+        self.flowchart.set_node_status(
+            step_id,
+            node_status,
+            str(details.get("message") or ""),
+            elapsed=elapsed if isinstance(elapsed, (int, float)) else None,
+            planned=planned if isinstance(planned, (int, float)) else None,
         )
-        self.progress.setValue(min(max(done_count, step + 1 if status == NodeStatus.RUNNING.value else done_count), len(StepId)))
+        self._refresh_live_timing()
         self._set_status_text(str(details.get("message") or status))
         self._select_step(step)
 
@@ -978,6 +1104,14 @@ class AutoPackPage(QWidget):
 
     @Slot(dict)
     def _completed(self, result: dict) -> None:
+        self._timing_timer.stop()
+        self._active_step = None
+        self._active_step_started_mono = None
+        self._active_sub_progress = None
+        timing_info = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        actual_total = float(timing_info.get("actual_total_sec") or 0.0)
+        planned_total = float(timing_info.get("planned_total_sec") or (self._timing_plan.planned_total_sec if self._timing_plan else 0.0))
+        self.timing_widget.apply_completed(bool(result.get("ok")), actual_total, planned_total)
         self._set_status_text(str(result.get("message") or "任务完成"))
         self.continue_button.setEnabled(result.get("status") in {NodeStatus.PAUSED.value, NodeStatus.FAILED.value})
         preview = result.get("preview") or {}
@@ -1030,5 +1164,6 @@ class AutoPackPage(QWidget):
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._timing_timer.stop()
         self.orchestrator.shutdown()
         self.flowchart.shutdown()
