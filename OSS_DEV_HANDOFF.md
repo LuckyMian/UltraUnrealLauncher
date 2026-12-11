@@ -1,7 +1,10 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
-> 本主机已完成 **构建/烘焙日志迁移至 UUL 目录（`v1.6`）与 `ue_svn_ignore_v1.1.bat` 白名单目录清理修复**，`oss_publisher` 已升级至 `v1.6` 并同步更新 `README.md`，新增 `tests/test_oss_operation_logs.py` 及 `tests/test_vcs_manager.py` 真实 SVN 端到端测试全部通过，当前跨主机占用已释放。
+> **致另一台开发主机 / 协作者（⚠ 占用中）**：
+> 本主机正在开发 **OSS 独立参考预设与「从参考预设新建」（预计 `v1.7`）**（[docs/DEV_PLAN_OSS_REFERENCE_PRESET.md](docs/DEV_PLAN_OSS_REFERENCE_PRESET.md)）。
+> - **当前阶段**：编码与测试中。
+> - **预计改动文件**：`plugins/oss_publisher/config_store.py`、`plugins/oss_publisher/service.py`、`plugins/oss_publisher/page.py`、`plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`、新增 `tests/test_oss_reference_preset.py`。
+> - 请其他工作区暂勿修改以上文件，完成后本说明会更新为“占用已释放”。
 
 ---
 
