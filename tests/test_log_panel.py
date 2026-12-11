@@ -177,6 +177,64 @@ class LogPanelTests(unittest.TestCase):
         self.assertFalse(panel.view.delegate._row_tint)
         self.assertIn("#112233", panel.btn_filter_log.styleSheet())
 
+    def test_high_frequency_overflow_logs_do_not_freeze_ui_and_keep_counts_consistent(self):
+        import time
+
+        panel = LogDrawerPanel()
+        self.addCleanup(panel.deleteLater)
+        panel.resize(420, 600)
+        panel.show()
+        APP.processEvents()
+
+        self.assertTrue(panel.view.uniformItemSizes())
+
+        # 先写入会被淘汰的早期专属前缀，验证块裁剪后前缀集合精确回收
+        panel.append_log("early startup line", "LOG", "EARLY_ONLY")
+        panel.view.flush_pending()
+        self.assertIn("EARLY_ONLY", panel.view.entry_model.prefixes())
+
+        long_payload = '{"event": "log", "level": "INFO", "message": "' + ("LogShaderCompilers: 正在编译着色器 " * 30) + '"}'
+        start = time.perf_counter()
+        # 模拟 UE Cook / OSS Worker 持续高频逐行写入超过 MAX_ENTRIES（15,000 行）
+        for i in range(15000):
+            if i % 100 == 0:
+                panel.append_log(f"Warning: shader fallback #{i} {long_payload}", "WARNING", "OSS")
+            elif i % 250 == 0:
+                panel.append_log(f"Error: transient issue #{i} {long_payload}", "ERROR", "OSS")
+            else:
+                panel.append_log(f"line #{i} {long_payload}", "LOG", "OSS")
+            if i % 500 == 0:
+                APP.processEvents()
+        panel.view.flush_pending()
+        APP.processEvents()
+        elapsed = time.perf_counter() - start
+
+        # 修复前 10,000+ 行触发全量 DirectWrite sizeHint 会卡死数分钟；修复后应稳定在极短时间内完成
+        self.assertLess(elapsed, 3.0, f"高频写入 15,000 条超长日志耗时过长: {elapsed:.2f}s")
+
+        entries = panel.view.entry_model.entries()
+        self.assertLessEqual(len(entries), panel.view.entry_model.MAX_ENTRIES)
+        self.assertGreaterEqual(len(entries), panel.view.entry_model.MAX_ENTRIES - panel.view.entry_model.TRIM_BATCH)
+        self.assertNotIn("EARLY_ONLY", panel.view.entry_model.prefixes())
+        self.assertEqual(panel.view.entry_model.prefixes(), ["OSS"])
+
+        expected_err = sum(1 for item in entries if item.level == "ERROR")
+        expected_warn = sum(1 for item in entries if item.level == "WARNING")
+        expected_log = sum(1 for item in entries if item.level == "LOG")
+        self.assertEqual(panel.error_count, expected_err)
+        self.assertEqual(panel.warning_count, expected_warn)
+        self.assertEqual(panel.view.log_count, expected_log)
+        self.assertEqual(panel.view.total_count(), len(entries))
+
+        # 验证超长日志在列表单行省略的同时，选中后底部详情区与复制仍保留完整原文
+        last_idx = panel.view.proxy_model.index(panel.view.visible_count() - 1, 0)
+        panel.view.selectionModel().setCurrentIndex(
+            last_idx,
+            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        APP.processEvents()
+        self.assertIn(long_payload, panel.detail_view.toPlainText())
+
 
 if __name__ == "__main__":
     unittest.main()

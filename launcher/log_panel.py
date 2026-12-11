@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import re
+import time
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -12,6 +13,7 @@ from PySide6.QtCore import (
     QRect,
     QSize,
     QSortFilterProxyModel,
+    QTimer,
     Qt,
     Signal,
 )
@@ -63,6 +65,15 @@ _LEVEL_BADGES = {
 }
 
 _PREFIX_LINE_RE = re.compile(r"^\[([^\[\]\r\n]+)\]\s*(.*)$")
+_ZERO_COUNT_RE = re.compile(r"\s*0\s+(?:error\(s\)|errors?|warning\(s\)|warnings?)\s*", re.IGNORECASE)
+_ERROR_LINE_RE = re.compile(
+    r"(?:\[ERROR\]|\bERR_|\bTraceback\b|\bException:|\berror\s+C\d+\b|\berror\s+LNK\d+\b|\bError:|\bLog[^:]*:\s*Error:)",
+    re.IGNORECASE,
+)
+_WARNING_LINE_RE = re.compile(
+    r"(?:\[WARN(?:ING)?\]|\bwarning\s+C\d+\b|\bWarning:|\bLog[^:]*:\s*Warning:)",
+    re.IGNORECASE,
+)
 
 
 def detect_log_level(line: str, explicit_level: str | None = None) -> str:
@@ -74,19 +85,11 @@ def detect_log_level(line: str, explicit_level: str | None = None) -> str:
     if explicit in {"INFO", "DEBUG", "LOG"}:
         return "LOG"
     text = str(line or "")
-    if re.fullmatch(r"\s*0\s+(?:error\(s\)|errors?|warning\(s\)|warnings?)\s*", text, re.IGNORECASE):
+    if _ZERO_COUNT_RE.fullmatch(text):
         return "LOG"
-    if re.search(
-        r"(?:\[ERROR\]|\bERR_|\bTraceback\b|\bException:|\berror\s+C\d+\b|\berror\s+LNK\d+\b|\bError:|\bLog[^:]*:\s*Error:)",
-        text,
-        re.IGNORECASE,
-    ):
+    if _ERROR_LINE_RE.search(text):
         return "ERROR"
-    if re.search(
-        r"(?:\[WARN(?:ING)?\]|\bwarning\s+C\d+\b|\bWarning:|\bLog[^:]*:\s*Warning:)",
-        text,
-        re.IGNORECASE,
-    ):
+    if _WARNING_LINE_RE.search(text):
         return "WARNING"
     return "LOG"
 
@@ -159,13 +162,14 @@ class LogEntryModel(QAbstractListModel):
     """存储逐条结构化日志并维护级别计数与已出现的前缀列表。"""
 
     MAX_ENTRIES = 10000
+    TRIM_BATCH = 500
     ENTRY_ROLE = Qt.ItemDataRole.UserRole + 1
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._entries: list[LogEntry] = []
         self._prefixes: list[str] = []
-        self._prefix_set: set[str] = set()
+        self._prefix_counts: dict[str, int] = {}
         self.error_count = 0
         self.warning_count = 0
         self.log_count = 0
@@ -196,10 +200,13 @@ class LogEntryModel(QAbstractListModel):
 
         overflow = len(self._entries) + len(new_entries) - self.MAX_ENTRIES
         prefixes_changed = False
-        if overflow > 0:
-            self.beginRemoveRows(QModelIndex(), 0, overflow - 1)
-            removed = self._entries[:overflow]
-            del self._entries[:overflow]
+        if overflow > 0 and self._entries:
+            # 按批次裁剪头部旧日志，避免满容后每新增 1 条就触发代理模型全量索引搬移。
+            remove_count = min(len(self._entries), max(overflow, self.TRIM_BATCH))
+            self.beginRemoveRows(QModelIndex(), 0, remove_count - 1)
+            removed = self._entries[:remove_count]
+            del self._entries[:remove_count]
+            removed_zero_prefixes = False
             for item in removed:
                 if item.level == "ERROR":
                     self.error_count = max(0, self.error_count - 1)
@@ -207,11 +214,15 @@ class LogEntryModel(QAbstractListModel):
                     self.warning_count = max(0, self.warning_count - 1)
                 else:
                     self.log_count = max(0, self.log_count - 1)
+                remaining = self._prefix_counts.get(item.source, 0) - 1
+                if remaining <= 0:
+                    self._prefix_counts.pop(item.source, None)
+                    removed_zero_prefixes = True
+                else:
+                    self._prefix_counts[item.source] = remaining
             self.endRemoveRows()
-            remaining_prefixes = {item.source for item in self._entries}
-            if len(remaining_prefixes) != len(self._prefix_set):
-                self._prefixes = [p for p in self._prefixes if p in remaining_prefixes]
-                self._prefix_set = set(self._prefixes)
+            if removed_zero_prefixes:
+                self._prefixes = [p for p in self._prefixes if p in self._prefix_counts]
                 prefixes_changed = True
 
         start = len(self._entries)
@@ -225,8 +236,9 @@ class LogEntryModel(QAbstractListModel):
                 self.warning_count += 1
             else:
                 self.log_count += 1
-            if entry.source not in self._prefix_set:
-                self._prefix_set.add(entry.source)
+            prev_count = self._prefix_counts.get(entry.source, 0)
+            self._prefix_counts[entry.source] = prev_count + 1
+            if prev_count == 0:
                 self._prefixes.append(entry.source)
                 prefixes_changed = True
         self.endInsertRows()
@@ -238,7 +250,7 @@ class LogEntryModel(QAbstractListModel):
         self.beginResetModel()
         self._entries.clear()
         self._prefixes.clear()
-        self._prefix_set.clear()
+        self._prefix_counts.clear()
         self.error_count = 0
         self.warning_count = 0
         self.log_count = 0
@@ -324,6 +336,8 @@ class LogFilterProxyModel(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        if not self.has_active_filter():
+            return True
         model = self.sourceModel()
         if model is None:
             return True
@@ -344,11 +358,13 @@ class LogFilterProxyModel(QSortFilterProxyModel):
 
 
 class LogEntryDelegate(QStyledItemDelegate):
-    """绘制 Unity Console 风格的逐行日志（色条、级别胶囊、时间、前缀标签、自定义配色文本）。"""
+    """绘制 Unity Console 风格的固定单行日志（色条、级别胶囊、时间、前缀标签、单行省略正文）。"""
 
     _PAD_X = 8
-    _PAD_Y = 5
+    _PAD_Y = 4
     _GAP = 6
+    _BADGE_W = 38
+    _MAX_PAINT_CHARS = 512
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -358,6 +374,12 @@ class LogEntryDelegate(QStyledItemDelegate):
         self._mono_font.setPixelSize(12)
         self._badge_font = QFont("Consolas", 9, QFont.Weight.Bold)
         self._badge_font.setPixelSize(11)
+        self._mono_fm = QFontMetrics(self._mono_font)
+        self._badge_fm = QFontMetrics(self._badge_font)
+        self._time_w = self._mono_fm.horizontalAdvance("00:00:00") + 2
+        self._line_h = max(20, self._mono_fm.height() + 2)
+        self._row_height = self._line_h + self._PAD_Y * 2
+        self._prefix_cache: dict[str, tuple[int, str]] = {}
 
     def set_colors(self, colors: dict[str, str], row_tint: bool = True) -> None:
         updated = dict(LOG_COLORS)
@@ -367,33 +389,21 @@ class LogEntryDelegate(QStyledItemDelegate):
         self._colors = updated
         self._row_tint = bool(row_tint)
 
-    def _layout_metrics(self, option: QStyleOptionViewItem, entry: LogEntry):
-        badge_fm = QFontMetrics(self._badge_font)
-        mono_fm = QFontMetrics(self._mono_font)
-        badge_w = 38
-        time_w = mono_fm.horizontalAdvance("00:00:00") + 2
-        prefix_text = f"[{entry.source}]"
-        prefix_w = min(140, badge_fm.horizontalAdvance(prefix_text) + 12)
-        left_block = self._PAD_X + 3 + badge_w + self._GAP + time_w + self._GAP + prefix_w + self._GAP
-        avail_w = option.rect.width()
-        if avail_w <= 0 and isinstance(self.parent(), QWidget):
-            avail_w = self.parent().viewport().width() if hasattr(self.parent(), "viewport") else self.parent().width()
-        msg_w = max(120, avail_w - left_block - self._PAD_X)
-        msg_rect = mono_fm.boundingRect(
-            QRect(0, 0, msg_w, 10000),
-            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
-            entry.message or " ",
-        )
-        line_h = max(20, mono_fm.height() + 2)
-        total_h = max(line_h, msg_rect.height()) + self._PAD_Y * 2
-        return badge_w, time_w, prefix_w, prefix_text, msg_w, total_h
+    def _prefix_metrics(self, source: str) -> tuple[int, str]:
+        cached = self._prefix_cache.get(source)
+        if cached is not None:
+            return cached
+        prefix_text = f"[{source}]"
+        prefix_w = min(140, self._badge_fm.horizontalAdvance(prefix_text) + 12)
+        elided_prefix = self._badge_fm.elidedText(prefix_text, Qt.TextElideMode.ElideRight, max(16, prefix_w - 8))
+        result = (prefix_w, elided_prefix)
+        if len(self._prefix_cache) >= 512:
+            self._prefix_cache.clear()
+        self._prefix_cache[source] = result
+        return result
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
-        entry = index.data(LogEntryModel.ENTRY_ROLE)
-        if not isinstance(entry, LogEntry):
-            return super().sizeHint(option, index)
-        _, _, _, _, _, total_h = self._layout_metrics(option, entry)
-        return QSize(max(200, option.rect.width()), total_h)
+        return QSize(max(200, option.rect.width()), self._row_height)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         entry = index.data(LogEntryModel.ENTRY_ROLE)
@@ -425,9 +435,11 @@ class LogEntryDelegate(QStyledItemDelegate):
         painter.setPen(QPen(QColor("#1b2130"), 1))
         painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
 
-        badge_w, time_w, prefix_w, prefix_text, msg_w, _ = self._layout_metrics(option, entry)
+        badge_w = self._BADGE_W
+        time_w = self._time_w
+        prefix_w, elided_prefix = self._prefix_metrics(entry.source)
         x = rect.left() + self._PAD_X + 3
-        top_y = rect.top() + self._PAD_Y
+        top_y = rect.top() + max(0, (rect.height() - 18) // 2)
 
         # 级别胶囊徽标
         badge_rect = QRect(x, top_y, badge_w, 18)
@@ -456,26 +468,32 @@ class LogEntryDelegate(QStyledItemDelegate):
         painter.drawRoundedRect(prefix_rect, 3, 3)
         painter.setFont(self._badge_font)
         painter.setPen(QColor("#b4c2dc"))
-        elided_prefix = QFontMetrics(self._badge_font).elidedText(
-            prefix_text, Qt.TextElideMode.ElideRight, prefix_w - 8
-        )
         painter.drawText(prefix_rect, int(Qt.AlignmentFlag.AlignCenter), elided_prefix)
         x += prefix_w + self._GAP
 
-        # 日志正文
-        msg_rect = QRect(x, top_y, max(80, rect.right() - x - self._PAD_X), rect.height() - self._PAD_Y * 2)
+        # 日志正文（固定单行省略绘制；超长内容截断后再交由 DirectWrite 塑形，完整内容见下方详情区）
+        msg_avail_w = max(40, rect.right() - x - self._PAD_X)
+        msg_rect = QRect(x, rect.top() + self._PAD_Y, msg_avail_w, max(16, rect.height() - self._PAD_Y * 2))
+        raw_msg = entry.message
+        if len(raw_msg) > self._MAX_PAINT_CHARS:
+            raw_msg = raw_msg[: self._MAX_PAINT_CHARS] + "…"
+        if "\n" in raw_msg or "\r" in raw_msg or "\t" in raw_msg:
+            raw_msg = raw_msg.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        elided_msg = self._mono_fm.elidedText(raw_msg, Qt.TextElideMode.ElideRight, msg_avail_w)
         painter.setFont(self._mono_font)
         painter.setPen(level_color)
         painter.drawText(
             msg_rect,
-            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop),
-            entry.message,
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextSingleLine),
+            elided_msg,
         )
         painter.restore()
 
 
 class UnityLogListView(QListView):
     """支持逐行选择、多选、右键菜单复制、前缀/级别过滤的 Unity 风格日志列表。"""
+
+    _FLUSH_INTERVAL_MS = 33
 
     counts_changed = Signal(int, int)
     entries_changed = Signal()
@@ -488,9 +506,10 @@ class UnityLogListView(QListView):
         self.setObjectName("unityLogList")
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.setUniformItemSizes(False)
-        self.setResizeMode(QListView.ResizeMode.Adjust)
-        self.setWordWrap(True)
+        # 固定单行高度，避免 QListView 在追加或滚动时全量重算所有行的 sizeHint（O(N) -> O(1)）。
+        self.setUniformItemSizes(True)
+        self.setResizeMode(QListView.ResizeMode.Fixed)
+        self.setWordWrap(False)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -503,25 +522,41 @@ class UnityLogListView(QListView):
         self.delegate = LogEntryDelegate(self)
         self.setItemDelegate(self.delegate)
 
+        self._pending_entries: list[LogEntry] = []
+        self._last_flush_at: float = 0.0
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.timeout.connect(self.flush_pending)
+
         self.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.customContextMenuRequested.connect(self._show_context_menu)
 
     @property
     def error_count(self) -> int:
+        if self._pending_entries:
+            self.flush_pending()
         return self.entry_model.error_count
 
     @property
     def warning_count(self) -> int:
+        if self._pending_entries:
+            self.flush_pending()
         return self.entry_model.warning_count
 
     @property
     def log_count(self) -> int:
+        if self._pending_entries:
+            self.flush_pending()
         return self.entry_model.log_count
 
     def visible_count(self) -> int:
+        if self._pending_entries:
+            self.flush_pending()
         return self.proxy_model.rowCount()
 
     def total_count(self) -> int:
+        if self._pending_entries:
+            self.flush_pending()
         return self.entry_model.rowCount()
 
     def set_log_colors(self, colors: dict[str, str], row_tint: bool = True) -> None:
@@ -529,31 +564,54 @@ class UnityLogListView(QListView):
         self.viewport().update()
 
     def append_log(self, text: str, level: str | None = None, source: str = "") -> None:
-        scroll_bar = self.verticalScrollBar()
-        stick_to_bottom = scroll_bar.value() >= max(0, scroll_bar.maximum() - 8)
-
         now_str = datetime.now().strftime("%H:%M:%S")
         lines = str(text).splitlines() or [""]
-        new_entries: list[LogEntry] = []
         for line in lines:
             src, msg = _extract_source_and_message(line, source)
             detected = detect_log_level(msg, level)
-            new_entries.append(LogEntry(timestamp=now_str, level=detected, source=src, message=msg))
+            self._pending_entries.append(LogEntry(timestamp=now_str, level=detected, source=src, message=msg))
 
-        self.entry_model.append_entries(new_entries)
-        self.counts_changed.emit(self.error_count, self.warning_count)
+        # 极端风暴保护：待刷队列本身不超过最大条数，防止内存膨胀。
+        max_keep = self.entry_model.MAX_ENTRIES
+        if len(self._pending_entries) > max_keep * 2:
+            del self._pending_entries[:-max_keep]
+
+        if not self._flush_timer.isActive():
+            elapsed_ms = (time.monotonic() - self._last_flush_at) * 1000.0
+            delay_ms = 0 if elapsed_ms >= self._FLUSH_INTERVAL_MS else max(1, int(self._FLUSH_INTERVAL_MS - elapsed_ms))
+            self._flush_timer.start(delay_ms)
+
+    def flush_pending(self) -> None:
+        if self._flush_timer.isActive():
+            self._flush_timer.stop()
+        if not self._pending_entries:
+            return
+        batch = self._pending_entries
+        self._pending_entries = []
+        self._last_flush_at = time.monotonic()
+
+        scroll_bar = self.verticalScrollBar()
+        stick_to_bottom = scroll_bar.value() >= max(0, scroll_bar.maximum() - 8)
+
+        self.entry_model.append_entries(batch)
+        self.counts_changed.emit(self.entry_model.error_count, self.entry_model.warning_count)
         self.entries_changed.emit()
 
         if stick_to_bottom and self.proxy_model.rowCount() > 0:
             self.scrollToBottom()
 
     def clear_log(self) -> None:
+        if self._flush_timer.isActive():
+            self._flush_timer.stop()
+        self._pending_entries.clear()
         self.entry_model.clear()
         self.counts_changed.emit(0, 0)
         self.entries_changed.emit()
         self.selection_entry_changed.emit(None)
 
     def selected_entries(self) -> list[LogEntry]:
+        if self._pending_entries:
+            self.flush_pending()
         indexes = sorted(self.selectionModel().selectedRows(), key=lambda idx: idx.row())
         result: list[LogEntry] = []
         for proxy_idx in indexes:
@@ -570,6 +628,8 @@ class UnityLogListView(QListView):
         QApplication.clipboard().setText(text)
 
     def copy_all(self) -> None:
+        if self._pending_entries:
+            self.flush_pending()
         rows = self.proxy_model.rowCount()
         lines: list[str] = []
         for row in range(rows):
@@ -579,6 +639,8 @@ class UnityLogListView(QListView):
         QApplication.clipboard().setText("\n".join(lines))
 
     def toPlainText(self) -> str:
+        if self._pending_entries:
+            self.flush_pending()
         return "\n".join(entry.full_text() for entry in self.entry_model.entries())
 
     def _on_selection_changed(self, *_args) -> None:
@@ -636,7 +698,7 @@ class UnityLogListView(QListView):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.scheduleDelayedItemsLayout()
+        self.viewport().update()
 
 
 class LogCollapsedRail(QFrame):
@@ -649,6 +711,7 @@ class LogCollapsedRail(QFrame):
         self.setObjectName("logCollapsedRail")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFixedWidth(36)
+        self._last_counts: tuple[int, int] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 10, 2, 10)
@@ -673,6 +736,10 @@ class LogCollapsedRail(QFrame):
         layout.addStretch(1)
 
     def update_counts(self, errors: int, warnings: int) -> None:
+        counts = (errors, warnings)
+        if counts == self._last_counts:
+            return
+        self._last_counts = counts
         if errors > 0 or warnings > 0:
             self.expand_button.setToolTip(f"展开日志终端（错误 {errors} · 警告 {warnings}）")
             self.count_badge.setText(f"E:{errors}\nW:{warnings}")
@@ -699,6 +766,8 @@ class LogDrawerPanel(QFrame):
         self._row_tint = True
         self._prefix_buttons: dict[str, QPushButton] = {}
         self._last_prefix_signature: tuple | None = None
+        self._last_level_btn_styles: dict[str, tuple[bool, str]] = {}
+        self._last_badge_text: str = ""
         self.expand_button: QToolButton | None = None
 
         root = QVBoxLayout(self)
@@ -844,9 +913,12 @@ class LogDrawerPanel(QFrame):
         visible = self.view.visible_count()
         total = self.view.total_count()
         if visible != total:
-            self.badges.setText(f"显示 {visible}/{total} · 错误 {errors} · 警告 {warnings}")
+            text = f"显示 {visible}/{total} · 错误 {errors} · 警告 {warnings}"
         else:
-            self.badges.setText(f"错误 {errors} · 警告 {warnings}")
+            text = f"错误 {errors} · 警告 {warnings}"
+        if text != self._last_badge_text:
+            self._last_badge_text = text
+            self.badges.setText(text)
 
     def _refresh_level_buttons(self) -> None:
         counts = {
@@ -861,13 +933,19 @@ class LogDrawerPanel(QFrame):
         }
         for level, btn in buttons.items():
             label = _LEVEL_BADGES[level][0]
-            btn.setText(f"{label} {counts[level]}")
+            new_text = f"{label} {counts[level]}"
+            if btn.text() != new_text:
+                btn.setText(new_text)
             checked = level in self.view.proxy_model.enabled_levels
             if btn.isChecked() != checked:
                 btn.blockSignals(True)
                 btn.setChecked(checked)
                 btn.blockSignals(False)
             color_hex = self._log_colors.get(level, LOG_COLORS[level])
+            style_sig = (checked, color_hex)
+            if self._last_level_btn_styles.get(level) == style_sig:
+                continue
+            self._last_level_btn_styles[level] = style_sig
             color = QColor(color_hex)
             if checked:
                 bg = f"rgba({color.red()}, {color.green()}, {color.blue()}, 36)"
@@ -969,10 +1047,12 @@ class LogDrawerPanel(QFrame):
         self.detail_copy_btn.setEnabled(True)
 
     def set_level_filter(self, level: str, enabled: bool) -> None:
+        self.view.flush_pending()
         self.view.proxy_model.set_level_enabled(level, enabled)
         self._refresh_filter_ui()
 
     def set_only_prefix(self, prefix: str | None, clear_muted: bool = False) -> None:
+        self.view.flush_pending()
         if clear_muted:
             for existing in list(self.view.proxy_model.muted_prefixes):
                 self.view.proxy_model.set_prefix_muted(existing, False)
@@ -980,14 +1060,17 @@ class LogDrawerPanel(QFrame):
         self._refresh_filter_ui()
 
     def set_prefix_muted(self, prefix: str, muted: bool) -> None:
+        self.view.flush_pending()
         self.view.proxy_model.set_prefix_muted(prefix, muted)
         self._refresh_filter_ui()
 
     def set_search_text(self, text: str) -> None:
+        self.view.flush_pending()
         self.view.proxy_model.set_search_text(text)
         self._refresh_filter_ui()
 
     def reset_filters(self) -> None:
+        self.view.flush_pending()
         if self.search_input.text():
             self.search_input.blockSignals(True)
             self.search_input.clear()
