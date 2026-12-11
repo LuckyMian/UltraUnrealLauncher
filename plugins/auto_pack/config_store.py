@@ -28,6 +28,7 @@ CONFIG_FIELDS = frozenset(
         "vcs_profile_name",
         "min_free_disk_gb",
         "auto_continue_after_preview",
+        "project_pull_only",
         "enabled_steps",
         "slim_mode",
     }
@@ -54,6 +55,7 @@ def default_config_values() -> dict[str, Any]:
         "vcs_profile_name": "",
         "min_free_disk_gb": DEFAULT_MIN_FREE_DISK_GB,
         "auto_continue_after_preview": True,
+        "project_pull_only": False,
         "enabled_steps": serialize_enabled_steps(None),
         "slim_mode": DEFAULT_SLIM_MODE.value,
     }
@@ -83,6 +85,12 @@ def _clean_single_config(raw: Any, *, require_id: bool = True) -> dict[str, Any]
         if type(val) is not bool:
             raise ValueError("auto_continue_after_preview 必须为布尔值")
         item["auto_continue_after_preview"] = val
+
+    if "project_pull_only" in raw:
+        val = raw["project_pull_only"]
+        if type(val) is not bool:
+            raise ValueError("project_pull_only 必须为布尔值")
+        item["project_pull_only"] = val
 
     if "min_free_disk_gb" in raw:
         val = raw["min_free_disk_gb"]

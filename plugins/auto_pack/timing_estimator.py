@@ -249,10 +249,11 @@ def _heuristic_project_sync(
     preset: Mapping[str, Any],
     params: EstimateParams,
     *,
+    pull_only: bool = False,
     remote_size_bytes: int | None = None,
     remote_update_count: int | None = None,
 ) -> tuple[str, float, str]:
-    decision = decide_project_sync(state)
+    decision = decide_project_sync(state, pull_only=pull_only)
     action = decision.action
     if decision.status == NodeStatus.SKIPPED or action == "local_only":
         return "local_only", 0.0, "非 SVN 工程，跳过远端同步"
@@ -381,6 +382,7 @@ def estimate_pipeline_plan(
         state,
         preset_map,
         cfg_params,
+        pull_only=bool(getattr(config, "project_pull_only", False)),
         remote_size_bytes=remote_size_bytes,
         remote_update_count=remote_update_count,
     )

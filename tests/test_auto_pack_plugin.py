@@ -94,12 +94,24 @@ class AutoPackPluginTests(unittest.TestCase):
         self.assertIn("未检测到 OSS", page.service_notice.text())
         self.assertFalse(page.profile_combo.isEnabled())
 
-    def test_preview_table_header_is_interactive(self):
+    def test_preview_section_removed_and_top_status_card_clean(self):
         page = AutoPackPage(_Context(ROOT))
         self.addCleanup(page.shutdown)
-        header = page.preview_table.horizontalHeader()
-        self.assertEqual(header.sectionResizeMode(0), header.ResizeMode.Interactive)
-        self.assertFalse(header.stretchLastSection())
+        self.assertFalse(hasattr(page, "preview_table"))
+        self.assertFalse(hasattr(page, "preview_summary"))
+        self.assertFalse(hasattr(page, "details"))
+
+        self.assertIn("font-size: 18px", page.status_title_label.styleSheet())
+        page._step_updated(int(StepId.PREVIEW), NodeStatus.PAUSED.value, {"message": "需人工确认"})
+        self.assertIn("步骤 7. 打包预览与策略", page.status_title_label.text())
+        self.assertEqual(page.status_badge_label.text(), "已暂停")
+        self.assertNotIn("paused", page.status_badge_label.text().lower())
+        self.assertIn("需人工确认", page.status_label.toolTip())
+
+        # 详细过程日志不刷屏状态栏（统一由右侧日志 CMD 窗口展示）
+        page._log("很长的过程日志 [Cook] Package 123/999 ...", "info")
+        self.assertNotIn("[Cook]", page.status_label.toolTip())
+        self.assertIn("需人工确认", page.status_label.toolTip())
 
     def test_flowchart_ordered_list_twelve_steps_with_colored_status_dots(self):
         widget = FlowchartWidget()
@@ -861,6 +873,70 @@ class AutoPackPluginTests(unittest.TestCase):
             self.assertEqual(received_args[0], engine_root)
             self.assertFalse(any("调用服务 editor_manifest 失败" in msg for msg, _ in logs))
             self.assertTrue(any("BuildId 与当前引擎不一致" in msg for msg, _ in logs))
+
+    def test_project_pull_only_option_persists_and_pulls_despite_local_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "auto_pack.json"
+            page = AutoPackPage(_Context(ROOT), storage=storage)
+            self.addCleanup(page.shutdown)
+
+            self.assertFalse(page.project_pull_only_check.isChecked())
+            page.config_name_edit.setText("仅拉取配置")
+            page.project_pull_only_check.setChecked(True)
+            page.save_config()
+
+            reloaded = AutoPackPage(_Context(ROOT), storage=storage)
+            self.addCleanup(reloaded.shutdown)
+            self.assertTrue(reloaded.project_pull_only_check.isChecked())
+            self.assertTrue(reloaded._config().project_pull_only)
+
+            export_path = Path(tmp) / "exported.auto_pack.json"
+            export_config_file(export_path, reloaded._current_config_dict())
+            imported = import_config_file(export_path)
+            self.assertTrue(imported["project_pull_only"])
+
+            update_calls: list[str] = []
+            oss_service = {
+                "inspect_project_state": lambda preset: {
+                    "root_exists": True,
+                    "has_svn": True,
+                    "has_uproject": True,
+                    "project_root": tmp,
+                    "local_changes": [{"path": "Config/DefaultGame.ini", "status": "M"}],
+                    "remote_updates": [{"path": "Content/NewMap.umap"}],
+                },
+                "list_presets": lambda: [],
+            }
+            checker_service = {
+                "inspect_svn_repo": lambda root, include_remote=True: {
+                    "ok": True,
+                    "local_changes": [{"path": "Config/DefaultGame.ini", "status": "M"}],
+                    "remote_updates": [{"path": "Content/NewMap.umap"}],
+                    "conflicts": [],
+                },
+                "update_svn_repo": lambda root: (update_calls.append(root) or {"ok": True, "updated": True}),
+            }
+            ctx = _Context(ROOT, {"oss.publisher": oss_service, "vcs.checker": checker_service})
+            enabled = {step: False for step in StepId}
+            enabled[StepId.PROJECT_SYNC] = True
+            pipeline = PipelineContext(
+                config=PipelineConfig(
+                    preset_id="p1",
+                    pack_mode=PackMode.LOCAL,
+                    project_pull_only=True,
+                    enabled_steps=enabled,
+                ),
+                preset={"project_root": tmp},
+            )
+            results: list[dict] = []
+            task = _PipelineTask(ctx, pipeline, diagnostic=False, cancel_event=threading.Event())
+            task.completed.connect(results.append)
+            task.run()
+
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0]["ok"])
+            self.assertEqual(update_calls, [tmp])
+            self.assertEqual(pipeline.step_states[StepId.PROJECT_SYNC].status, NodeStatus.SUCCESS)
 
 
 if __name__ == "__main__":

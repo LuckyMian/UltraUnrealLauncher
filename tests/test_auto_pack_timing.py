@@ -13,6 +13,7 @@ from PySide6.QtCore import QEventLoop, QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from launcher.plugin_api import PluginContext
+from plugins.auto_pack.flowchart_widget import FlowchartWidget, STATUS_DOT_COLORS
 from plugins.auto_pack.models import NodeStatus, PackMode, PipelineConfig, StepId, StepState
 from plugins.auto_pack.orchestrator import AutoPackOrchestrator
 from plugins.auto_pack.page import AutoPackPage
@@ -352,6 +353,69 @@ class AutoPackTimingTests(unittest.TestCase):
             page = AutoPackPage(context, storage=Path(tmp) / "auto_pack.json")
             self.assertIs(page.progress, page.timing_widget.progress_bar)
             page.shutdown()
+
+    def test_speedrun_flowchart_countdown_green_red_delta_and_total_timer(self):
+        _ensure_app()
+        widget = FlowchartWidget()
+        self.addCleanup(widget.deleteLater)
+
+        plan = {
+            "planned_total_sec": 190.0,
+            "estimate_source": "history",
+            "steps": {
+                int(StepId.EDITOR_BUILD): {"enabled": True, "planned_sec": 20.0},
+                int(StepId.RUNTIME_BUILD): {"enabled": True, "planned_sec": 20.0},
+                int(StepId.COOK): {"enabled": True, "planned_sec": 76.0},
+                int(StepId.PACK): {"enabled": True, "planned_sec": 10.0},
+            },
+        }
+        widget.apply_timing_plan(plan)
+        self.assertEqual(widget._nodes[StepId.COOK].time_text(), "1:16")
+        self.assertEqual(widget.footer_planned_label.text(), "3:10")
+
+        # 预计时间内完成 -> 绿色 + 负差值（-多少秒）
+        widget.set_node_status(StepId.RUNTIME_BUILD, NodeStatus.SUCCESS, "完成", elapsed=9.0, planned=20.0)
+        runtime_node = widget._nodes[StepId.RUNTIME_BUILD]
+        self.assertFalse(runtime_node.is_overtime())
+        self.assertEqual(widget.dot_color(StepId.RUNTIME_BUILD), STATUS_DOT_COLORS[NodeStatus.SUCCESS])
+        self.assertIn("-11.0s", runtime_node.delta_text())
+        self.assertEqual(runtime_node.time_text(), "0:09.0")
+
+        # 超时完成 -> 红色 + 正超时秒数
+        widget.set_node_status(StepId.EDITOR_BUILD, NodeStatus.SUCCESS, "完成", elapsed=32.0, planned=20.0)
+        editor_node = widget._nodes[StepId.EDITOR_BUILD]
+        self.assertTrue(editor_node.is_overtime())
+        self.assertEqual(widget.dot_color(StepId.EDITOR_BUILD), STATUS_DOT_COLORS[NodeStatus.FAILED])
+        self.assertIn("+12.0s", editor_node.delta_text())
+        self.assertEqual(editor_node.time_text(), "0:32.0")
+
+        # 运行中倒计时
+        widget.set_node_status(StepId.COOK, NodeStatus.RUNNING, "烘焙中", elapsed=6.0, planned=76.0)
+        cook_node = widget._nodes[StepId.COOK]
+        self.assertFalse(cook_node.is_overtime())
+        self.assertIn("倒计", cook_node.delta_text())
+        self.assertIn("1:10", cook_node.delta_text())
+
+        # 运行中超时 -> 立即转红并标明超时秒数
+        widget.set_node_status(StepId.PACK, NodeStatus.RUNNING, "打包中", elapsed=15.5, planned=10.0)
+        pack_node = widget._nodes[StepId.PACK]
+        self.assertTrue(pack_node.is_overtime())
+        self.assertEqual(widget.dot_color(StepId.PACK), STATUS_DOT_COLORS[NodeStatus.FAILED])
+        self.assertIn("+5.5s", pack_node.delta_text())
+
+        # 底部总耗时大号时钟与预计总耗时
+        widget.update_total_timing(48.8, 190.0, current_step_remaining_sec=70.0, source_key="history")
+        self.assertEqual(widget._total_clock_text, "00:48.8")
+        self.assertEqual(widget.footer_planned_label.text(), "3:10")
+        self.assertIn("倒计 1:10", widget.footer_left_label.text())
+
+        # 已移除冗余顶栏（AUTO PACK · 速通计时）与进度条多余角标/手动导出 CSV 按钮
+        self.assertFalse(hasattr(widget, "header_title_label"))
+        tp_widget = TimingProgressWidget()
+        self.addCleanup(tp_widget.deleteLater)
+        self.assertFalse(hasattr(tp_widget, "export_csv_button"))
+        self.assertFalse(hasattr(tp_widget, "source_badge"))
+        self.assertFalse(hasattr(tp_widget, "current_step_label"))
 
 
 if __name__ == "__main__":

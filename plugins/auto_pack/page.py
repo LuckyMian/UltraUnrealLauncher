@@ -15,21 +15,16 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QRadioButton,
     QSizePolicy,
     QSpinBox,
-    QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -57,8 +52,18 @@ from .models import (
     serialize_enabled_steps,
 )
 from .orchestrator import AutoPackOrchestrator
-from .timing_estimator import PipelineTimingPlan, StepTimingPlan, compute_live_progress, format_duration
+from .timing_estimator import PipelineTimingPlan, StepTimingPlan, compute_live_progress
 from .timing_progress_widget import TimingProgressWidget
+
+# 状态展示映射：(中文标签, 前景文字色, 左侧强调边框色)
+_STATUS_ZH: dict[NodeStatus, tuple[str, str, str]] = {
+    NodeStatus.PENDING: ("等待执行", "#9aa7b8", "#3d444d"),
+    NodeStatus.RUNNING: ("执行中", "#58a6ff", "#4f9cff"),
+    NodeStatus.SUCCESS: ("已成功", "#56d364", "#3fb950"),
+    NodeStatus.PAUSED: ("已暂停", "#f2cc60", "#e4ae52"),
+    NodeStatus.FAILED: ("已失败", "#ff7b72", "#f85149"),
+    NodeStatus.SKIPPED: ("已跳过", "#8b949e", "#6e7681"),
+}
 
 
 class QuickInitAutoPackDialog(QDialog):
@@ -160,7 +165,7 @@ class AutoPackPage(QWidget):
         self._active_step_started_mono: float | None = None
         self._active_sub_progress: dict[str, Any] | None = None
         self._timing_timer = QTimer(self)
-        self._timing_timer.setInterval(1000)
+        self._timing_timer.setInterval(200)
         self._timing_timer.timeout.connect(self._on_timing_tick)
         self._build_ui()
         self._connect_signals()
@@ -240,9 +245,20 @@ class AutoPackPage(QWidget):
         precheck_row.addWidget(self.min_disk_hint, 1)
         form.addRow("前置检查（磁盘空间）", precheck_row)
 
+        aux_row = QHBoxLayout()
+        aux_row.setContentsMargins(0, 0, 0, 0)
+        aux_row.setSpacing(16)
         self.auto_continue_check = QCheckBox("打包预览后自动继续执行打包")
         self.auto_continue_check.setChecked(True)
-        form.addRow("辅助选项", self.auto_continue_check)
+        self.project_pull_only_check = QCheckBox("项目仓库仅拉取不提交")
+        self.project_pull_only_check.setChecked(False)
+        self.project_pull_only_check.setToolTip(
+            "勾选后，步骤 3 同步项目 SVN 仓库时即使本地有未提交改动也不暂停拦截，直接拉取远端更新（遇冲突仍会暂停人工解决）"
+        )
+        aux_row.addWidget(self.auto_continue_check)
+        aux_row.addWidget(self.project_pull_only_check)
+        aux_row.addStretch(1)
+        form.addRow("辅助选项", aux_row)
         root_layout.addWidget(config_box)
 
         self.service_notice = QLabel()
@@ -250,6 +266,53 @@ class AutoPackPage(QWidget):
         self.service_notice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.service_notice.setStyleSheet("color: #e4ae52;")
         root_layout.addWidget(self.service_notice)
+
+        # 顶部大字状态卡片（替代原底部小字详情区与刷屏状态栏，详细过程日志只输出在右侧日志窗口）
+        self.status_card = QFrame(self)
+        self.status_card.setObjectName("autoPackStatusCard")
+        status_card_layout = QVBoxLayout(self.status_card)
+        status_card_layout.setContentsMargins(14, 10, 14, 10)
+        status_card_layout.setSpacing(6)
+
+        status_top_row = QHBoxLayout()
+        status_top_row.setContentsMargins(0, 0, 0, 0)
+        status_top_row.setSpacing(10)
+
+        self.status_title_label = QLabel("就绪", self.status_card)
+        self.status_title_label.setStyleSheet("color: #f0f6fc; font-size: 18px; font-weight: 700; background: transparent;")
+        status_top_row.addWidget(self.status_title_label, 1)
+
+        self.status_badge_label = QLabel("就绪", self.status_card)
+        self.status_badge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_top_row.addWidget(self.status_badge_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.open_svn_button = QPushButton("打开 SVN 仓库检查窗口", self.status_card)
+        self.open_svn_button.setEnabled(False)
+        status_top_row.addWidget(self.open_svn_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        status_card_layout.addLayout(status_top_row)
+
+        self.status_label = QLabel("请选择配置后点击「一键开始打包」，详细日志请在右侧日志窗口查看", self.status_card)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setStyleSheet("color: #9aa7b8; font-size: 13px; background: transparent;")
+        status_card_layout.addWidget(self.status_label)
+        self._apply_status_card_theme("#9aa7b8", "#3d444d")
+        root_layout.addWidget(self.status_card)
+
+        action_row = QHBoxLayout()
+        self.start_button = QPushButton("一键开始打包")
+        self.continue_button = QPushButton("从当前步继续")
+        self.diagnostic_button = QPushButton("仅预检诊断")
+        self.cancel_button = QPushButton("取消任务")
+        self.continue_button.setEnabled(False)
+        self.cancel_button.setEnabled(False)
+        for button in (self.start_button, self.continue_button, self.diagnostic_button, self.cancel_button):
+            action_row.addWidget(button)
+        root_layout.addLayout(action_row)
+
+        self.timing_widget = TimingProgressWidget(self)
+        self.progress = self.timing_widget.progress_bar
+        root_layout.addWidget(self.timing_widget)
 
         flow_header = QHBoxLayout()
         flow_hint = QLabel("执行步骤（勾选执行，未勾选跳过；10 按 OSS 预设存储目标决定上传；11 按下方瘦身配置执行）")
@@ -261,7 +324,7 @@ class AutoPackPage(QWidget):
         root_layout.addLayout(flow_header)
 
         self.flowchart = FlowchartWidget()
-        root_layout.addWidget(self.flowchart)
+        root_layout.addWidget(self.flowchart, 1)
 
         # 下方任务 11 项目瘦身配置区（三选一）
         slim_box = QGroupBox("步骤 11 · 打包后项目瘦身配置（勾选步骤 11 时生效）")
@@ -294,53 +357,6 @@ class AutoPackPage(QWidget):
         self.set_slim_mode(DEFAULT_SLIM_MODE)
         root_layout.addWidget(slim_box)
 
-        action_row = QHBoxLayout()
-        self.start_button = QPushButton("一键开始打包")
-        self.continue_button = QPushButton("从当前步继续")
-        self.diagnostic_button = QPushButton("仅预检诊断")
-        self.cancel_button = QPushButton("取消任务")
-        self.continue_button.setEnabled(False)
-        self.cancel_button.setEnabled(False)
-        for button in (self.start_button, self.continue_button, self.diagnostic_button, self.cancel_button):
-            action_row.addWidget(button)
-        root_layout.addLayout(action_row)
-        self.timing_widget = TimingProgressWidget(self)
-        self.progress = self.timing_widget.progress_bar
-        root_layout.addWidget(self.timing_widget)
-        self.status_label = QLabel("就绪")
-        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.status_label.setMinimumWidth(0)
-        root_layout.addWidget(self.status_label)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        details_panel = QWidget()
-        details_layout = QVBoxLayout(details_panel)
-        self.details = QPlainTextEdit()
-        self.details.setReadOnly(True)
-        self.details.setPlaceholderText("点击步骤列表项查看步骤详情")
-        details_layout.addWidget(self.details)
-        self.open_svn_button = QPushButton("打开 SVN 仓库检查窗口")
-        self.open_svn_button.setEnabled(False)
-        details_layout.addWidget(self.open_svn_button)
-        splitter.addWidget(details_panel)
-
-        preview_box = QGroupBox("打包预览")
-        preview_layout = QVBoxLayout(preview_box)
-        self.preview_summary = QLabel("尚无预览结果")
-        self.preview_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.preview_summary.setWordWrap(True)
-        preview_layout.addWidget(self.preview_summary)
-        self.preview_table = QTableWidget(0, 5)
-        self.preview_table.setHorizontalHeaderLabels(["分包", "角色", "文件数", "大小", "状态"])
-        header = self.preview_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(False)
-        self.preview_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        preview_layout.addWidget(self.preview_table)
-        splitter.addWidget(preview_box)
-        splitter.setSizes([160, 220])
-        root_layout.addWidget(splitter, 1)
-
     def _connect_signals(self) -> None:
         self.config_combo.currentIndexChanged.connect(self._select_config)
         self.new_config_button.clicked.connect(self.new_config)
@@ -368,7 +384,6 @@ class AutoPackPage(QWidget):
         self.orchestrator.log_message.connect(self._log)
         self.orchestrator.completed.connect(self._completed)
         self.orchestrator.running_changed.connect(self._running_changed)
-        self.timing_widget.export_csv_requested.connect(self.export_timing_csv)
 
     def _service(self, name: str):
         try:
@@ -428,6 +443,7 @@ class AutoPackPage(QWidget):
         self._desired_vcs_profile_name = defaults["vcs_profile_name"]
         self.min_disk_spin.setValue(int(defaults["min_free_disk_gb"]))
         self.auto_continue_check.setChecked(bool(defaults["auto_continue_after_preview"]))
+        self.project_pull_only_check.setChecked(bool(defaults["project_pull_only"]))
         self.flowchart.set_enabled_steps(defaults["enabled_steps"])
         self.set_slim_mode(defaults["slim_mode"])
 
@@ -437,6 +453,7 @@ class AutoPackPage(QWidget):
         self.config_name_edit.setText(str(cfg.get("config_name") or ""))
         self.min_disk_spin.setValue(int(cfg.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
         self.auto_continue_check.setChecked(bool(cfg.get("auto_continue_after_preview", True)))
+        self.project_pull_only_check.setChecked(bool(cfg.get("project_pull_only", False)))
         self.flowchart.set_enabled_steps(cfg.get("enabled_steps"))
         self.set_slim_mode(cfg.get("slim_mode", DEFAULT_SLIM_MODE.value))
 
@@ -478,6 +495,7 @@ class AutoPackPage(QWidget):
             "vcs_profile_name": profile_name,
             "min_free_disk_gb": max(0, int(self.min_disk_spin.value())),
             "auto_continue_after_preview": self.auto_continue_check.isChecked(),
+            "project_pull_only": self.project_pull_only_check.isChecked(),
             "enabled_steps": serialize_enabled_steps(self.flowchart.enabled_steps()),
             "slim_mode": self.selected_slim_mode().value,
         }
@@ -826,6 +844,7 @@ class AutoPackPage(QWidget):
             vcs_profile_id=str(self.profile_combo.currentData() or ""),
             pack_mode=mode,
             auto_continue_after_preview=self.auto_continue_check.isChecked(),
+            project_pull_only=self.project_pull_only_check.isChecked(),
             min_free_disk_gb=min_free_disk_gb,
             enabled_steps=enabled_steps,
             slim_mode=self.selected_slim_mode(),
@@ -862,6 +881,30 @@ class AutoPackPage(QWidget):
             return reply == QMessageBox.StandardButton.Yes
         return True
 
+    def _apply_status_card_theme(self, text_color: str, accent_color: str) -> None:
+        self.status_card.setStyleSheet(
+            "QFrame#autoPackStatusCard { background: #161b22; border: 1px solid #30363d; "
+            f"border-left: 4px solid {accent_color}; border-radius: 6px; }}"
+        )
+        self.status_badge_label.setStyleSheet(
+            f"QLabel {{ color: {text_color}; background: rgba(255, 255, 255, 0.06); "
+            f"border: 1px solid {accent_color}; border-radius: 10px; "
+            "padding: 2px 10px; font-size: 13px; font-weight: 700; }}"
+        )
+
+    def _update_status_card(
+        self,
+        title: str,
+        badge_text: str,
+        text_color: str,
+        accent_color: str,
+        detail_text: str,
+    ) -> None:
+        self.status_title_label.setText(title)
+        self.status_badge_label.setText(badge_text)
+        self._apply_status_card_theme(text_color, accent_color)
+        self._set_status_text(detail_text)
+
     def _set_status_text(self, text: str) -> None:
         raw = str(text or "").replace("\r", " ").replace("\n", " ").strip()
         self.status_label.setToolTip(raw)
@@ -884,7 +927,7 @@ class AutoPackPage(QWidget):
             return
         self.flowchart.reset()
         self._reset_timing_ui()
-        self._set_status_text("正在启动自动打包…")
+        self._update_status_card("准备自动打包…", "启动中", "#58a6ff", "#4f9cff", "正在初始化任务并计算各步骤预计耗时…")
         self.continue_button.setEnabled(False)
         self.orchestrator.start(preset, config)
 
@@ -898,7 +941,7 @@ class AutoPackPage(QWidget):
             return
         self.flowchart.reset()
         self._reset_timing_ui()
-        self._set_status_text("正在继续执行自动打包…")
+        self._update_status_card("继续执行自动打包…", "启动中", "#58a6ff", "#4f9cff", "正在从断点续跑并同步各步骤状态…")
         if self.orchestrator.continue_current(config, preset=preset):
             self.continue_button.setEnabled(False)
 
@@ -917,42 +960,46 @@ class AutoPackPage(QWidget):
             return
         self.flowchart.reset()
         self._reset_timing_ui()
-        self._set_status_text("正在执行预检诊断…")
+        self._update_status_card("预检诊断中…", "诊断中", "#58a6ff", "#4f9cff", "正在执行环境与依赖预检（不会触发真实构建与发布）…")
         self.orchestrator.run_diagnostic(preset, config)
 
     @Slot()
     def cancel_pipeline(self) -> None:
         self.orchestrator.cancel()
-        self._set_status_text("正在取消任务…")
+        self._update_status_card("正在取消任务…", "取消中", "#f2cc60", "#e4ae52", "正在安全中止当前执行步骤，请稍候…")
 
     @Slot(int)
     def _select_step(self, step: int) -> None:
         self._selected_step = StepId(step)
-        enabled_text = "已勾选（执行）" if self.flowchart.is_step_enabled(self._selected_step) else "未勾选（跳过）"
+        enabled = self.flowchart.is_step_enabled(self._selected_step)
+        enabled_text = "已勾选（执行）" if enabled else "未勾选（跳过）"
         state = self.orchestrator.pipeline.step_states.get(self._selected_step) if self.orchestrator.pipeline else None
-        if state:
-            timing_lines: list[str] = []
-            if state.planned_seconds is not None:
-                timing_lines.append(f"计划耗时：{format_duration(state.planned_seconds, include_decimal=True)}")
-            if state.elapsed_seconds is not None:
-                timing_lines.append(f"实际耗时：{format_duration(state.elapsed_seconds, include_decimal=True)}")
-            if state.sub_mode:
-                timing_lines.append(f"执行模式：{state.sub_mode}")
-            timing_block = ("\n" + "  |  ".join(timing_lines)) if timing_lines else ""
-            self.details.setPlainText(
-                f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
-                f"勾选状态：{enabled_text}\n"
-                f"执行状态：{state.status.value}{timing_block}\n\n{state.message}\n\n参数：{state.parameters}\n结果：{state.result}"
-            )
+        cur_status = state.status if state is not None else self.flowchart.status(self._selected_step)
+        cur_msg = ((state.message if state is not None else "") or self.flowchart.message(self._selected_step)).strip()
+
+        if cur_status == NodeStatus.PENDING and not enabled:
+            badge_text, text_color, accent_color = _STATUS_ZH[NodeStatus.SKIPPED]
         else:
-            extra = ""
-            if self._selected_step == StepId.SLIM:
-                cur_mode = self.selected_slim_mode()
-                extra = f"\n瘦身选项：{SLIM_MODE_LABELS[cur_mode]}\n说明：{SLIM_MODE_DESCRIPTIONS[cur_mode]}"
-            self.details.setPlainText(
-                f"步骤 {self._selected_step.display_code}. {self._selected_step.label}\n"
-                f"勾选状态：{enabled_text}{extra}\n尚未执行"
-            )
+            badge_text, text_color, accent_color = _STATUS_ZH[cur_status]
+
+        if cur_msg:
+            summary_msg = cur_msg
+        elif self._selected_step == StepId.SLIM:
+            cur_mode = self.selected_slim_mode()
+            summary_msg = f"瘦身模式：{SLIM_MODE_LABELS[cur_mode]}"
+        elif cur_status == NodeStatus.PENDING:
+            summary_msg = "尚未执行"
+        else:
+            summary_msg = badge_text
+
+        title = f"步骤 {self._selected_step.display_code}. {self._selected_step.label}"
+        self._update_status_card(
+            title,
+            badge_text,
+            text_color,
+            accent_color,
+            f"勾选状态：{enabled_text}  |  {summary_msg}",
+        )
         self.open_svn_button.setEnabled(self._selected_step == StepId.PROJECT_SYNC and self._service("vcs.checker") is not None)
 
     @Slot()
@@ -969,6 +1016,7 @@ class AutoPackPage(QWidget):
         self._active_step_started_mono = None
         self._active_sub_progress = None
         self.timing_widget.reset()
+        self.flowchart.reset_timing()
 
     @Slot(dict)
     def _plan_updated(self, plan_dict: dict) -> None:
@@ -994,6 +1042,7 @@ class AutoPackPage(QWidget):
             cook_asset_count=plan_dict.get("cook_asset_count"),
         )
         self.timing_widget.apply_plan(plan_dict)
+        self.flowchart.apply_timing_plan(self._timing_plan)
         if self.orchestrator.running and not self._timing_timer.isActive():
             self._timing_timer.start()
         self._refresh_live_timing()
@@ -1029,29 +1078,34 @@ class AutoPackPage(QWidget):
             current_sub_progress=self._active_sub_progress,
         )
         self.timing_widget.apply_snapshot(snapshot)
+        cur_rem = (
+            snapshot.current_step_planned_sec - snapshot.current_step_elapsed_sec
+            if snapshot.current_step is not None and snapshot.current_step_planned_sec > 0.05
+            else None
+        )
+        self.flowchart.update_total_timing(
+            snapshot.actual_total_sec,
+            snapshot.effective_planned_total_sec,
+            is_overtime=snapshot.is_overtime,
+            overtime_sec=snapshot.overtime_sec,
+            current_step_remaining_sec=cur_rem,
+            source_key="calibrated" if snapshot.sub_progress_calibrated else snapshot.estimate_source,
+        )
         if self._active_step is not None:
             cur_state = self.orchestrator.pipeline.step_states.get(self._active_step)
             if cur_state is not None and cur_state.status == NodeStatus.RUNNING:
+                planned_sec = cur_state.planned_seconds
+                if (planned_sec is None or planned_sec <= 0.05) and self._timing_plan is not None:
+                    step_plan = self._timing_plan.step_plan(self._active_step)
+                    if step_plan is not None and step_plan.enabled:
+                        planned_sec = step_plan.planned_sec
                 self.flowchart.set_node_status(
                     self._active_step,
                     NodeStatus.RUNNING,
                     cur_state.message,
                     elapsed=cur_elapsed,
-                    planned=cur_state.planned_seconds,
+                    planned=planned_sec,
                 )
-
-    @Slot()
-    def export_timing_csv(self) -> None:
-        default_name = str(self.orchestrator.timing_store.path.with_suffix(".csv"))
-        filename, _ = QFileDialog.getSaveFileName(self, "导出自动打包耗时日志 (CSV)", default_name, "CSV (*.csv)")
-        if not filename:
-            return
-        try:
-            rows = self.orchestrator.timing_store.export_csv(filename)
-            self._set_status_text(f"已导出 {rows} 条阶段耗时记录到 {filename}")
-        except OSError as exc:
-            QMessageBox.warning(self, "导出耗时 CSV 失败", str(exc))
-            self._set_status_text(f"导出耗时 CSV 失败：{exc}")
 
     @Slot(int, str, dict)
     def _step_updated(self, step: int, status: str, details: dict) -> None:
@@ -1059,6 +1113,11 @@ class AutoPackPage(QWidget):
         node_status = NodeStatus(status)
         elapsed = details.get("elapsed_seconds")
         planned = details.get("planned_seconds")
+        planned_val = float(planned) if isinstance(planned, (int, float)) else None
+        if (planned_val is None or planned_val <= 0.05) and self._timing_plan is not None:
+            step_plan = self._timing_plan.step_plan(step_id)
+            if step_plan is not None and step_plan.enabled:
+                planned_val = step_plan.planned_sec
         if node_status == NodeStatus.RUNNING:
             self._active_step = step_id
             self._active_step_started_mono = details.get("started_at") or time.monotonic()
@@ -1073,11 +1132,10 @@ class AutoPackPage(QWidget):
             step_id,
             node_status,
             str(details.get("message") or ""),
-            elapsed=elapsed if isinstance(elapsed, (int, float)) else None,
-            planned=planned if isinstance(planned, (int, float)) else None,
+            elapsed=float(elapsed) if isinstance(elapsed, (int, float)) else None,
+            planned=planned_val,
         )
         self._refresh_live_timing()
-        self._set_status_text(str(details.get("message") or status))
         self._select_step(step)
 
     def _show_interrupt_dialog(self, result: dict[str, Any]) -> None:
@@ -1108,39 +1166,43 @@ class AutoPackPage(QWidget):
         self._active_step = None
         self._active_step_started_mono = None
         self._active_sub_progress = None
+        ok = bool(result.get("ok"))
         timing_info = result.get("timing") if isinstance(result.get("timing"), dict) else {}
         actual_total = float(timing_info.get("actual_total_sec") or 0.0)
         planned_total = float(timing_info.get("planned_total_sec") or (self._timing_plan.planned_total_sec if self._timing_plan else 0.0))
-        self.timing_widget.apply_completed(bool(result.get("ok")), actual_total, planned_total)
-        self._set_status_text(str(result.get("message") or "任务完成"))
-        self.continue_button.setEnabled(result.get("status") in {NodeStatus.PAUSED.value, NodeStatus.FAILED.value})
-        preview = result.get("preview") or {}
-        strategy = str(result.get("effective_strategy") or preview.get("effective_strategy") or "").upper()
-        version = str(result.get("version") or preview.get("version") or "")
-        self.preview_summary.setText(
-            f"目标版本：{version or '未知'}  |  策略：{strategy or '未知'}  |  新增：{preview.get('added_count', 0)}  修改：{preview.get('modified_count', 0)}  删除：{preview.get('deleted_count', 0)}"
+        self.timing_widget.apply_completed(ok, actual_total, planned_total)
+        self.flowchart.update_total_timing(
+            actual_total,
+            planned_total,
+            is_overtime=(planned_total > 0.5 and actual_total > planned_total),
+            overtime_sec=max(0.0, actual_total - planned_total),
+            finished_ok=ok,
         )
-        self._fill_preview(preview)
-        if not result.get("ok"):
-            self._show_interrupt_dialog(result)
+        status_val = str(result.get("status") or "")
+        self.continue_button.setEnabled(status_val in {NodeStatus.PAUSED.value, NodeStatus.FAILED.value})
 
-    def _fill_preview(self, preview: dict[str, Any]) -> None:
-        rows = list(preview.get("paks") or preview.get("packages") or [])
-        self.preview_table.setRowCount(len(rows))
-        for row_index, row in enumerate(rows):
-            values = [
-                row.get("id", ""),
-                row.get("role", ""),
-                row.get("file_count", ""),
-                row.get("total_bytes", ""),
-                "待重建" if row.get("rebuilt") else "复用",
-            ]
-            for column, value in enumerate(values):
-                self.preview_table.setItem(row_index, column, QTableWidgetItem(str(value)))
+        msg = str(result.get("message") or ("任务完成" if ok else "任务已中断"))
+        if ok:
+            badge_text, text_color, accent_color = _STATUS_ZH[NodeStatus.SUCCESS]
+            self._update_status_card("自动打包已完成", badge_text, text_color, accent_color, msg)
+        else:
+            interrupted_label = str(result.get("interrupted_step_label") or "").strip()
+            if not interrupted_label and result.get("interrupted_step") is not None:
+                try:
+                    sid = StepId(int(result["interrupted_step"]))
+                    interrupted_label = f"步骤 {sid.display_code}. {sid.label}"
+                except (ValueError, TypeError):
+                    interrupted_label = ""
+            node_st = NodeStatus.PAUSED if status_val == NodeStatus.PAUSED.value else NodeStatus.FAILED
+            badge_text, text_color, accent_color = _STATUS_ZH[node_st]
+            title = interrupted_label or f"自动打包{badge_text}"
+            self._update_status_card(title, badge_text, text_color, accent_color, msg)
+            self._show_interrupt_dialog(result)
 
     @Slot(str, str)
     def _log(self, message: str, level: str) -> None:
-        self._set_status_text(message)
+        # 详细过程日志已完整输出至主窗口右侧日志 CMD 窗口，此处不再写入状态栏刷屏。
+        return
 
     @Slot(bool)
     def _running_changed(self, running: bool) -> None:
@@ -1151,6 +1213,8 @@ class AutoPackPage(QWidget):
             else:
                 button.setEnabled(not running)
         self.select_all_steps_button.setEnabled(not running)
+        self.auto_continue_check.setEnabled(not running)
+        self.project_pull_only_check.setEnabled(not running)
         self.flowchart.set_editing_enabled(not running)
         for radio in self._slim_mode_buttons.values():
             radio.setEnabled(not running)

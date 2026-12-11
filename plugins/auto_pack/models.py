@@ -236,6 +236,7 @@ class PipelineConfig:
     vcs_profile_id: str = ""
     pack_mode: PackMode = PackMode.PUBLISH
     auto_continue_after_preview: bool = True
+    project_pull_only: bool = False
     min_free_disk_gb: int = DEFAULT_MIN_FREE_DISK_GB
     enabled_steps: dict[StepId, bool] = field(default_factory=default_enabled_steps)
     slim_mode: SlimMode = DEFAULT_SLIM_MODE

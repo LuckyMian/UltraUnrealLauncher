@@ -381,8 +381,12 @@ class _PipelineTask(QObject):
         # 步骤 3：项目同步 / 初始化
         project_synced = False
         if not self._skip_if_disabled(StepId.PROJECT_SYNC):
+            pull_only = bool(cfg.project_pull_only)
+            self.pipeline.step_states[StepId.PROJECT_SYNC].parameters = {
+                "project_pull_only": pull_only,
+            }
             self._set_step(StepId.PROJECT_SYNC, NodeStatus.RUNNING, "正在检查项目目录和 SVN 状态")
-            project_decision = decide_project_sync(state)
+            project_decision = decide_project_sync(state, pull_only=pull_only)
             checker = self._service("vcs.checker")
             restored_project = False
             if project_decision.action in {"slim_restore", "revert_and_update"}:
@@ -400,7 +404,7 @@ class _PipelineTask(QObject):
                     return
                 restored_project = True
                 state = self._call(oss, "inspect_project_state", preset) or state
-                project_decision = decide_project_sync(state)
+                project_decision = decide_project_sync(state, pull_only=pull_only)
             if project_decision.action in {"revert_and_update", "ready", "update", "cleanup_and_reinspect", "pause"} and checker is not None:
                 root = str(state.get("project_root") or preset.get("project_root") or "")
                 checked = self._call(checker, "inspect_svn_repo", root, include_remote=True) or state
@@ -422,11 +426,11 @@ class _PipelineTask(QObject):
                     restored_project = True
                     state = self._call(oss, "inspect_project_state", preset) or state
                     checked = self._call(checker, "inspect_svn_repo", root, include_remote=True) or state
-                project_decision = decide_project_sync({**state, **checked})
+                project_decision = decide_project_sync({**state, **checked}, pull_only=pull_only)
                 if project_decision.action == "cleanup_and_reinspect":
                     self._call(checker, "cleanup_svn_repo", root)
                     checked = self._call(checker, "inspect_svn_repo", root, include_remote=True) or checked
-                    project_decision = decide_project_sync({**state, **checked})
+                    project_decision = decide_project_sync({**state, **checked}, pull_only=pull_only)
                 if project_decision.action == "update":
                     updated = self._call(checker, "update_svn_repo", root)
                     if not updated or not updated.get("ok"):

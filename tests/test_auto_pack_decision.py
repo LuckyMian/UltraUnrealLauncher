@@ -62,6 +62,27 @@ class AutoPackDecisionTests(unittest.TestCase):
         self.assertEqual(paused.status, NodeStatus.PAUSED)
         self.assertEqual(decide_project_sync({"root_exists": True, "has_svn": True, "has_uproject": True}).action, "ready")
 
+        # 开启「项目仓库仅拉取不提交」时，有本地改动且有远端更新直接 update，无远端更新直接 ready，但冲突仍暂停
+        pull_update = decide_project_sync(
+            {"root_exists": True, "has_svn": True, "has_uproject": True, "local_changes": ["a.cpp"], "remote_updates": ["b.cpp"]},
+            pull_only=True,
+        )
+        self.assertTrue(pull_update.ok)
+        self.assertEqual(pull_update.action, "update")
+        pull_ready = decide_project_sync(
+            {"root_exists": True, "has_svn": True, "has_uproject": True, "local_changes": ["a.cpp"], "remote_updates": []},
+            pull_only=True,
+        )
+        self.assertTrue(pull_ready.ok)
+        self.assertEqual(pull_ready.action, "ready")
+        self.assertEqual(pull_ready.status, NodeStatus.SUCCESS)
+        pull_conflict = decide_project_sync(
+            {"root_exists": True, "has_svn": True, "has_uproject": True, "local_changes": ["a.cpp"], "conflicts": ["c.cpp"]},
+            pull_only=True,
+        )
+        self.assertFalse(pull_conflict.ok)
+        self.assertEqual(pull_conflict.status, NodeStatus.PAUSED)
+
     def test_editor_build_blueprint_and_forced_rebuild_branches(self):
         self.assertEqual(decide_editor_build({}).action, "skip")
         build = decide_editor_build({"editor_targets": ["GameEditor"], "receipt_exists": False, "modules_valid": False, "source_newer": True})

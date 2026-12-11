@@ -88,7 +88,7 @@ def decide_environment(
     return Decision(True, "continue", reason, NodeStatus.SUCCESS, {"engine": dict(engine), "association": association})
 
 
-def decide_project_sync(state: Mapping[str, Any]) -> Decision:
+def decide_project_sync(state: Mapping[str, Any], *, pull_only: bool = False) -> Decision:
     """判断项目是需要 checkout、还原后同步、SVN 更新还是直接通过。"""
     root_exists = _bool(state.get("root_exists"))
     has_svn = _bool(state.get("has_svn"))
@@ -109,6 +109,22 @@ def decide_project_sync(state: Mapping[str, Any]) -> Decision:
     if conflicts:
         return Decision(False, "pause", f"SVN 存在 {len(conflicts)} 个冲突文件，请处理后继续", NodeStatus.PAUSED, {"conflicts": conflicts})
     if local_changes:
+        if pull_only:
+            if state.get("remote_updates"):
+                return Decision(
+                    True,
+                    "update",
+                    f"已开启「项目仓库仅拉取不提交」，忽略 {len(local_changes)} 项本地改动并自动执行 svn update",
+                    NodeStatus.RUNNING,
+                    {"local_changes": local_changes, "pull_only": True},
+                )
+            return Decision(
+                True,
+                "ready",
+                f"已开启「项目仓库仅拉取不提交」，忽略 {len(local_changes)} 项本地改动且远端已是最新",
+                NodeStatus.SUCCESS,
+                {"local_changes": local_changes, "pull_only": True},
+            )
         return Decision(False, "pause", f"SVN 存在 {len(local_changes)} 个未提交改动，请处理后继续", NodeStatus.PAUSED, {"local_changes": local_changes})
     if state.get("remote_updates"):
         return Decision(True, "update", "本地工作副本干净，检测到远端更新，将自动 svn update", NodeStatus.RUNNING)
