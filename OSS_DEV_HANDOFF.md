@@ -1,14 +1,17 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（⚠ 占用中）**：
-> 本主机正在开发 **OSS 独立参考预设与「从参考预设新建」（预计 `v1.7`）**（[docs/DEV_PLAN_OSS_REFERENCE_PRESET.md](docs/DEV_PLAN_OSS_REFERENCE_PRESET.md)）。
-> - **当前阶段**：编码与测试中。
-> - **预计改动文件**：`plugins/oss_publisher/config_store.py`、`plugins/oss_publisher/service.py`、`plugins/oss_publisher/page.py`、`plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`、新增 `tests/test_oss_reference_preset.py`。
-> - 请其他工作区暂勿修改以上文件，完成后本说明会更新为“占用已释放”。
+> **致另一台开发主机 / 协作者（占用已释放）**：
+> 本主机已完成 **OSS 独立参考预设与「从参考预设新建」（`v1.7`）**，`oss_publisher` 已升级至 `v1.7` 并同步更新 `README.md`，新增 `tests/test_oss_reference_preset.py` 及相关回归测试（22/22）全部通过，当前跨主机占用已释放。
 
 ---
 
 ## 一、已完成功能与修复
+
+- **OSS 独立参考预设与「从参考预设新建」（`v1.7`）**（[docs/DEV_PLAN_OSS_REFERENCE_PRESET.md](docs/DEV_PLAN_OSS_REFERENCE_PRESET.md)）：
+  - `plugins/oss_publisher/config_store.py`：在 `oss_publisher.json` 顶层新增独立 `reference_preset` 字段（不混入 `presets`），出厂默认 `UE 工程根目录` 为 `F:\UnrealProject\*`，本地存储与云端存储默认均开启；新增 `extract_project_name_from_svn_url()` 与 `materialize_preset_from_reference()`，自动提取 SVN 末级目录名、替换 `*`、推导 `Release` 目录、预设名/工程名/Prefix，并在开启本地存储且目录为空时读取 `LOCAPACHPATH`；
+  - `plugins/oss_publisher/service.py`：`OssPublisherService` 新增 `get_reference_preset()`、`save_reference_preset()`、`preview_preset_from_reference()`、`create_preset_from_reference()`；
+  - `plugins/oss_publisher/page.py`：顶部预设栏新增「从参考预设新建…」与「参考预设设置…」，支持实时预览并直接保存选中新预设（方案 A），以及可视化编辑/从当前页面导入/恢复出厂默认；
+  - 新增 `tests/test_oss_reference_preset.py`，22 项 OSS 与插件版本测试全部通过。
 
 - **构建与烘焙日志迁移至 UUL 目录 & SVN 忽略脚本白名单目录清理修复（`v1.6`）**：
   - `plugins/oss_publisher/worker.py`：`EventWriter` 记录当前任务日志目录（`log_dir`），新增 `_resolve_operation_log_file()`，未显式传入 `params['log_file']` 时自动将 `build_editor.log`、`cook.log`、`stage.log` 落盘到当前 UUL 任务日志目录（`<UUL>/logs/oss_publisher/<task_id>/`，与 `worker.log` 同目录）；

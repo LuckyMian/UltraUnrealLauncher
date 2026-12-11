@@ -10,13 +10,23 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
-    QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .config_store import ConfigStore, LOCAL_PACK_DEFAULTS, PRESET_FIELDS, export_preset_file, import_preset_file
+from .config_store import (
+    ConfigStore,
+    DEFAULT_REFERENCE_PROJECT_ROOT,
+    LOCAL_PACK_DEFAULTS,
+    PRESET_FIELDS,
+    clean_reference_preset,
+    default_reference_preset,
+    export_preset_file,
+    import_preset_file,
+)
+from .service import OssPublisherService
 from .slimming.tab_widget import SlimmingTab
 
 
@@ -390,7 +400,10 @@ class OssPublisherPage(QWidget):
         self.presets.currentIndexChanged.connect(self._select_preset)
         preset_row.addWidget(self.presets, 1)
         self.preset_buttons = []
-        for text, callback in [('新建预设', self.new_preset), ('保存预设', self.save_preset),
+        for text, callback in [('新建预设', self.new_preset),
+                               ('从参考预设新建…', self.open_create_from_reference_dialog),
+                               ('参考预设设置…', self.open_reference_preset_dialog),
+                               ('保存预设', self.save_preset),
                                ('另存为预设…', self.export_preset), ('从文件读取预设…', self.import_preset),
                                ('删除预设', self.delete_preset)]:
             button = QPushButton(text)
@@ -1665,6 +1678,23 @@ class OssPublisherPage(QWidget):
             'preset_id': self._preset_id,
         }
 
+    def open_reference_preset_dialog(self):
+        if self.job.busy or self._closing:
+            return None
+        dialog = ReferencePresetDialog(self, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.notice.setText('参考预设已更新并保存。')
+        return dialog
+
+    def open_create_from_reference_dialog(self):
+        if self.job.busy or self._closing:
+            return None
+        dialog = CreateFromReferencePresetDialog(self, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.created_result:
+            preset_name = dialog.created_result.get('preset', {}).get('preset_name', '')
+            self.notice.setText(f'已从参考预设创建并保存：{preset_name}')
+        return dialog
+
     def new_preset(self):
         self.presets.setCurrentIndex(0)
         self.storage_provider.setCurrentIndex(self.storage_provider.findData('dogecloud'))
@@ -1818,3 +1848,364 @@ class OssPublisherPage(QWidget):
     def closeEvent(self, event):
         self.shutdown()
         super().closeEvent(event)
+
+
+class ReferencePresetDialog(QDialog):
+    """独立编辑「默认参考预设」模板，支持 * 通配符与存储开关。"""
+
+    def __init__(self, publisher_page: OssPublisherPage, parent=None):
+        super().__init__(parent or publisher_page)
+        self.publisher_page = publisher_page
+        self.service = OssPublisherService(lambda: publisher_page, storage=publisher_page.config.storage)
+        self.setWindowTitle('参考预设设置（默认模板）')
+        self.resize(720, 680)
+        self.fields: dict[str, QLineEdit] = {}
+
+        outer = QVBoxLayout(self)
+        tip = QLabel(
+            '参考预设不会混入普通预设列表。路径与命名支持使用 * 作为 SVN 末级目录占位符：\n'
+            f'例如 UE 工程根目录填 {DEFAULT_REFERENCE_PROJECT_ROOT}，新建时输入 .../svn/TEST 会自动生成 F:\\UnrealProject\\TEST。'
+        )
+        tip.setWordWrap(True)
+        outer.addWidget(tip)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll, 1)
+        body = QWidget()
+        scroll.setWidget(body)
+        layout = QVBoxLayout(body)
+
+        path_box = QGroupBox('路径与发布模板')
+        path_form = QFormLayout(path_box)
+        self.fields['project_root'] = QLineEdit()
+        self.fields['project_root'].setPlaceholderText(DEFAULT_REFERENCE_PROJECT_ROOT)
+        root_row = QHBoxLayout()
+        root_row.addWidget(self.fields['project_root'], 1)
+        browse_root_btn = QPushButton('选择基准目录…')
+        browse_root_btn.clicked.connect(self._browse_project_base_dir)
+        root_row.addWidget(browse_root_btn)
+        path_form.addRow('UE 工程根目录模板', root_row)
+
+        for key, label, placeholder in [
+            ('release_dir', 'Release 目录模板', '留空则自动推导为 <UE 工程根目录>\\Release'),
+            ('preset_name', '预设名称模板', '留空则自动使用 SVN 提取名，支持 *'),
+            ('project_name', '工程名模板', '留空则自动使用 SVN 提取名，支持 *'),
+            ('prefix', '工程 Prefix 模板', '留空则自动使用工程名，支持 *'),
+            ('build_dir', '打包输出目录，可留空', '支持 *'),
+            ('cooked_dir', 'Cooked 目录，可留空', '支持 *'),
+            ('engine_dir', 'UE 引擎目录，可留空', '留空时按工程自动匹配'),
+            ('unrealpak_path', 'UnrealPak.exe，可选覆盖', ''),
+        ]:
+            edit = QLineEdit()
+            edit.setPlaceholderText(placeholder)
+            self.fields[key] = edit
+            path_form.addRow(label, edit)
+
+        self.channel = QComboBox()
+        self.channel.setEditable(True)
+        self.channel.addItems(['stable', 'beta', 'canary'])
+        self.concurrency = QSpinBox()
+        self.concurrency.setRange(1, 64)
+        ch_row = QHBoxLayout()
+        ch_row.addWidget(self.channel, 1)
+        ch_row.addWidget(QLabel('并发数'))
+        ch_row.addWidget(self.concurrency)
+        path_form.addRow('渠道', ch_row)
+
+        self.fields['latest_cache_control'] = QLineEdit()
+        path_form.addRow('入口缓存策略', self.fields['latest_cache_control'])
+        layout.addWidget(path_box)
+
+        storage_box = QGroupBox('存储与凭证默认开关（新建预设将严格继承此处开关）')
+        storage_form = QGridLayout(storage_box)
+        self.local_mode = QCheckBox('本地存储（FSStore）')
+        self.cloud_mode = QCheckBox('云端存储（多吉云 / 阿里云 OSS）')
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(self.local_mode)
+        mode_row.addWidget(self.cloud_mode)
+        mode_row.addStretch(1)
+        storage_form.addLayout(mode_row, 0, 0, 1, 4)
+
+        self.storage_provider = QComboBox()
+        self.storage_provider.addItem('多吉云 (DogeCloud)', 'dogecloud')
+        self.storage_provider.addItem('阿里云 OSS', 'aliyun_oss')
+        storage_form.addWidget(QLabel('存储服务商'), 1, 0)
+        storage_form.addWidget(self.storage_provider, 1, 1, 1, 3)
+
+        for index, (key, label) in enumerate([
+            ('local_store_dir', '本地存储目录'),
+            ('bucket', 'Bucket'),
+            ('endpoint', 'OSS Endpoint'),
+            ('region', 'Region'),
+            ('cdn_base_url', 'CDN 下载地址'),
+        ]):
+            row, col = 2 + index // 2, (index % 2) * 2
+            edit = QLineEdit()
+            if key == 'local_store_dir':
+                edit.setPlaceholderText('留空时自动读取环境变量 LOCAPACHPATH')
+            self.fields[key] = edit
+            storage_form.addWidget(QLabel(label), row, col)
+            storage_form.addWidget(edit, row, col + 1)
+        storage_form.setColumnStretch(1, 1)
+        storage_form.setColumnStretch(3, 1)
+        layout.addWidget(storage_box)
+
+        pack_box = QGroupBox('本地打包参数默认模板')
+        pack_form = QFormLayout(pack_box)
+        self.pack_mode = QComboBox()
+        self.pack_mode.addItem('IoStore', 'io')
+        self.pack_mode.addItem('经典 Pak', 'pak')
+        self.pack_strategy = QComboBox()
+        self.pack_strategy.addItem('PATCH（增量补丁 · +0.01）', 'patch')
+        self.pack_strategy.addItem('COMPACT（瘦身合包 · +0.1）', 'compact')
+        self.pack_strategy.addItem('FULL（全量重排 · +1.0）', 'full')
+        self.split_pak_size_mb = QSpinBox()
+        self.split_pak_size_mb.setRange(0, 4095)
+        self.fields['io_compression_format'] = QLineEdit()
+        self.cook_config = QComboBox()
+        self.cook_config.addItems(['Shipping', 'Development'])
+        self.shader_sm6 = QCheckBox('SM6')
+        self.shader_sm5 = QCheckBox('SM5')
+        self.shader_project = QCheckBox('沿用工程设置')
+        self.shader_project.toggled.connect(self._toggle_project_shader)
+        self.shader_sm6.toggled.connect(lambda checked: self._ensure_shader(self.shader_sm6, checked))
+        self.shader_sm5.toggled.connect(lambda checked: self._ensure_shader(self.shader_sm5, checked))
+        shader_row = QHBoxLayout()
+        shader_row.addWidget(self.shader_sm6)
+        shader_row.addWidget(self.shader_sm5)
+        shader_row.addWidget(self.shader_project)
+        shader_row.addStretch(1)
+
+        self.fields['msvc_version'] = QLineEdit()
+        self.fields['msvc_version'].setPlaceholderText('留空表示自动推荐')
+        self.bloat_warn_patch_count = QSpinBox()
+        self.bloat_warn_patch_count.setRange(0, 1000000)
+        self.bloat_warn_ratio_pct = QSpinBox()
+        self.bloat_warn_ratio_pct.setRange(0, 100)
+        self.clean_cooked_before_full_cook = QCheckBox('全量 Cook 前自动清空旧 Cooked 目录')
+        self.prune_orphan_cooked_after_stage = QCheckBox('Stage 后自动清理孤立 Cooked 残留')
+        pack_form.addRow('打包格式', self.pack_mode)
+        pack_form.addRow('打包模式', self.pack_strategy)
+        pack_form.addRow('分包上限 MB', self.split_pak_size_mb)
+        pack_form.addRow('IoStore 压缩格式', self.fields['io_compression_format'])
+        pack_form.addRow('Cook 配置档', self.cook_config)
+        pack_form.addRow('着色器格式', shader_row)
+        pack_form.addRow('MSVC 工具链', self.fields['msvc_version'])
+        pack_form.addRow('补丁包提醒阈值', self.bloat_warn_patch_count)
+        pack_form.addRow('膨胀率提醒阈值 %', self.bloat_warn_ratio_pct)
+        pack_form.addRow('', self.clean_cooked_before_full_cook)
+        pack_form.addRow('', self.prune_orphan_cooked_after_stage)
+        layout.addWidget(pack_box)
+
+        btn_row = QHBoxLayout()
+        import_current_btn = QPushButton('从当前页面导入')
+        import_current_btn.clicked.connect(self._import_from_current_page)
+        reset_default_btn = QPushButton('恢复出厂默认')
+        reset_default_btn.clicked.connect(self._reset_to_factory)
+        btn_row.addWidget(import_current_btn)
+        btn_row.addWidget(reset_default_btn)
+        btn_row.addStretch(1)
+        save_btn = QPushButton('保存参考预设')
+        save_btn.clicked.connect(self._save_and_accept)
+        cancel_btn = QPushButton('取消')
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(save_btn)
+        btn_row.addWidget(cancel_btn)
+        outer.addLayout(btn_row)
+
+        self.local_mode.toggled.connect(self._sync_storage_widgets)
+        self.cloud_mode.toggled.connect(self._sync_storage_widgets)
+        self.storage_provider.currentIndexChanged.connect(self._sync_storage_widgets)
+        self._load_values(self.service.get_reference_preset())
+
+    def _browse_project_base_dir(self):
+        chosen = QFileDialog.getExistingDirectory(self, '选择工程基准目录', '')
+        if chosen:
+            self.fields['project_root'].setText(str(Path(chosen) / '*'))
+
+    def _toggle_project_shader(self, checked):
+        self.shader_sm6.setEnabled(not checked)
+        self.shader_sm5.setEnabled(not checked)
+
+    def _ensure_shader(self, checkbox, checked):
+        if not checked and not self.shader_sm6.isChecked() and not self.shader_sm5.isChecked():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(True)
+            checkbox.blockSignals(False)
+
+    def _sync_storage_widgets(self, *_):
+        local = self.local_mode.isChecked()
+        cloud = self.cloud_mode.isChecked()
+        provider = self.storage_provider.currentData() or 'dogecloud'
+        dogecloud = provider == 'dogecloud'
+        self.storage_provider.setEnabled(cloud)
+        self.fields['local_store_dir'].setEnabled(local)
+        self.fields['bucket'].setEnabled(cloud)
+        self.fields['cdn_base_url'].setEnabled(cloud)
+        for key in ('endpoint', 'region'):
+            self.fields[key].setEnabled(cloud and not dogecloud)
+
+    def _load_values(self, data: dict):
+        merged = clean_reference_preset(data)
+        for key, edit in self.fields.items():
+            edit.setText(str(merged.get(key, '')))
+        self.channel.setCurrentText(str(merged.get('channel') or 'stable'))
+        self.concurrency.setValue(int(merged.get('concurrency', 4)))
+        self.local_mode.setChecked(bool(merged.get('enable_local_store', True)))
+        self.cloud_mode.setChecked(bool(merged.get('enable_cloud_store', True)))
+        self.storage_provider.setCurrentIndex(max(0, self.storage_provider.findData(merged.get('storage_provider') or 'dogecloud')))
+        self.pack_mode.setCurrentIndex(max(0, self.pack_mode.findData(merged.get('pack_mode') or 'io')))
+        self.pack_strategy.setCurrentIndex(max(0, self.pack_strategy.findData(merged.get('pack_strategy') or 'patch')))
+        self.split_pak_size_mb.setValue(int(merged.get('split_pak_size_mb', 256)))
+        self.cook_config.setCurrentText(str(merged.get('cook_config') or 'Shipping'))
+        formats = {str(x).strip().upper() for x in (merged.get('shader_formats') or ['SM6'])}
+        self.shader_project.setChecked(formats == {'PROJECT'})
+        if not formats.intersection({'SM6', 'SM5'}):
+            formats = {'SM6'}
+        self.shader_sm6.blockSignals(True)
+        self.shader_sm5.blockSignals(True)
+        self.shader_sm6.setChecked('SM6' in formats)
+        self.shader_sm5.setChecked('SM5' in formats)
+        self.shader_sm6.blockSignals(False)
+        self.shader_sm5.blockSignals(False)
+        self.bloat_warn_patch_count.setValue(int(merged.get('bloat_warn_patch_count', 10)))
+        self.bloat_warn_ratio_pct.setValue(int(merged.get('bloat_warn_ratio_pct', 20)))
+        self.clean_cooked_before_full_cook.setChecked(bool(merged.get('clean_cooked_before_full_cook', True)))
+        self.prune_orphan_cooked_after_stage.setChecked(bool(merged.get('prune_orphan_cooked_after_stage', True)))
+        self._sync_storage_widgets()
+
+    def _collect_values(self) -> dict:
+        if self.shader_project.isChecked():
+            shader_formats = ['PROJECT']
+        else:
+            shader_formats = [fmt for fmt, box in (('SM6', self.shader_sm6), ('SM5', self.shader_sm5)) if box.isChecked()] or ['SM6']
+        payload = {key: edit.text().strip() for key, edit in self.fields.items()}
+        payload.update(
+            channel=self.channel.currentText().strip() or 'stable',
+            concurrency=self.concurrency.value(),
+            enable_local_store=self.local_mode.isChecked(),
+            enable_cloud_store=self.cloud_mode.isChecked(),
+            storage_provider=self.storage_provider.currentData() or 'dogecloud',
+            pack_mode=self.pack_mode.currentData() or 'io',
+            pack_strategy=self.pack_strategy.currentData() or 'patch',
+            split_pak_size_mb=self.split_pak_size_mb.value(),
+            cook_config=self.cook_config.currentText(),
+            shader_formats=shader_formats,
+            bloat_warn_patch_count=self.bloat_warn_patch_count.value(),
+            bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
+            clean_cooked_before_full_cook=self.clean_cooked_before_full_cook.isChecked(),
+            prune_orphan_cooked_after_stage=self.prune_orphan_cooked_after_stage.isChecked(),
+        )
+        return clean_reference_preset(payload)
+
+    def _import_from_current_page(self):
+        current = self.publisher_page._current_preset()
+        current.pop('id', None)
+        current.pop('svn_url', None)
+        self._load_values(current)
+
+    def _reset_to_factory(self):
+        self._load_values(default_reference_preset())
+
+    def _save_and_accept(self):
+        try:
+            saved = self.service.save_reference_preset(self._collect_values())
+            self.publisher_page.config.reference_preset = saved
+            self.accept()
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, '保存参考预设失败', str(exc))
+
+
+class CreateFromReferencePresetDialog(QDialog):
+    """输入 SVN 仓库地址，按参考预设自动推导并直接保存新预设。"""
+
+    def __init__(self, publisher_page: OssPublisherPage, parent=None):
+        super().__init__(parent or publisher_page)
+        self.publisher_page = publisher_page
+        self.service = OssPublisherService(lambda: publisher_page, storage=publisher_page.config.storage)
+        self.created_result = None
+        self.setWindowTitle('从参考预设新建')
+        self.setMinimumWidth(580)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.svn_url_edit = QLineEdit()
+        self.svn_url_edit.setPlaceholderText('例如：https://desktop-s1pa6na:8443/svn/TEST')
+        form.addRow('SVN 仓库地址 *', self.svn_url_edit)
+
+        self.preset_name_edit = QLineEdit()
+        self.preset_name_edit.setPlaceholderText('留空则按参考预设 / SVN 提取名自动填写')
+        form.addRow('预设名称（可选）', self.preset_name_edit)
+        layout.addLayout(form)
+
+        preview_box = QGroupBox('将自动生成的预设预览')
+        preview_layout = QVBoxLayout(preview_box)
+        self.preview_label = QLabel()
+        self.preview_label.setWordWrap(True)
+        preview_layout.addWidget(self.preview_label)
+        layout.addWidget(preview_box)
+
+        btn_row = QHBoxLayout()
+        edit_ref_btn = QPushButton('编辑参考预设…')
+        edit_ref_btn.clicked.connect(self._open_reference_settings)
+        btn_row.addWidget(edit_ref_btn)
+        btn_row.addStretch(1)
+        self.create_btn = QPushButton('创建并保存预设')
+        self.create_btn.clicked.connect(self._create_and_accept)
+        cancel_btn = QPushButton('取消')
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.create_btn)
+        btn_row.addWidget(cancel_btn)
+        layout.addLayout(btn_row)
+
+        self.svn_url_edit.textChanged.connect(self._refresh_preview)
+        self.preset_name_edit.textChanged.connect(self._refresh_preview)
+        self._refresh_preview()
+
+    def _open_reference_settings(self):
+        dlg = ReferencePresetDialog(self.publisher_page, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._refresh_preview()
+
+    def _refresh_preview(self):
+        svn_url = self.svn_url_edit.text().strip()
+        if not svn_url:
+            ref = self.service.get_reference_preset()
+            local_flag = '开启' if ref.get('enable_local_store') else '关闭'
+            cloud_flag = '开启' if ref.get('enable_cloud_store') else '关闭'
+            self.preview_label.setText(
+                '请输入 SVN 仓库地址以预览自动推导结果。\n'
+                f"当前参考预设：工程根目录 {ref.get('project_root')} · 本地存储 {local_flag} · 云端存储 {cloud_flag}"
+            )
+            return
+        try:
+            preview = self.service.preview_preset_from_reference(
+                svn_url,
+                preset_name=self.preset_name_edit.text().strip(),
+            )
+            p = preview['preset']
+            local_flag = '开启' if p.get('enable_local_store') else '关闭'
+            cloud_flag = '开启' if p.get('enable_cloud_store') else '关闭'
+            local_dir = p.get('local_store_dir') or '（未设置，需补充或配置 LOCAPACHPATH）'
+            self.preview_label.setText(
+                f"• 提取目录名：{preview['extracted_name']}\n"
+                f"• UE 工程根目录：{p.get('project_root')}\n"
+                f"• Release 目录：{p.get('release_dir')}\n"
+                f"• 预设名称 / 工程名 / Prefix：{p.get('preset_name')} / {p.get('project_name')} / {p.get('prefix')}\n"
+                f"• 存储与凭证：本地存储 {local_flag}（{local_dir}） | 云端存储 {cloud_flag}（{p.get('storage_provider')}）\n"
+                f"• 打包参数：{p.get('pack_mode')} · {p.get('pack_strategy')} · {p.get('split_pak_size_mb')} MB · {p.get('cook_config')} · {'/'.join(p.get('shader_formats') or [])}"
+            )
+        except ValueError as exc:
+            self.preview_label.setText(f'⚠ {exc}')
+
+    def _create_and_accept(self):
+        try:
+            self.created_result = self.service.create_preset_from_reference(
+                self.svn_url_edit.text().strip(),
+                preset_name=self.preset_name_edit.text().strip(),
+            )
+            self.accept()
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, '创建预设失败', str(exc))
+            self.svn_url_edit.setFocus()

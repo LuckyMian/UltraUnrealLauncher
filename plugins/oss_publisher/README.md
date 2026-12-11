@@ -1,14 +1,20 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.6`
-- **最近更新**：`2026-12-08`
+- **当前版本**：`1.7`
+- **最近更新**：`2026-12-12`
 
 ## 功能简介
 
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.7（2026-12-12）
+- **新增独立参考预设（默认模板）与「从参考预设新建…」**：
+  - `config_store.py`：在 `oss_publisher.json` 顶层新增独立 `reference_preset` 字段（不混入普通预设列表），出厂默认 `UE 工程根目录` 为 `F:\UnrealProject\*`，**本地存储**与**云端存储**默认均开启；新增 `extract_project_name_from_svn_url()` 与 `materialize_preset_from_reference()`，自动提取 SVN 末级目录名并替换 `*` 占位符，自动推导 `Release` 目录、预设名称、工程名、Prefix，并在本地存储开启且未填目录时自动读取环境变量 `LOCAPACHPATH`。
+  - `service.py`：`OssPublisherService` 新增 `get_reference_preset()`、`save_reference_preset()`、`preview_preset_from_reference()`、`create_preset_from_reference()`。
+  - `page.py`：顶部预设栏新增「从参考预设新建…」与「参考预设设置…」，支持实时预览推导结果并直接保存选中新预设（方案 A），以及可视化编辑/从当前页面导入/恢复出厂默认参考预设。
 
 ### v1.6（2026-12-08）
 - **构建与烘焙日志迁移至 UUL 日志目录，不再污染 UE 工程仓库**：

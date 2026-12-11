@@ -10,7 +10,13 @@ from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
 
-from .config_store import ConfigStore, LOCAL_PACK_DEFAULTS
+from .config_store import (
+    ConfigStore,
+    LOCAL_PACK_DEFAULTS,
+    clean_reference_preset,
+    extract_project_name_from_svn_url,
+    materialize_preset_from_reference,
+)
 from .packer.config import IO_RESPONSE_VERSION, MANIFEST_SCHEMA
 from .packer.cooker import _resolve_staging_dirs, inspect_cooked_dir, normalize_shader_formats
 from .packer.manifest import PakManifest
@@ -340,6 +346,79 @@ class OssPublisherService:
 
     def get_default_local_store_dir(self) -> str:
         return resolve_local_patch_path()
+
+    def get_reference_preset(self) -> dict[str, Any]:
+        store = self._store()
+        return clean_reference_preset(store.reference_preset)
+
+    def save_reference_preset(self, reference_preset: dict[str, Any]) -> dict[str, Any]:
+        store = self._store()
+        cleaned = clean_reference_preset(reference_preset)
+        store.reference_preset = cleaned
+        store.save()
+        return dict(cleaned)
+
+    def preview_preset_from_reference(
+        self,
+        svn_url: str,
+        *,
+        reference_preset: dict[str, Any] | None = None,
+        preset_name: str = '',
+    ) -> dict[str, Any]:
+        store = self._store()
+        ref = clean_reference_preset(reference_preset if reference_preset is not None else store.reference_preset)
+        env_local_dir = resolve_local_patch_path()
+        extracted_name = extract_project_name_from_svn_url(svn_url)
+        existing_names = {str(item.get('preset_name') or '').strip() for item in store.presets}
+        preset = materialize_preset_from_reference(
+            ref,
+            svn_url,
+            existing_names=existing_names,
+            default_local_store_dir=env_local_dir,
+            preset_name_override=preset_name,
+        )
+        return {
+            'extracted_name': extracted_name,
+            'preset': preset,
+            'env_var': LOCAL_PATCH_ENV_VAR,
+            'env_value': env_local_dir,
+        }
+
+    def create_preset_from_reference(
+        self,
+        svn_url: str,
+        *,
+        preset_name: str = '',
+        reference_preset: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        store = self._store()
+        ref = clean_reference_preset(reference_preset if reference_preset is not None else store.reference_preset)
+        env_local_dir = resolve_local_patch_path()
+        extracted_name = extract_project_name_from_svn_url(svn_url)
+        existing_names = {str(item.get('preset_name') or '').strip() for item in store.presets}
+        preset = materialize_preset_from_reference(
+            ref,
+            svn_url,
+            existing_names=existing_names,
+            default_local_store_dir=env_local_dir,
+            preset_name_override=preset_name,
+        )
+        store.presets.append(preset)
+        store.last_preset_id = preset['id']
+        store.save()
+
+        page = self._page_getter() if callable(self._page_getter) else None
+        if page is not None and hasattr(page, 'reload_presets_from_store'):
+            try:
+                page.reload_presets_from_store(select_id=preset['id'])
+            except Exception:
+                pass
+        return {
+            'extracted_name': extracted_name,
+            'preset': dict(preset),
+            'env_var': LOCAL_PATCH_ENV_VAR,
+            'env_value': env_local_dir,
+        }
 
     def create_quick_preset(
         self,

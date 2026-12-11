@@ -1,9 +1,13 @@
 """Atomic non-sensitive presets. Damaged settings are retained for repair."""
+import copy
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import stat
 import tempfile
+from urllib.parse import unquote, urlparse
+from uuid import uuid4
 
 from PySide6.QtCore import QStandardPaths
 
@@ -42,6 +46,138 @@ LOCAL_PACK_DEFAULTS = {
     'prune_orphan_cooked_after_stage': True,
 }
 
+# ---------------------------------------------------------------------------
+# 参考预设（默认模板）
+# ---------------------------------------------------------------------------
+DEFAULT_REFERENCE_PROJECT_ROOT = r'F:\UnrealProject\*'
+REFERENCE_PLACEHOLDER = '*'
+REFERENCE_ID = '__reference__'
+# 允许包含 * 占位符并在实例化时替换的字符串字段
+REFERENCE_TEMPLATE_FIELDS = (
+    'project_root', 'release_dir', 'build_dir', 'cooked_dir', 'local_store_dir',
+    'preset_name', 'project_name', 'prefix', 'cdn_base_url', 'endpoint', 'bucket',
+)
+_INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def default_reference_preset() -> dict:
+    """出厂默认参考预设：工程根目录 F:\\UnrealProject\\*，本地与云端存储均开启。"""
+    return {
+        **copy.deepcopy(LOCAL_PACK_DEFAULTS),
+        'preset_name': '',
+        'project_name': '',
+        'project_root': DEFAULT_REFERENCE_PROJECT_ROOT,
+        'release_dir': '',
+        'storage_provider': 'dogecloud',
+        'endpoint': '',
+        'region': '',
+        'bucket': '',
+        'prefix': '',
+        'cdn_base_url': '',
+        'channel': 'stable',
+        'concurrency': 4,
+        'latest_cache_control': 'public, max-age=30, must-revalidate',
+        'local_store_dir': '',
+        'enable_local_store': True,
+        'enable_cloud_store': True,
+    }
+
+
+def clean_reference_preset(value) -> dict:
+    """按预设同源规则校验参考预设，缺省字段以出厂默认补齐；不包含 id 与凭证。"""
+    if value is None:
+        return default_reference_preset()
+    if not isinstance(value, dict):
+        raise ValueError('参考预设无效')
+    candidate = {**default_reference_preset(), **{k: v for k, v in value.items() if k in PRESET_FIELDS}}
+    candidate['id'] = REFERENCE_ID
+    cleaned = ConfigStore._clean([candidate])[0]
+    cleaned.pop('id', None)
+    return {k: v for k, v in cleaned.items() if k in PRESET_FIELDS}
+
+
+def extract_project_name_from_svn_url(svn_url: str) -> str:
+    """提取 SVN 地址最后一级目录名，例如 https://host:8443/svn/TEST -> TEST。"""
+    raw = str(svn_url or '').strip()
+    if not raw:
+        raise ValueError('请输入 SVN 仓库地址')
+    parsed = urlparse(raw)
+    path = parsed.path if parsed.scheme else raw
+    segments = [seg for seg in path.replace('\\', '/').split('/') if seg.strip()]
+    if parsed.scheme and not segments:
+        raise ValueError('SVN 仓库地址缺少仓库路径，无法提取工程名')
+    if not segments:
+        raise ValueError('无法从 SVN 仓库地址中提取工程名')
+    name = unquote(segments[-1]).strip()
+    if not name or name in ('.', '..'):
+        raise ValueError('SVN 仓库地址最后一级目录名无效')
+    if _INVALID_NAME_CHARS.search(name) or name.endswith('.') or name.endswith(' '):
+        raise ValueError(f'SVN 仓库最后一级目录名「{name}」包含不能用作文件夹名的字符')
+    return name
+
+
+def _expand(template, name: str) -> str:
+    return str(template or '').replace(REFERENCE_PLACEHOLDER, name).strip()
+
+
+def _normalize_path(value: str) -> str:
+    if not value:
+        return ''
+    if os.name != 'nt' and ('\\' in value or re.match(r'^[A-Za-z]:', value)):
+        return str(PureWindowsPath(value))
+    return os.path.normpath(value)
+
+
+def materialize_preset_from_reference(
+    reference_preset,
+    svn_url: str,
+    *,
+    existing_names=None,
+    default_local_store_dir: str = '',
+    preset_name_override: str = '',
+) -> dict:
+    """按参考预设与 SVN 地址生成一条完整的新预设（不落盘）。"""
+    reference = clean_reference_preset(reference_preset)
+    clean_svn = str(svn_url or '').strip()
+    name = extract_project_name_from_svn_url(clean_svn)
+    preset = copy.deepcopy(reference)
+
+    root_template = str(reference.get('project_root') or '').strip() or DEFAULT_REFERENCE_PROJECT_ROOT
+    project_root = _normalize_path(_expand(root_template, name))
+    release_template = str(reference.get('release_dir') or '').strip()
+    release_dir = _normalize_path(_expand(release_template, name)) if release_template else _normalize_path(project_root + '\\Release' if '\\' in project_root else os.path.join(project_root, 'Release'))
+
+    for key in ('build_dir', 'cooked_dir', 'local_store_dir'):
+        expanded = _expand(reference.get(key), name)
+        preset[key] = _normalize_path(expanded) if expanded else ''
+    for key in ('cdn_base_url', 'endpoint', 'bucket'):
+        preset[key] = _expand(reference.get(key), name)
+
+    project_name = _expand(reference.get('project_name'), name) or name
+    prefix = _expand(reference.get('prefix'), name) or project_name
+    base_name = str(preset_name_override or '').strip() or _expand(reference.get('preset_name'), name) or name
+    taken = {str(item or '').strip().casefold() for item in (existing_names or ())}
+    final_name = base_name
+    suffix = 2
+    while final_name.casefold() in taken:
+        final_name = f'{base_name} ({suffix})'
+        suffix += 1
+
+    if preset.get('enable_local_store') and not preset.get('local_store_dir'):
+        preset['local_store_dir'] = str(default_local_store_dir or '').strip()
+
+    preset.update(
+        id=uuid4().hex,
+        svn_url=clean_svn,
+        project_root=project_root,
+        release_dir=release_dir,
+        project_name=project_name,
+        prefix=prefix,
+        preset_name=final_name,
+    )
+    cleaned = ConfigStore._clean([preset])[0]
+    return {k: v for k, v in cleaned.items() if k in PRESET_FIELDS}
+
 
 class ConfigStore:
     def __init__(self, storage: Path | None = None):
@@ -50,6 +186,7 @@ class ConfigStore:
         self.storage_error = False
         self.presets = []
         self.last_preset_id = ''
+        self.reference_preset = default_reference_preset()
         self.load()
 
     @staticmethod
@@ -139,10 +276,16 @@ class ConfigStore:
             self.last_preset_id = value.get('last_preset_id', '')
             if not isinstance(self.last_preset_id, str):
                 raise ValueError('最后选用预设无效')
+            try:
+                self.reference_preset = clean_reference_preset(value.get('reference_preset'))
+            except ValueError:
+                # 参考预设损坏时回退出厂默认，不影响正常预设读取
+                self.reference_preset = default_reference_preset()
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             self.storage_error = True
             self.presets = []
             self.last_preset_id = ''
+            self.reference_preset = default_reference_preset()
 
     def save(self):
         if self.storage_error:
@@ -150,7 +293,9 @@ class ConfigStore:
         presets = self._clean(self.presets)
         if not isinstance(self.last_preset_id, str):
             raise ValueError('最后选用预设无效')
-        value = {'schema_version': 1, 'presets': presets, 'last_preset_id': self.last_preset_id}
+        reference = clean_reference_preset(self.reference_preset)
+        value = {'schema_version': 1, 'presets': presets, 'last_preset_id': self.last_preset_id,
+                 'reference_preset': reference}
         raw = (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
         if len(raw) > MAX_CONFIG_BYTES:
             raise ValueError('配置过大（最大 1 MiB），原配置已保留')
@@ -163,6 +308,7 @@ class ConfigStore:
                 os.fsync(stream.fileno())
             os.replace(name, self.storage)
             self.presets = presets
+            self.reference_preset = reference
         finally:
             Path(name).unlink(missing_ok=True)
 
