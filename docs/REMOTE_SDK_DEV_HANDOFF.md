@@ -1,6 +1,8 @@
 # UUL 自动化 SDK 开发交接：云天明自动打包
 
-2026-12-12｜阶段：设计与协作范围确认。尚未创建插件、修改业务代码或联调。
+2026-12-12｜阶段：准备实施，待跨工作区通知。尚未修改业务代码或联调。
+
+> 致 ERP DEV 与 UUL 并行协作者：本工作区准备新增 `plugins/remote_sdk/`、扩展 `plugins/remote_bridge/` 的通用连接接口及 `plugins/auto_pack/` 的执行服务，并补充 `tests/`。请避免并行修改这些接口。ERP 保持 `pack.v1` 不变，本轮不改 OSS 插件，不执行真实发布。
 
 协议基线：Figgo-ERP-DevSrc 仓库 `docs/UUL_AUTO_PACK_HANDOFF.md`（`pack.v1`）。以下是开发计划，不代表客户端已支持远程打包。
 
