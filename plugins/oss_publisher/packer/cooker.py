@@ -19,11 +19,105 @@ from .stage_sync import parse_manifest, refresh_ufs_manifest
 
 _COOK_PROGRESS = re.compile(r"Cooked packages\s+(\d+)\s+Packages Remain\s+(\d+)", re.IGNORECASE)
 _COOK_SUMMARY = re.compile(r"Packages Cooked:\s*(\d+),\s*Packages Incrementally Skipped:\s*(\d+)")
+_DDC_SCALAR_STAT = re.compile(
+    r"LogCookStats:\s*Display:\s*(TotalGets|TotalGetHits|TotalGetMisses|TotalPuts|TotalGetHitPct)\s*=\s*([0-9.]+)",
+    re.IGNORECASE,
+)
+_DDC_RESOURCE_STAT = re.compile(
+    r"LogCookStats:\s*Display:\s*(StaticMesh|MaterialShader|Shader|GlobalShader|DistanceField|Texture)"
+    r"\s+[0-9.]+\s+[0-9.]+\s+(\d+)\s+[0-9.]+",
+)
 VALID_SHADER_FORMATS = ("SM6", "SM5", "PROJECT")
 DEFAULT_SHADER_FORMATS = ("SM6",)
 DEFAULT_COOKED_BLOAT_WARN_BYTES = 100 * 1024**3
 _PRESERVED_COOKED_FILENAMES = frozenset({"assetregistry.bin"})
 _PRESERVED_COOKED_SUFFIXES = (".uproject", ".uplugin", ".upluginmanifest", ".stinfo")
+_COLD_DDC_FALLBACK_MIN_PUTS = 50
+_COLD_DDC_FALLBACK_MAX_HIT_PCT = 0.95
+
+
+@dataclass
+class CookDdcStats:
+    """解析 UE LogCookStats 输出的 DDC 命中与资产构建统计，用于识别冷 DDC。"""
+
+    total_gets: int = 0
+    total_get_hits: int = 0
+    total_get_misses: int = 0
+    total_puts: int = 0
+    hit_pct: float | None = None
+    static_mesh_built: int = 0
+    material_shader_built: int = 0
+    shader_built: int = 0
+    global_shader_built: int = 0
+    distance_field_built: int = 0
+    texture_built: int = 0
+
+    @property
+    def total_shader_built(self) -> int:
+        return self.shader_built + self.material_shader_built + self.global_shader_built
+
+    def feed_line(self, line: str) -> None:
+        if "LogCookStats:" not in line:
+            return
+        scalar = _DDC_SCALAR_STAT.search(line)
+        if scalar:
+            key = scalar.group(1).lower()
+            raw_val = scalar.group(2)
+            try:
+                if key == "totalgets":
+                    self.total_gets = int(float(raw_val))
+                elif key == "totalgethits":
+                    self.total_get_hits = int(float(raw_val))
+                elif key == "totalgetmisses":
+                    self.total_get_misses = int(float(raw_val))
+                elif key == "totalputs":
+                    self.total_puts = int(float(raw_val))
+                elif key == "totalgethitpct":
+                    self.hit_pct = float(raw_val)
+            except ValueError:
+                pass
+            return
+        resource = _DDC_RESOURCE_STAT.search(line)
+        if resource:
+            asset_type = resource.group(1)
+            try:
+                built = int(resource.group(2))
+            except ValueError:
+                return
+            if asset_type == "StaticMesh":
+                self.static_mesh_built = built
+            elif asset_type == "MaterialShader":
+                self.material_shader_built = built
+            elif asset_type == "Shader":
+                self.shader_built = built
+            elif asset_type == "GlobalShader":
+                self.global_shader_built = built
+            elif asset_type == "DistanceField":
+                self.distance_field_built = built
+            elif asset_type == "Texture":
+                self.texture_built = built
+
+    def cold_reason(self) -> str:
+        reasons: list[str] = []
+        if self.static_mesh_built > 0:
+            reasons.append(f"StaticMesh 现场构建 {self.static_mesh_built} 个")
+        if self.total_shader_built > 0:
+            reasons.append(f"Shader 现场编译 {self.total_shader_built} 个")
+        if (
+            not reasons
+            and self.total_puts >= _COLD_DDC_FALLBACK_MIN_PUTS
+            and self.total_gets > 0
+            and self.hit_pct is not None
+            and self.hit_pct < _COLD_DDC_FALLBACK_MAX_HIT_PCT
+        ):
+            reasons.append(f"DDC 命中率偏低 ({self.hit_pct * 100:.1f}%，新写入 {self.total_puts} 项)")
+        return "，".join(reasons)
+
+    def is_cold(self) -> bool:
+        return bool(self.cold_reason())
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 def _uul_oss_log_root() -> Path:
@@ -103,6 +197,7 @@ class CookRequest:
     log_file: str | Path | None = None
     clean_cooked_before_full_cook: bool = True
     refresh_ufs_manifest: bool = True
+    recook_after_cold_ddc: bool = True
 
 
 @dataclass
@@ -135,6 +230,11 @@ class CookResult:
     ufs_manifest_path: str = ""
     ufs_manifest_added: int = 0
     ufs_manifest_removed: int = 0
+    cold_ddc_detected: bool = False
+    warm_recook_performed: bool = False
+    warm_recook_duration_sec: float = 0.0
+    cold_ddc_reason: str = ""
+    ddc_stats: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -152,6 +252,7 @@ class StageRequest:
     log_file: str | Path | None = None
     clean_cooked_before_full_cook: bool = True
     prune_orphan_cooked_after_stage: bool = True
+    recook_after_cold_ddc: bool = True
 
 
 @dataclass
@@ -176,6 +277,11 @@ class StageResult:
     cleaned_bytes: int = 0
     pruned_orphan_files: int = 0
     pruned_orphan_bytes: int = 0
+    cold_ddc_detected: bool = False
+    warm_recook_performed: bool = False
+    warm_recook_duration_sec: float = 0.0
+    cold_ddc_reason: str = ""
+    ddc_stats: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -712,6 +818,110 @@ def prune_orphan_cooked_files(
     )
 
 
+def _stream_cook_pass(
+    command: list[str],
+    popen_kwargs: dict,
+    log,
+    *,
+    emit=None,
+    cancel_event=None,
+    iterate: bool = False,
+    progress_phase: str = "cook",
+) -> tuple[int, int, int | None, int | None, str, CookDdcStats]:
+    cooked = 0
+    recooked = reused = None
+    invalidation_reason = ""
+    full_cook_reason = ""
+    ddc_stats = CookDdcStats()
+    code = -1
+    process = subprocess.Popen(command, **popen_kwargs)
+    try:
+        for raw in iter(process.stdout.readline, b""):
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate(process)
+                raise PackError("操作已取消", "ERR_CANCELLED")
+            line = _decode(raw)
+            log.write(line + "\n")
+            log.flush()
+            if emit:
+                emit({"event": "log", "level": "INFO", "message": line})
+            ddc_stats.feed_line(line)
+            if "LogCook:" in line:
+                if iterate and "Invalidating inisettings:" in line and not invalidation_reason:
+                    invalidation_reason = line.split("Invalidating inisettings:", 1)[1].strip()
+                if iterate and "FULL COOK:" in line and not full_cook_reason:
+                    full_cook_reason = (
+                        invalidation_reason
+                        or line.split("FULL COOK:", 1)[1].strip()
+                        or "UE 未给出原因"
+                    )
+                    if emit:
+                        emit({
+                            "event": "log",
+                            "level": "WARNING",
+                            "message": f"UE 已转为全量 Cook：{full_cook_reason}",
+                        })
+                summary = _COOK_SUMMARY.search(line)
+                if summary:
+                    recooked, reused = map(int, summary.groups())
+            match = _COOK_PROGRESS.search(line)
+            if match:
+                done, remain = (int(match.group(1)), int(match.group(2)))
+                cooked = max(cooked, done)
+                if emit:
+                    emit({
+                        "event": "progress",
+                        "phase": progress_phase,
+                        "completed": done,
+                        "total": done + remain,
+                        "current_item": "",
+                    })
+        code = process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+    except BaseException:
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.poll() is None:
+            _terminate(process)
+        raise
+    return code, cooked, recooked, reused, full_cook_reason, ddc_stats
+
+
+def _stream_stage_pass(
+    command: list[str],
+    popen_kwargs: dict,
+    log,
+    *,
+    emit=None,
+    cancel_event=None,
+) -> tuple[int, CookDdcStats]:
+    ddc_stats = CookDdcStats()
+    code = -1
+    process = subprocess.Popen(command, **popen_kwargs)
+    try:
+        for raw in iter(process.stdout.readline, b""):
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate(process)
+                raise PackError("操作已取消", "ERR_CANCELLED")
+            line = _decode(raw)
+            log.write(line + "\n")
+            log.flush()
+            if emit:
+                emit({"event": "log", "level": "INFO", "message": line})
+            ddc_stats.feed_line(line)
+        code = process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+    except BaseException:
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.poll() is None:
+            _terminate(process)
+        raise
+    return code, ddc_stats
+
+
 def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
     root = Path(request.project_root).expanduser().resolve()
     if request.cook_config not in {"Shipping", "Development"}:
@@ -771,58 +981,79 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
     log_path = Path(request.log_file) if request.log_file else default_operation_log_path(root, "cook.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
-    cooked = 0
-    recooked = reused = None
-    invalidation_reason = ""
-    full_cook_reason = ""
-    code = -1
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     popen_kwargs = {"cwd": str(root), "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
                     "creationflags": creationflags}
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
     with log_path.open("w", encoding="utf-8", newline="\n") as log:
-        process = subprocess.Popen(command, **popen_kwargs)
-        try:
-            for raw in iter(process.stdout.readline, b""):
-                if cancel_event is not None and cancel_event.is_set():
-                    _terminate(process)
-                    raise PackError("操作已取消", "ERR_CANCELLED")
-                line = _decode(raw)
-                log.write(line + "\n")
-                log.flush()
-                if emit:
-                    emit({"event": "log", "level": "INFO", "message": line})
-                if "LogCook:" in line:
-                    if iterate and "Invalidating inisettings:" in line and not invalidation_reason:
-                        invalidation_reason = line.split("Invalidating inisettings:", 1)[1].strip()
-                    if iterate and "FULL COOK:" in line and not full_cook_reason:
-                        full_cook_reason = (invalidation_reason or line.split("FULL COOK:", 1)[1].strip()
-                                            or "UE 未给出原因")
-                        if emit:
-                            emit({"event": "log", "level": "WARNING",
-                                  "message": f"UE 已转为全量 Cook：{full_cook_reason}"})
-                    summary = _COOK_SUMMARY.search(line)
-                    if summary:
-                        recooked, reused = map(int, summary.groups())
-                match = _COOK_PROGRESS.search(line)
-                if match:
-                    done, remain = (int(match.group(1)), int(match.group(2)))
-                    cooked = max(cooked, done)
-                    if emit:
-                        emit({"event": "progress", "phase": "cook", "completed": done,
-                              "total": done + remain, "current_item": ""})
-            code = process.wait()
-            if process.stdout is not None:
-                process.stdout.close()
-        except BaseException:
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.poll() is None:
-                _terminate(process)
-            raise
+        code, cooked, recooked, reused, full_cook_reason, ddc_stats = _stream_cook_pass(
+            command,
+            popen_kwargs,
+            log,
+            emit=emit,
+            cancel_event=cancel_event,
+            iterate=iterate,
+            progress_phase="cook",
+        )
     if code:
         raise PackError(f"Cook 失败，退出码 {code}", "ERR_COOK_FAILED")
+
+    effective_mode = "incremental" if iterate and not full_cook_reason else "full"
+    cold_ddc_reason = ddc_stats.cold_reason()
+    cold_ddc_detected = bool(cold_ddc_reason)
+    warm_recook_performed = False
+    warm_recook_duration_sec = 0.0
+    if effective_mode == "full" and request.recook_after_cold_ddc and cold_ddc_detected:
+        warm_command = [
+            str(run_uat), "BuildCookRun", f"-project={project}", "-noP4", f"-platform={request.platform}",
+            f"-clientconfig={request.cook_config}", "-cook", "-skipstage", "-NoCompileEditor", "-unattended", "-utf8output",
+        ]
+        if os.name != "nt" and not os.access(run_uat, os.X_OK):
+            warm_command.insert(0, "sh")
+        if request.pack_mode == "io":
+            warm_command.append("-iostore")
+        _append_additional_cooker_options(warm_command, _shader_format_cooker_args(shader_formats, request.platform))
+        if emit:
+            emit({
+                "event": "phase",
+                "phase": "cook_warm_recook",
+                "message": f"检测到冷 DDC（{cold_ddc_reason}），正在自动执行热 DDC 复 Cook 以锁定确定性基线…",
+            })
+            emit({
+                "event": "log",
+                "level": "INFO",
+                "message": f"[热 DDC 复 Cook] 首次全量 Cook 检测到冷 DDC（{cold_ddc_reason}），自动补跑一次热 DDC Cook 以消除后续假变更。",
+            })
+        warm_start = time.monotonic()
+        with log_path.open("a", encoding="utf-8", newline="\n") as log:
+            log.write(f"\n========== [Warm DDC Recook] {cold_ddc_reason} ==========\n")
+            log.flush()
+            warm_code, warm_cooked, warm_recooked, warm_reused, _, _ = _stream_cook_pass(
+                warm_command,
+                popen_kwargs,
+                log,
+                emit=emit,
+                cancel_event=cancel_event,
+                iterate=False,
+                progress_phase="cook_warm_recook",
+            )
+        warm_recook_duration_sec = round(time.monotonic() - warm_start, 3)
+        if warm_code:
+            raise PackError(f"热 DDC 复 Cook 失败，退出码 {warm_code}", "ERR_COOK_FAILED")
+        warm_recook_performed = True
+        if warm_cooked:
+            cooked = warm_cooked
+        if warm_recooked is not None:
+            recooked = warm_recooked
+        if warm_reused is not None:
+            reused = warm_reused
+        if emit:
+            emit({
+                "event": "log",
+                "level": "INFO",
+                "message": f"[热 DDC 复 Cook] 完成，耗时 {warm_recook_duration_sec:.1f}s，已锁定热 DDC 基线产物。",
+            })
     ufs_refreshed = False
     ufs_manifest_path = ""
     ufs_added = 0
@@ -881,7 +1112,7 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         str(root), str(project), str(engine), str(run_uat), request.cook_config,
         request.pack_mode, request.strategy, iterate, command, code, cooked,
         round(time.monotonic() - start, 3), str(log_path), list(shader_formats),
-        effective_mode="incremental" if iterate and not full_cook_reason else "full",
+        effective_mode=effective_mode,
         full_cook_reason=full_cook_reason, recooked_packages=recooked, reused_packages=reused,
         cooked_bytes_before=before_info.total_bytes,
         cooked_bytes_after=after_info.total_bytes,
@@ -893,6 +1124,11 @@ def run_cook(request: CookRequest, emit=None, cancel_event=None) -> CookResult:
         ufs_manifest_path=ufs_manifest_path,
         ufs_manifest_added=ufs_added,
         ufs_manifest_removed=ufs_removed,
+        cold_ddc_detected=cold_ddc_detected,
+        warm_recook_performed=warm_recook_performed,
+        warm_recook_duration_sec=warm_recook_duration_sec,
+        cold_ddc_reason=cold_ddc_reason,
+        ddc_stats=ddc_stats.to_dict(),
     )
 
 
@@ -979,7 +1215,6 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
     log_path = Path(request.log_file) if request.log_file else default_operation_log_path(root, "stage.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
-    code = -1
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     popen_kwargs = {
         "cwd": str(root),
@@ -990,28 +1225,54 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
     with log_path.open("w", encoding="utf-8", newline="\n") as log:
-        process = subprocess.Popen(command, **popen_kwargs)
-        try:
-            for raw in iter(process.stdout.readline, b""):
-                if cancel_event is not None and cancel_event.is_set():
-                    _terminate(process)
-                    raise PackError("操作已取消", "ERR_CANCELLED")
-                line = _decode(raw)
-                log.write(line + "\n")
-                log.flush()
-                if emit:
-                    emit({"event": "log", "level": "INFO", "message": line})
-            code = process.wait()
-            if process.stdout is not None:
-                process.stdout.close()
-        except BaseException:
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.poll() is None:
-                _terminate(process)
-            raise
+        code, ddc_stats = _stream_stage_pass(
+            command,
+            popen_kwargs,
+            log,
+            emit=emit,
+            cancel_event=cancel_event,
+        )
     if code:
         raise PackError(f"无头构建运行时 (Build+Stage) 失败，退出码 {code}", "ERR_STAGE_FAILED")
+
+    cold_ddc_reason = "" if skip_cook else ddc_stats.cold_reason()
+    cold_ddc_detected = bool(cold_ddc_reason)
+    warm_recook_performed = False
+    warm_recook_duration_sec = 0.0
+    if not skip_cook and request.recook_after_cold_ddc and cold_ddc_detected:
+        warm_command = ["-skipbuild" if arg == "-build" else arg for arg in command]
+        if emit:
+            emit({
+                "event": "phase",
+                "phase": "stage_warm_recook",
+                "message": f"检测到冷 DDC（{cold_ddc_reason}），正在自动跳过编译执行热 DDC 复 Cook…",
+            })
+            emit({
+                "event": "log",
+                "level": "INFO",
+                "message": f"[热 DDC 复 Cook] 首次含 Cook Stage 检测到冷 DDC（{cold_ddc_reason}），自动跳过 C++ 编译补跑一次热 DDC Cook+Stage 以锁定确定性基线。",
+            })
+        warm_start = time.monotonic()
+        with log_path.open("a", encoding="utf-8", newline="\n") as log:
+            log.write(f"\n========== [Warm DDC Recook] {cold_ddc_reason} ==========\n")
+            log.flush()
+            warm_code, _ = _stream_stage_pass(
+                warm_command,
+                popen_kwargs,
+                log,
+                emit=emit,
+                cancel_event=cancel_event,
+            )
+        warm_recook_duration_sec = round(time.monotonic() - warm_start, 3)
+        if warm_code:
+            raise PackError(f"热 DDC 复 Cook (Stage) 失败，退出码 {warm_code}", "ERR_STAGE_FAILED")
+        warm_recook_performed = True
+        if emit:
+            emit({
+                "event": "log",
+                "level": "INFO",
+                "message": f"[热 DDC 复 Cook] 完成，耗时 {warm_recook_duration_sec:.1f}s，已锁定热 DDC 基线产物。",
+            })
     non_ufs = staged_dir / "Manifest_NonUFSFiles_Win64.txt"
     ufs = staged_dir / "Manifest_UFSFiles_Win64.txt"
     pruned_orphan_files = 0
@@ -1049,6 +1310,11 @@ def run_stage(request: StageRequest, emit=None, cancel_event=None) -> StageResul
         cleaned_bytes=cleaned_bytes,
         pruned_orphan_files=pruned_orphan_files,
         pruned_orphan_bytes=pruned_orphan_bytes,
+        cold_ddc_detected=cold_ddc_detected,
+        warm_recook_performed=warm_recook_performed,
+        warm_recook_duration_sec=warm_recook_duration_sec,
+        cold_ddc_reason=cold_ddc_reason,
+        ddc_stats=ddc_stats.to_dict(),
     )
 
 
@@ -1244,7 +1510,7 @@ def run_build_editor(request: BuildRequest, emit=None, cancel_event=None) -> Bui
 
 
 __all__ = [
-    "BuildRequest", "BuildResult", "CleanCookedResult", "CookedInspectResult",
+    "BuildRequest", "BuildResult", "CleanCookedResult", "CookDdcStats", "CookedInspectResult",
     "CookRequest", "CookResult", "DEFAULT_COOKED_BLOAT_WARN_BYTES", "PruneOrphansResult",
     "StageRequest", "StageResult", "clean_cooked_dir", "default_operation_log_path", "inspect_cooked_dir",
     "prune_orphan_cooked_files", "run_build_editor", "run_cook", "run_stage",

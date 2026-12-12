@@ -534,12 +534,18 @@ class OssPublisherPage(QWidget):
         self.prune_orphan_cooked_after_stage = QCheckBox('Stage 后自动清理孤立 Cooked 残留')
         self.prune_orphan_cooked_after_stage.setChecked(LOCAL_PACK_DEFAULTS['prune_orphan_cooked_after_stage'])
         self.prune_orphan_cooked_after_stage.setToolTip('执行 Build+Stage 生成最新 UFS 清单后，自动删除 Saved/Cooked 中已废弃的孤立资产文件，保留 Metadata 与增量缓存')
+        self.recook_after_cold_ddc = QCheckBox('冷 DDC 时自动热复 Cook（锁定基线）')
+        self.recook_after_cold_ddc.setChecked(LOCAL_PACK_DEFAULTS['recook_after_cold_ddc'])
+        self.recook_after_cold_ddc.setToolTip(
+            '首次/全量 Cook 若检测到冷 DDC 现场构建 StaticMesh 或编译 Shader，自动跳过 C++ 编译补跑一次热 DDC 复 Cook，避免后续再打包时因冷/热 DDC 序列化差异触发海量分包假变更'
+        )
         cook_clean_row = QHBoxLayout()
         cook_clean_row.setContentsMargins(0, 0, 0, 0)
         cook_clean_row.addWidget(self.clean_cooked_before_full_cook)
         cook_clean_row.addWidget(self.prune_orphan_cooked_after_stage)
         cook_clean_row.addStretch()
         local_form.addRow('Cooked 防膨胀', cook_clean_row)
+        local_form.addRow('冷 DDC 防假变更', self.recook_after_cold_ddc)
         local_layout.addLayout(local_form)
         cooked_cache_row = QHBoxLayout()
         cooked_cache_row.setContentsMargins(0, 0, 0, 0)
@@ -1100,6 +1106,7 @@ class OssPublisherPage(QWidget):
                 'msvc_version': str(self.msvc_version.currentData() or '').strip(),
                 'clean_cooked_before_full_cook': self.clean_cooked_before_full_cook.isChecked(),
                 'prune_orphan_cooked_after_stage': self.prune_orphan_cooked_after_stage.isChecked(),
+                'recook_after_cold_ddc': self.recook_after_cold_ddc.isChecked(),
             })
         return params
 
@@ -1357,7 +1364,11 @@ class OssPublisherPage(QWidget):
                     if bloat_warn:
                         status_text += f'（⚠ {bloat_warn}）'
                     self.cooked_cache_status.setText(status_text)
-                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{clean_text}{ufs_text}{fmt_text}，耗时 {duration:.3f}s')
+                warm_text = ''
+                if isinstance(data, dict) and data.get('warm_recook_performed'):
+                    warm_sec = float(data.get('warm_recook_duration_sec') or 0.0)
+                    warm_text = f'，已自动热 DDC 复 Cook ({warm_sec:.1f}s)'
+                self.notice.setText(f'Cook 完成：{config}，{mode}{count_text}{clean_text}{warm_text}{ufs_text}{fmt_text}，耗时 {duration:.3f}s')
                 if fallback and data.get('full_cook_reason'):
                     self.notice.setToolTip(data['full_cook_reason'])
                 elif bloat_warn:
@@ -1369,7 +1380,11 @@ class OssPublisherPage(QWidget):
                 pruned_files = int(data.get('pruned_orphan_files') or 0) if isinstance(data, dict) else 0
                 pruned_bytes = int(data.get('pruned_orphan_bytes') or 0) if isinstance(data, dict) else 0
                 prune_text = f'，已清理 {pruned_files} 个孤立 Cooked 残留 ({self._format_bytes(pruned_bytes)})' if pruned_files > 0 else ''
-                self.notice.setText(f'运行时构建完成：{config}，输出 {staged_dir}{prune_text}，耗时 {duration:.3f}s')
+                warm_text = ''
+                if isinstance(data, dict) and data.get('warm_recook_performed'):
+                    warm_sec = float(data.get('warm_recook_duration_sec') or 0.0)
+                    warm_text = f'，已自动热 DDC 复 Cook ({warm_sec:.1f}s)'
+                self.notice.setText(f'运行时构建完成：{config}，输出 {staged_dir}{warm_text}{prune_text}，耗时 {duration:.3f}s')
             if operation == 'inspect_cooked' and isinstance(data, dict):
                 total_bytes = int(data.get('total_bytes') or 0)
                 total_files = int(data.get('total_files') or 0)
@@ -1647,6 +1662,7 @@ class OssPublisherPage(QWidget):
             self.bloat_warn_ratio_pct.setValue(LOCAL_PACK_DEFAULTS['bloat_warn_ratio_pct'])
             self.clean_cooked_before_full_cook.setChecked(LOCAL_PACK_DEFAULTS['clean_cooked_before_full_cook'])
             self.prune_orphan_cooked_after_stage.setChecked(LOCAL_PACK_DEFAULTS['prune_orphan_cooked_after_stage'])
+            self.recook_after_cold_ddc.setChecked(LOCAL_PACK_DEFAULTS['recook_after_cold_ddc'])
             self.allow_shadowed_deletes.setChecked(False)
         finally:
             self._loading_preset = prev_loading
@@ -1689,6 +1705,7 @@ class OssPublisherPage(QWidget):
                 self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
                 self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
                 self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
+                self.recook_after_cold_ddc.setChecked(bool(preset.get('recook_after_cold_ddc', True)))
                 self._preset_id = preset['id']
         finally:
             self._loading_preset = prev_loading
@@ -1753,6 +1770,7 @@ class OssPublisherPage(QWidget):
             bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
             clean_cooked_before_full_cook=self.clean_cooked_before_full_cook.isChecked(),
             prune_orphan_cooked_after_stage=self.prune_orphan_cooked_after_stage.isChecked(),
+            recook_after_cold_ddc=self.recook_after_cold_ddc.isChecked(),
         )
         return preset
 
@@ -1809,6 +1827,7 @@ class OssPublisherPage(QWidget):
                 self.bloat_warn_ratio_pct.setValue(preset.get('bloat_warn_ratio_pct', 20))
                 self.clean_cooked_before_full_cook.setChecked(bool(preset.get('clean_cooked_before_full_cook', True)))
                 self.prune_orphan_cooked_after_stage.setChecked(bool(preset.get('prune_orphan_cooked_after_stage', True)))
+                self.recook_after_cold_ddc.setChecked(bool(preset.get('recook_after_cold_ddc', True)))
                 self._preset_id = ''
             finally:
                 self._loading_preset = prev_loading
@@ -2015,6 +2034,7 @@ class ReferencePresetDialog(QDialog):
         self.bloat_warn_ratio_pct.setRange(0, 100)
         self.clean_cooked_before_full_cook = QCheckBox('全量 Cook 前自动清空旧 Cooked 目录')
         self.prune_orphan_cooked_after_stage = QCheckBox('Stage 后自动清理孤立 Cooked 残留')
+        self.recook_after_cold_ddc = QCheckBox('冷 DDC 时自动热复 Cook（锁定基线）')
         pack_form.addRow('打包格式', self.pack_mode)
         pack_form.addRow('打包模式', self.pack_strategy)
         pack_form.addRow('分包上限 MB', self.split_pak_size_mb)
@@ -2026,6 +2046,7 @@ class ReferencePresetDialog(QDialog):
         pack_form.addRow('膨胀率提醒阈值 %', self.bloat_warn_ratio_pct)
         pack_form.addRow('', self.clean_cooked_before_full_cook)
         pack_form.addRow('', self.prune_orphan_cooked_after_stage)
+        pack_form.addRow('', self.recook_after_cold_ddc)
         layout.addWidget(pack_box)
 
         btn_row = QHBoxLayout()
@@ -2103,6 +2124,7 @@ class ReferencePresetDialog(QDialog):
         self.bloat_warn_ratio_pct.setValue(int(merged.get('bloat_warn_ratio_pct', 20)))
         self.clean_cooked_before_full_cook.setChecked(bool(merged.get('clean_cooked_before_full_cook', True)))
         self.prune_orphan_cooked_after_stage.setChecked(bool(merged.get('prune_orphan_cooked_after_stage', True)))
+        self.recook_after_cold_ddc.setChecked(bool(merged.get('recook_after_cold_ddc', True)))
         self._sync_storage_widgets()
 
     def _collect_values(self) -> dict:
@@ -2126,6 +2148,7 @@ class ReferencePresetDialog(QDialog):
             bloat_warn_ratio_pct=self.bloat_warn_ratio_pct.value(),
             clean_cooked_before_full_cook=self.clean_cooked_before_full_cook.isChecked(),
             prune_orphan_cooked_after_stage=self.prune_orphan_cooked_after_stage.isChecked(),
+            recook_after_cold_ddc=self.recook_after_cold_ddc.isChecked(),
         )
         return clean_reference_preset(payload)
 

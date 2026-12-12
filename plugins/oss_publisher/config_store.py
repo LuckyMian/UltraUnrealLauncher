@@ -22,7 +22,7 @@ PRESET_FIELDS = frozenset({
     'svn_url', 'project_root', 'build_dir', 'cooked_dir', 'engine_dir',
     'unrealpak_path', 'pack_mode', 'pack_strategy', 'split_pak_size_mb',
     'io_compression_format', 'cook_config', 'shader_formats', 'msvc_version', 'bloat_warn_patch_count', 'bloat_warn_ratio_pct',
-    'clean_cooked_before_full_cook', 'prune_orphan_cooked_after_stage',
+    'clean_cooked_before_full_cook', 'prune_orphan_cooked_after_stage', 'recook_after_cold_ddc',
 })
 LEGACY_PRESET_FIELDS = frozenset({'enable_local_pack'})
 MAX_CONFIG_BYTES = 1 << 20
@@ -44,6 +44,7 @@ LOCAL_PACK_DEFAULTS = {
     'bloat_warn_ratio_pct': 20,
     'clean_cooked_before_full_cook': True,
     'prune_orphan_cooked_after_stage': True,
+    'recook_after_cold_ddc': True,
 }
 
 # ---------------------------------------------------------------------------
@@ -215,6 +216,7 @@ class ConfigStore:
                     'enable_cloud_store',
                     'clean_cooked_before_full_cook',
                     'prune_orphan_cooked_after_stage',
+                    'recook_after_cold_ddc',
                 }:
                     if type(value) is not bool:
                         raise ValueError(f'{key} 必须为布尔值')

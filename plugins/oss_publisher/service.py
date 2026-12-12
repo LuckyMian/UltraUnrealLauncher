@@ -568,6 +568,7 @@ class OssPublisherService:
             'bloat_warn_ratio': bloat_ratio_pct / 100.0,
             'clean_cooked_before_full_cook': bool(merged.get('clean_cooked_before_full_cook', True)),
             'prune_orphan_cooked_after_stage': bool(merged.get('prune_orphan_cooked_after_stage', True)),
+            'recook_after_cold_ddc': bool(merged.get('recook_after_cold_ddc', True)),
             'storage_provider': str(merged.get('storage_provider') or 'dogecloud'),
             'endpoint': str(merged.get('endpoint') or '').strip(),
             'region': str(merged.get('region') or '').strip(),

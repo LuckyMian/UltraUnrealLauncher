@@ -383,6 +383,7 @@ def execute(operation, params, emit, cancel_event):
             log_file=_resolve_operation_log_file(params, emit, 'cook.log'),
             clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
             refresh_ufs_manifest=bool(params.get('refresh_ufs_manifest', True)),
+            recook_after_cold_ddc=bool(params.get('recook_after_cold_ddc', True)),
         )
         return run_cook(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'stage':
@@ -399,6 +400,7 @@ def execute(operation, params, emit, cancel_event):
             log_file=_resolve_operation_log_file(params, emit, 'stage.log'),
             clean_cooked_before_full_cook=bool(params.get('clean_cooked_before_full_cook', True)),
             prune_orphan_cooked_after_stage=bool(params.get('prune_orphan_cooked_after_stage', True)),
+            recook_after_cold_ddc=bool(params.get('recook_after_cold_ddc', True)),
         )
         return run_stage(request, emit=emit, cancel_event=cancel_event).to_dict()
     if operation == 'inspect_cooked':

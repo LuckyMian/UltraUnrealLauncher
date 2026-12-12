@@ -1,7 +1,7 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.9`
+- **当前版本**：`1.10`
 - **最近更新**：`2026-12-12`
 
 ## 功能简介
@@ -9,6 +9,12 @@
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.10（2026-12-12）
+
+- **新增「冷 DDC 检测 + 自动热复 Cook（锁定确定性基线）」**：
+  - `packer/cooker.py`：新增 `CookDdcStats` 解析 UE `LogCookStats` 中的 `StaticMesh` / `Shader` / `MaterialShader` / `GlobalShader` 现场构建数与 `TotalPuts` / `TotalGetHitPct`；在 `run_stage`（含 Cook）与 `run_cook`（全量 Cook 及增量回退全量 Cook）首次完成后若检测到冷 DDC，自动跳过 C++ 编译（Stage 使用 `-skipbuild`）补跑一次热 DDC 复 Cook，并将结果字段（`cold_ddc_detected`、`warm_recook_performed`、`warm_recook_duration_sec`、`cold_ddc_reason`、`ddc_stats`）与分隔日志完整保留，避免首次 `1.0.0` 冷 DDC 产物与后续热 DDC 产物因 UE 5.x 序列化差异触发海量分包假变更。
+  - `config_store.py` / `service.py` / `worker.py` / `cli.py` / `page.py`：新增可持久化配置项 `recook_after_cold_ddc`（默认开启），同步接入预设、参考预设弹窗、CLI（`--recook-after-cold-ddc` / `--no-recook-after-cold-ddc`）、服务参数透传（自动打包同步受益）以及「本地打包」页面勾选框与完成摘要提示。
 
 ### v1.9（2026-12-12）
 
