@@ -16,7 +16,7 @@ from plugins.auto_pack.orchestrator import AutoPackOrchestrator, _PipelineTask
 from plugins.auto_pack.models import PipelineContext, StepId
 from plugins.remote_bridge.contracts.models import Envelope, ChannelState
 from plugins.remote_sdk.event_outbox import Outbox
-from plugins.remote_sdk.service import SDK, CHANNEL
+from plugins.remote_sdk.service import SDK, CHANNEL, PROD
 
 app = QApplication.instance() or QApplication([])
 URL = 'https://svn.example.com/demo/trunk'
@@ -52,13 +52,13 @@ class SDKTest(unittest.TestCase):
         self.transport.subscribe_status.call_args.args[0](SimpleNamespace(channel_id=CHANNEL, state=state))
         app.processEvents()
 
-    def start(self, task=None, trusted=True, source='erp-dev', **params):
+    def start(self, task=None, trusted=True, source='erp-dev', channel=CHANNEL, **params):
         task = task or self.task
         data = dict(task_id=task, project_id='12', project_name='测试', svn_url=URL, publish_online=False)
         data.update(params)
         env = Envelope(type='command', topic='pack.start', source=source, msg_id=task, payload=data)
         env.managed_session = trusted
-        self.transport.subscribe_inbound.call_args.args[0](CHANNEL, env)
+        self.transport.subscribe_inbound.call_args.args[0](channel, env)
         app.processEvents()
 
     def events(self):
@@ -124,6 +124,58 @@ class SDKTest(unittest.TestCase):
             self.sdk.dispatch(CHANNEL, ack)
             self.assertEqual(len(self.events()), seq)
         self.assertEqual(send.call_args.args[1]['payload']['event'], 'completed')
+
+    def test_dual_channels(self):
+        prod = SimpleNamespace(channel_id=PROD, state=ChannelState.CONNECTED)
+        self.sdk.connection(prod)
+        self.start(channel=PROD)
+        self.start(source='erp-prod')
+        self.start(channel=PROD, source='erp-prod', trusted=False)
+        self.assertFalse(self.events())
+        self.start(channel=PROD, source='erp-prod')
+        self.assertFalse(self.controller.start.call_args.args[0]['enable_cloud_store'])
+        send = self.transport.send_envelope
+        channel, first = send.call_args.args
+        self.assertEqual(channel, PROD)
+        self.start()
+        self.assertEqual(send.call_args.args[0], CHANNEL)
+        self.assertEqual([e['event'] for e in self.events()], ['estimate', 'rejected'])
+        self.executor.busy_changed.emit(True)
+        self.assertEqual({c.args[0] for c in send.call_args_list if c.args[1]['topic'] == 'pack.status'},
+                         {CHANNEL, PROD})
+        ack = Envelope(type='response', topic='pack.ack', source='erp-dev', correlation_id=first['msg_id'],
+                       payload=dict(seq=1, status='ok'))
+        ack.managed_session = True
+        self.sdk.dispatch(CHANNEL, ack)
+        send.reset_mock()
+        self.sdk.connection(prod)
+        send.assert_called_once_with(PROD, first)
+        for status in ('skipped', 'skipped', 'running', 'success'):
+            self.executor.step.emit('COOK', '自动 Cook', status, {})
+        self.executor.finished.emit('success', '')
+        self.assertEqual([e['event'] for e in self.events()], ['estimate', 'rejected', 'cook_skipped', 'completed'])
+        ack.source = 'erp-prod'
+        self.sdk.dispatch(PROD, ack)
+        self.assertEqual(send.call_args.args[1]['payload']['event'], 'cook_skipped')
+        self.assertEqual(send.call_args.args[1]['payload']['seq'], 2)
+
+    def test_old_database(self):
+        import sqlite3
+        path = self.path.with_name('legacy.db')
+        db = sqlite3.connect(path)
+        db.executescript('''CREATE TABLE tasks(id TEXT PRIMARY KEY, seq INTEGER, done INTEGER);
+            CREATE TABLE events(task TEXT, seq INTEGER, msg TEXT, payload TEXT, state TEXT);
+            INSERT INTO tasks VALUES('old',1,0);
+            INSERT INTO events VALUES('old',1,'original','{}','pending');''')
+        db.close()
+        box = Outbox(path)
+        self.addCleanup(box.db.close)
+        send = Mock()
+        box.flush(send, PROD)
+        send.assert_not_called()
+        box.flush(send, CHANNEL)
+        self.assertEqual(send.call_args.args[0]['msg_id'], 'original')
+        self.assertEqual(box.db.execute('SELECT channel,seq,done FROM tasks').fetchone(), (CHANNEL, 2, 1))
 
     def test_restart(self):
         self.start()

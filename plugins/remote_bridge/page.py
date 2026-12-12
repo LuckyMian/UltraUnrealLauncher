@@ -109,6 +109,7 @@ class RemoteBridgePage(QWidget):
         toolbar = QHBoxLayout()
         self.add_btn = QPushButton("新增通道…")
         self.erp_btn = QPushButton("连接 ERP DEV")
+        self.prod_btn = QPushButton("连接 ERP 正式")
         self.edit_btn = QPushButton("编辑通道…")
         self.del_btn = QPushButton("删除通道")
         self.connect_btn = QPushButton("连接")
@@ -118,6 +119,7 @@ class RemoteBridgePage(QWidget):
         for btn in (
             self.add_btn,
             self.erp_btn,
+            self.prod_btn,
             self.edit_btn,
             self.del_btn,
             self.connect_btn,
@@ -201,7 +203,8 @@ class RemoteBridgePage(QWidget):
 
     def _connect_signals(self) -> None:
         self.add_btn.clicked.connect(self._add_channel)
-        self.erp_btn.clicked.connect(self._connect_erp)
+        self.erp_btn.clicked.connect(lambda: self._connect_erp())
+        self.prod_btn.clicked.connect(lambda: self._connect_erp(erp_dev.PROD))
         self.edit_btn.clicked.connect(self._edit_channel)
         self.del_btn.clicked.connect(self._delete_channel)
         self.connect_btn.clicked.connect(self._connect_selected)
@@ -266,14 +269,15 @@ class RemoteBridgePage(QWidget):
         self._refresh_channels_table()
         self._refresh_target_combo()
 
-    def _connect_erp(self) -> None:
-        cfg = next((c for c in self._configs if c.channel_id == erp_dev.CHANNEL), None)
+    def _connect_erp(self, channel=erp_dev.CHANNEL) -> None:
+        cfg = next((c for c in self._configs if c.channel_id == channel), None)
         if cfg is None:
-            cfg = ChannelConfig(channel_id=erp_dev.CHANNEL, name='Figgo ERP DEV', url=erp_dev.ADDRESS)
+            name = 'Figgo ERP DEV' if channel == erp_dev.CHANNEL else 'Figgo ERP 正式'
+            cfg = ChannelConfig(channel_id=channel, name=name, url=erp_dev.ADDRESS)
             self._configs.append(cfg)
             self._persist_and_sync()
         elif cfg.url != erp_dev.ADDRESS or not cfg.enabled:
-            QMessageBox.warning(self, '通道不可用', 'figgo_erp_dev 已被占用或禁用，请检查现有通道。')
+            QMessageBox.warning(self, '通道不可用', f'{channel} 已被占用或禁用，请检查现有通道。')
             return
         self.facade.connect_channel(cfg.channel_id)
 

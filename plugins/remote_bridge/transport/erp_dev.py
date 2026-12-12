@@ -1,4 +1,4 @@
-"""Private SSH transport for the ERP DEV loopback endpoint."""
+"""ERP 双环境共用受管 SSH 连接。"""
 import asyncio
 import contextlib
 import re
@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 
 CHANNEL = 'figgo_erp_dev'
+PROD = 'figgo_erp_prod'
+TARGETS = {CHANNEL: ('dev', '127.0.0.1:8765'), PROD: ('prod', '127.0.0.1:8766')}
 ADDRESS = 'ssh+ws://172.16.1.84:22222/uul'
 HOST = 'devops@172.16.1.84'
 HOST_KEYS = Path(__file__).resolve().with_name('erp_known_hosts')
@@ -35,22 +37,24 @@ async def _ssh(*args, capture_error=False):
 
 
 @contextlib.asynccontextmanager
-async def open_erp():
-    async with _ssh(HOST, r'Get-Content C:\ERP\deploy\dev\uul\token', capture_error=True) as auth:
+async def open_erp(channel=CHANNEL):
+    env, target = TARGETS[channel]
+    label = 'ERP DEV' if channel == CHANNEL else 'ERP 正式'
+    async with _ssh(HOST, rf'Get-Content C:\ERP\deploy\{env}\uul\token', capture_error=True) as auth:
         try:
             raw, err = await asyncio.wait_for(auth.communicate(b''), 10)
         except TimeoutError:
-            raise ConnectionError('读取 ERP DEV 凭据超时，请检查内网连接') from None
+            raise ConnectionError(f'读取 {label} 凭据超时，请检查内网连接') from None
         if auth.returncode == 255:
             if b'permission denied' in err.lower():
-                raise ConnectionError('ERP DEV SSH 登录失败，请检查当前用户密钥及 84 号机公钥授权')
+                raise ConnectionError(f'{label} SSH 登录失败，请检查当前用户密钥及 84 号机公钥授权')
             if b'host key' in err.lower():
-                raise ConnectionError('ERP DEV 主机公钥校验失败，请联系管理员核对服务器身份')
-            raise ConnectionError('ERP DEV SSH 连接失败，请检查内网、172.16.1.84:22222 和 SSH 配置')
+                raise ConnectionError(f'{label} 主机公钥校验失败，请联系管理员核对服务器身份')
+            raise ConnectionError(f'{label} SSH 连接失败，请检查内网、172.16.1.84:22222 和 SSH 配置')
         if auth.returncode or not re.fullmatch(rb'[0-9a-f]{64}', raw.strip()):
-            raise ConnectionError('SSH 已登录，但 ERP DEV 凭据不可读或格式错误，请联系服务管理员')
+            raise ConnectionError(f'SSH 已登录，但 {label} 凭据不可读或格式错误，请联系服务管理员')
 
-    async with _ssh('-W', '127.0.0.1:8765', HOST) as proc:
+    async with _ssh('-W', target, HOST) as proc:
         # A private pair avoids exposing a local TCP listener or racing for ports.
         client, peer = socket.socketpair()
         client.setblocking(False)

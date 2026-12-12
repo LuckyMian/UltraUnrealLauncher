@@ -168,7 +168,7 @@ class WsClientChannel(TransportChannel):
             payload={
                 **(self._hello_fields.get(self.channel_id, {}) if self._managed else {}),
                 "app": "UltraUnrealLauncher",
-                "plugin_version": "1.2",
+                "plugin_version": "1.4",
                 "hostname": hostname,
                 "channel_id": self.channel_id,
             },
@@ -248,12 +248,12 @@ class WsClientChannel(TransportChannel):
                 async with contextlib.AsyncExitStack() as stack:
                     target = url
                     self._managed = False
-                    if self.channel_id == erp_dev.CHANNEL and url == erp_dev.ADDRESS:
-                        sock, token = await stack.enter_async_context(erp_dev.open_erp())
+                    if self.channel_id in erp_dev.TARGETS and url == erp_dev.ADDRESS:
+                        sock, token = await stack.enter_async_context(erp_dev.open_erp(self.channel_id))
                         self._managed = True
                         if self._stop_requested:
                             break
-                        target = 'ws://127.0.0.1:8765/uul'
+                        target = f'ws://{erp_dev.TARGETS[self.channel_id][1]}/uul'
                         connect_kwargs.update(sock=sock, proxy=None, additional_headers={'Authorization': 'Bearer ' + token})
                     ws = await stack.enter_async_context(connect(target, **connect_kwargs))
                     self._ws = ws

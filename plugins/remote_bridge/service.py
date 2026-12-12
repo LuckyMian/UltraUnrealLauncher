@@ -74,7 +74,7 @@ class RemoteTransportFacade:
 
     def is_managed_channel(self, channel_id: str) -> bool:
         cfg = self._configs.get(channel_id)
-        return bool(cfg and cfg.enabled and channel_id == erp_dev.CHANNEL and cfg.url == erp_dev.ADDRESS)
+        return bool(cfg and cfg.enabled and channel_id in erp_dev.TARGETS and cfg.url == erp_dev.ADDRESS)
 
     def disconnect_channel(self, channel_id: str) -> bool:
         return self._runtime.disconnect_channel(channel_id)

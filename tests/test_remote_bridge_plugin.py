@@ -20,6 +20,19 @@ app = QApplication.instance() or QApplication([])
 
 
 class RemoteBridgePluginTests(unittest.TestCase):
+    def test_erp_buttons(self):
+        from unittest.mock import patch
+        with TemporaryDirectory() as tmp:
+            page = RemoteBridgePage(PluginContext(ROOT), store=RemoteBridgeConfigStore(Path(tmp) / 'channels.json'))
+            self.addCleanup(page.shutdown)
+            with patch.object(page.facade, 'connect_channel') as connect:
+                for button, channel in ((page.erp_btn, 'figgo_erp_dev'), (page.prod_btn, 'figgo_erp_prod')):
+                    button.click()
+                    button.click()
+                    connect.assert_called_with(channel)
+                    self.assertTrue(page.facade.is_managed_channel(channel))
+            self.assertEqual(len(page._configs), 2)
+
     def test_plugin_manager_loads_and_registers_service(self):
         ctx = PluginContext(ROOT)
         manager = PluginManager(PLUGINS_DIR, ctx)

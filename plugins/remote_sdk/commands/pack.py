@@ -34,11 +34,12 @@ class PackCommand:
         for signal, handler in self.bindings:
             signal.disconnect(handler)
 
-    def start(self, msg_id, data):
-        if not re.fullmatch('[0-9a-f]{32}', msg_id) or not self.outbox.claim(msg_id):
+    def start(self, channel, msg_id, data):
+        key = (channel, msg_id)
+        if not re.fullmatch('[0-9a-f]{32}', msg_id) or not self.outbox.claim(key):
             return
         if self.task or self.executor.busy:
-            self.outbox.add(msg_id, 'rejected', reason='本机正在打包或暂停中')
+            self.outbox.add(key, 'rejected', reason='本机正在打包或暂停中')
             return
         try:
             if (set(data) != {'task_id', 'project_id', 'project_name', 'svn_url', 'publish_online'}
@@ -52,9 +53,9 @@ class PackCommand:
             preset, config, total = self.executor.prepare(url, data['publish_online'])
             self.total = seconds(total)
         except Exception:
-            self.outbox.add(msg_id, 'rejected', reason='请检查任务参数、SVN 地址及打包配置')
+            self.outbox.add(key, 'rejected', reason='请检查任务参数、SVN 地址及打包配置')
             return
-        self.task = msg_id
+        self.task = key
         self.started = time.monotonic()
         self.reported = set()
         try:
@@ -63,9 +64,9 @@ class PackCommand:
             started = False
         if not started:
             self.task = None
-            self.outbox.add(msg_id, 'rejected', reason='本机忙碌或流水线无法启动')
+            self.outbox.add(key, 'rejected', reason='本机忙碌或流水线无法启动')
             return
-        self.outbox.add(msg_id, 'estimate', total_sec=self.total)
+        self.outbox.add(key, 'estimate', total_sec=self.total)
 
     def revise(self, total):
         if self.task and seconds(total) != self.total:
@@ -79,6 +80,13 @@ class PackCommand:
         self.interval = None
         if status == 'running':
             self.interval = (label, details.get('started_at') or time.monotonic(), details.get('planned_seconds') or 0)
+        if name == 'COOK':
+            if 'cook_skipped' in self.reported:
+                return
+            if status == 'skipped' and not self.reported.intersection({'cook_start', 'cook_done'}):
+                self.outbox.add(self.task, 'cook_skipped', reason='本次无需单独执行自动 Cook')
+                self.reported.add('cook_skipped')
+                return
         event = self.milestones.get((name, status))
         if event and event not in self.reported:
             self.outbox.add(self.task, event, step=label)

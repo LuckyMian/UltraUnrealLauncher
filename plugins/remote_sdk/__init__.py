@@ -13,7 +13,7 @@ from .service import SDK
 
 
 class AutomationPlugin(LauncherPlugin):
-    info = PluginInfo('remote.sdk', '自动化 SDK', '云天明自动打包与任务回报', version='1.1', order=13)
+    info = PluginInfo('remote.sdk', '自动化 SDK', '云天明自动打包与任务回报', version='1.2', order=13)
     sdk = None
     box = None
     lock = None

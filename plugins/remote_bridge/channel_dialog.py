@@ -115,7 +115,7 @@ class ChannelConfigDialog(QDialog):
         self.channel_id_edit.setText(b.channel_id)
         self.name_edit.setText(b.name)
         self.url_edit.setText(b.url)
-        if b.channel_id == erp_dev.CHANNEL and b.url == erp_dev.ADDRESS:
+        if b.channel_id in erp_dev.TARGETS and b.url == erp_dev.ADDRESS:
             self.channel_id_edit.setReadOnly(True)
             self.url_edit.setReadOnly(True)
             self.token_edit.setEnabled(False)
@@ -145,7 +145,7 @@ class ChannelConfigDialog(QDialog):
         if not cid:
             QMessageBox.warning(self, "参数错误", "通道 ID 不能为空。")
             return
-        managed = cid == erp_dev.CHANNEL and url == erp_dev.ADDRESS
+        managed = cid in erp_dev.TARGETS and url == erp_dev.ADDRESS
         if not managed and not url.startswith(('ws://', 'wss://')):
             QMessageBox.warning(self, "参数错误", "WS 地址必须以 ws:// 或 wss:// 开头。")
             return
