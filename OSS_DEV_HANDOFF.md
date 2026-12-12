@@ -1,6 +1,8 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **致另一台开发主机 / 协作者（占用已释放）**：
+> 2026-12-12 开发占用中：自动打包步骤 11 跳过 SVN 未提交检查，保留还原元数据校验与手动瘦身检查。预计修改 auto_pack/orchestrator.py、oss_publisher/slimming/operations.py 和 SVN 后端、对应测试及版本文档。当前阶段：接口核对，其他工作区请暂缓修改上述范围。
+
+> **上次交接记录**：
 > 本主机已完成 **OSS 独立参考预设与「从参考预设新建」（`v1.7`）**，`oss_publisher` 已升级至 `v1.7` 并同步更新 `README.md`，新增 `tests/test_oss_reference_preset.py` 及相关回归测试（22/22）全部通过，当前跨主机占用已释放。
 
 ---
