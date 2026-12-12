@@ -43,7 +43,7 @@ class SDKTest(unittest.TestCase):
         self.path = root / 'tasks.db'
         self.box = Outbox(self.path)
         self.addCleanup(self.box.db.close)
-        self.sdk = SDK(self.transport, self.executor, self.box, {URL})
+        self.sdk = SDK(self.transport, self.executor, self.box)
         self.addCleanup(self.sdk.close)
         self.connect(ChannelState.CONNECTED)
         self.task = uuid4().hex
@@ -84,7 +84,7 @@ class SDKTest(unittest.TestCase):
         self.start(source='echo')
         self.assertFalse(self.events())
         for data in [dict(publish_online=1), dict(svn_url='https://a:b@svn.example.com/demo'),
-                     dict(svn_url=URL + '/other'), dict(command='x'), dict(project_id=3)]:
+                     dict(svn_url=URL + '/../other'), dict(command='x'), dict(project_id=3)]:
             self.start(uuid4().hex, **data)
         self.controller.paused = True
         self.start()

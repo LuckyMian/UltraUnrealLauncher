@@ -10,14 +10,14 @@ class SDK(QObject):
     received = Signal(str, object)
     changed = Signal(object)
 
-    def __init__(self, transport, executor, outbox, allowed, parent=None):
+    def __init__(self, transport, executor, outbox, parent=None):
         super().__init__(parent)
         self.transport = transport
         self.outbox = outbox
         self.executor = executor
         self.online = False
         self.closed = False
-        self.pack = PackCommand(executor, outbox, allowed) if executor else None
+        self.pack = PackCommand(executor, outbox) if executor else None
         self.routes = {('response', 'pack.ack'): outbox.ack}
         if self.pack:
             self.routes['command', 'pack.start'] = self.pack.start
@@ -33,7 +33,7 @@ class SDK(QObject):
 
     def refresh(self):
         fields = dict(machine_id=self.outbox.machine)
-        if self.pack and self.pack.allowed and self.executor.available():
+        if self.pack and self.executor.available():
             fields.update(pack_version=1, busy=self.executor.busy)
         self.transport.set_hello_fields(CHANNEL, fields)
 
@@ -65,7 +65,7 @@ class SDK(QObject):
     def status(self, busy):
         self.refresh()
         self.tick()
-        if self.pack and self.pack.allowed and self.executor.available():
+        if self.pack and self.executor.available():
             self.send(dict(type='event', topic='pack.status', source='uul', payload={'busy': busy}))
 
     def tick(self):

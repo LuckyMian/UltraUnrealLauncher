@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from .models import PipelineConfig, StepId
+from .models import PipelineConfig, StepId, publication_preset
 from .timing_estimator import estimate_pipeline_plan
 
 
@@ -39,7 +39,8 @@ class PackExecutor(QObject):
         preset = dict(matches[0] if matches else oss.preview_preset_from_reference(url)['preset'])
         if not Path(preset.get('project_root') or '').is_absolute() or not str(preset.get('local_store_dir') or '').strip():
             raise ValueError('缺少工程目录或本地存储目录')
-        preset.update(svn_url=url, enable_local_store=True, enable_cloud_store=online)
+        preset = publication_preset(preset, online)
+        preset['svn_url'] = url
         if online:
             preset['storage_provider'] = 'dogecloud'
         config = PipelineConfig(unattended=True, preset_id=preset.get('id', ''))

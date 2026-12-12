@@ -189,6 +189,10 @@ def serialize_enabled_steps(enabled_steps: dict[StepId, bool] | dict[str, bool] 
     return {step.name: bool(normalized[step]) for step in StepId}
 
 
+def publication_preset(preset: dict[str, Any], online: bool) -> dict[str, Any]:
+    return dict(preset, enable_local_store=True, enable_cloud_store=online) if preset else {}
+
+
 def resolve_oss_publish_targets(preset: dict[str, Any] | Any) -> tuple[bool, bool]:
     """解析 OSS 预设中的发布存储目标 (enable_local_store, enable_cloud_store)。
 

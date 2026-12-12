@@ -28,6 +28,7 @@ CONFIG_FIELDS = frozenset(
         "vcs_profile_name",
         "min_free_disk_gb",
         "auto_continue_after_preview",
+        "publish_online",
         "project_pull_only",
         "enabled_steps",
         "slim_mode",
@@ -55,6 +56,7 @@ def default_config_values() -> dict[str, Any]:
         "vcs_profile_name": "",
         "min_free_disk_gb": DEFAULT_MIN_FREE_DISK_GB,
         "auto_continue_after_preview": True,
+        "publish_online": False,
         "project_pull_only": False,
         "enabled_steps": serialize_enabled_steps(None),
         "slim_mode": DEFAULT_SLIM_MODE.value,
@@ -86,6 +88,10 @@ def _clean_single_config(raw: Any, *, require_id: bool = True) -> dict[str, Any]
             raise ValueError("auto_continue_after_preview 必须为布尔值")
         item["auto_continue_after_preview"] = val
 
+    if "publish_online" in raw:
+        if not isinstance(raw["publish_online"], bool):
+            raise ValueError("publish_online 必须为布尔值")
+        item["publish_online"] = raw["publish_online"]
     if "project_pull_only" in raw:
         val = raw["project_pull_only"]
         if type(val) is not bool:

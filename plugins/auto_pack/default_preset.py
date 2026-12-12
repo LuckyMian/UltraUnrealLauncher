@@ -94,6 +94,11 @@ class PresetDialog(QDialog):
         self.profile.setPlaceholderText("原配置不可用，请重新选择")
         self.profile.setCurrentIndex(self.profile.findData(cfg["vcs_profile_id"]))
         form.addRow("版本控制配置", self.profile)
+        self.publish = QComboBox()
+        source = self.page.publish_combo
+        self.publish.addItems([source.itemText(i) for i in range(source.count())])
+        self.publish.setCurrentIndex(int(cfg.get('publish_online', False)))
+        form.addRow('发布模式', self.publish)
         self.auto = QCheckBox(self.page.auto_continue_check.text())
         self.pull = QCheckBox(self.page.project_pull_only_check.text())
         self.auto.setChecked(cfg["auto_continue_after_preview"])
@@ -131,6 +136,7 @@ class PresetDialog(QDialog):
         cfg.update(vcs_profile_id=self.profile.currentData(),
                    vcs_profile_name=self.profile.currentText() if self.profile.currentData() else "",
                    auto_continue_after_preview=self.auto.isChecked(),
+                   publish_online=self.publish.currentIndex() == 1,
                    project_pull_only=self.pull.isChecked(), slim_mode=self.slim.currentData())
         for step, check in self.steps.items():
             cfg["enabled_steps"][step.name] = check.isChecked()

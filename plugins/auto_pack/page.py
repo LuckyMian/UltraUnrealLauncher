@@ -49,6 +49,7 @@ from .models import (
     SlimMode,
     StepId,
     normalize_slim_mode,
+    publication_preset,
     resolve_oss_publish_targets,
     serialize_enabled_steps,
 )
@@ -251,6 +252,9 @@ class AutoPackPage(QWidget):
         precheck_row.addWidget(self.min_disk_hint, 1)
         form.addRow("前置检查（磁盘空间）", precheck_row)
 
+        self.publish_combo = QComboBox()
+        self.publish_combo.addItems(["测试发布（仅本地）", "正式发布（本地 + 远端）"])
+        form.addRow("发布模式", self.publish_combo)
         aux_row = QHBoxLayout()
         aux_row.setContentsMargins(0, 0, 0, 0)
         aux_row.setSpacing(16)
@@ -376,6 +380,7 @@ class AutoPackPage(QWidget):
         self.quick_init_button.clicked.connect(self.quick_init_preset)
         self.preset_refresh.clicked.connect(self.refresh_presets)
         self.profile_refresh.clicked.connect(self.refresh_profiles)
+        self.publish_combo.currentIndexChanged.connect(self._update_preset_summary)
         self.preset_combo.currentIndexChanged.connect(self._preset_changed)
         self.profile_combo.currentIndexChanged.connect(self._profile_changed)
         self.start_button.clicked.connect(self.start_pipeline)
@@ -457,6 +462,7 @@ class AutoPackPage(QWidget):
         self._desired_vcs_profile_name = defaults["vcs_profile_name"]
         self.min_disk_spin.setValue(int(defaults["min_free_disk_gb"]))
         self.auto_continue_check.setChecked(bool(defaults["auto_continue_after_preview"]))
+        self.publish_combo.setCurrentIndex(int(defaults["publish_online"]))
         self.project_pull_only_check.setChecked(bool(defaults["project_pull_only"]))
         self.flowchart.set_enabled_steps(defaults["enabled_steps"])
         self.set_slim_mode(defaults["slim_mode"])
@@ -467,6 +473,7 @@ class AutoPackPage(QWidget):
         self.config_name_edit.setText(str(cfg.get("config_name") or ""))
         self.min_disk_spin.setValue(int(cfg.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
         self.auto_continue_check.setChecked(bool(cfg.get("auto_continue_after_preview", True)))
+        self.publish_combo.setCurrentIndex(int(cfg.get("publish_online", False)))
         self.project_pull_only_check.setChecked(bool(cfg.get("project_pull_only", False)))
         self.flowchart.set_enabled_steps(cfg.get("enabled_steps"))
         self.set_slim_mode(cfg.get("slim_mode", DEFAULT_SLIM_MODE.value))
@@ -509,6 +516,7 @@ class AutoPackPage(QWidget):
             "vcs_profile_name": profile_name,
             "min_free_disk_gb": max(0, int(self.min_disk_spin.value())),
             "auto_continue_after_preview": self.auto_continue_check.isChecked(),
+            "publish_online": self.publish_combo.currentIndex() == 1,
             "project_pull_only": self.project_pull_only_check.isChecked(),
             "enabled_steps": serialize_enabled_steps(self.flowchart.enabled_steps()),
             "slim_mode": self.selected_slim_mode().value,
@@ -779,7 +787,8 @@ class AutoPackPage(QWidget):
 
     def _selected_preset(self) -> dict[str, Any]:
         preset_id = self.preset_combo.currentData()
-        return next((dict(row) for row in self._presets if row.get("id") == preset_id), {})
+        row = next((row for row in self._presets if row.get("id") == preset_id), {})
+        return publication_preset(row, self.publish_combo.currentIndex() == 1)
 
     def _resolve_latest_preset(self) -> dict[str, Any]:
         """重新从 OSS 服务同步当前选中预设的最新配置，避免校验与启动读到过期缓存。"""
@@ -792,7 +801,7 @@ class AutoPackPage(QWidget):
         if preset_id:
             fresh = self._call(self._service("oss.publisher"), "get_preset", preset_id)
             if isinstance(fresh, dict) and fresh:
-                return dict(fresh)
+                return publication_preset(fresh, self.publish_combo.currentIndex() == 1)
         return preset
 
     @staticmethod
@@ -1241,6 +1250,7 @@ class AutoPackPage(QWidget):
                 button.setEnabled(not running)
         self.select_all_steps_button.setEnabled(not running)
         self.auto_continue_check.setEnabled(not running)
+        self.publish_combo.setEnabled(not running)
         self.project_pull_only_check.setEnabled(not running)
         self.flowchart.set_editing_enabled(not running)
         for radio in self._slim_mode_buttons.values():

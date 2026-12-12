@@ -20,10 +20,9 @@ class PackCommand:
     milestones = {('EDITOR_BUILD', 'success'): 'editor_done', ('RUNTIME_BUILD', 'success'): 'runtime_done',
                   ('COOK', 'running'): 'cook_start', ('COOK', 'success'): 'cook_done'}
 
-    def __init__(self, executor, outbox, allowed):
+    def __init__(self, executor, outbox):
         self.executor = executor
         self.outbox = outbox
-        self.allowed = allowed
         self.task = None
         self.interval = None
         self.bindings = [(executor.step, self.step), (executor.estimate, self.revise),
@@ -48,12 +47,12 @@ class PackCommand:
                     or not isinstance(data['project_name'], str)):
                 raise ValueError('参数无效')
             url = repository(data['svn_url'])
-            if url not in self.allowed or not self.executor.available():
-                raise ValueError('仓库未授权或依赖缺失')
+            if not self.executor.available():
+                raise ValueError('打包依赖缺失')
             preset, config, total = self.executor.prepare(url, data['publish_online'])
             self.total = seconds(total)
         except Exception:
-            self.outbox.add(msg_id, 'rejected', reason='请检查任务参数、本机 SVN 授权及打包配置')
+            self.outbox.add(msg_id, 'rejected', reason='请检查任务参数、SVN 地址及打包配置')
             return
         self.task = msg_id
         self.started = time.monotonic()
