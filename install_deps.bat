@@ -99,7 +99,7 @@ if errorlevel 1 (
 :verify
 echo.
 echo [2/2] 正在校验关键依赖模块...
-"%PROJECT_PYTHON%" -c "import PySide6, qframelesswindow, alibabacloud_oss_v2, boto3; print('[OK] PySide6, qframelesswindow, alibabacloud_oss_v2, boto3 全部导入成功')"
+"%PROJECT_PYTHON%" -c "import PySide6, qframelesswindow, alibabacloud_oss_v2, boto3, websockets; print('[OK] PySide6, qframelesswindow, alibabacloud_oss_v2, boto3, websockets 全部导入成功')"
 if errorlevel 1 (
     echo [错误] 依赖校验失败，请检查上方输出。
     set "EXIT_CODE=1"
