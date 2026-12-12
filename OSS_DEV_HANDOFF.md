@@ -1,5 +1,19 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
+> **当前占用中（2026-12-12）**：本主机正在为 `plugins/oss_publisher/` 实现 **「冷 DDC 检测 + 自动热复 Cook（锁定确定性基线）」**（计划升级至 `v1.10`）。
+> - **当前阶段**：开发中（即将开始代码实现与单元测试编写）
+> - **正在做什么**：在 `run_stage`（含 Cook）与 `run_cook`（全量 Cook）中解析 UE `LogCookStats` 的 DDC 统计（`StaticMesh Assets Built`、`Shader/MaterialShader/GlobalShader Assets Built`、`TotalPuts` / `TotalGetHitPct`），当检测到冷 DDC 现场构建时自动跳过 C++ 编译补跑一次热 DDC 复 Cook，避免首次 `1.0.0` 冷 DDC 产物与后续热 DDC 产物因 UE 5.x 序列化差异触发海量分包假变更；同步在预设、参考预设、CLI、Service、Worker 与 UI 增加可勾选开关 `recook_after_cold_ddc`（默认开启）。
+> - **预计改动文件范围**：
+>   - `plugins/oss_publisher/packer/cooker.py`
+>   - `plugins/oss_publisher/config_store.py`
+>   - `plugins/oss_publisher/service.py`
+>   - `plugins/oss_publisher/worker.py`
+>   - `plugins/oss_publisher/cli.py`
+>   - `plugins/oss_publisher/page.py`
+>   - `plugins/oss_publisher/__init__.py`、`plugins/oss_publisher/README.md`
+>   - `tests/test_oss_warm_ddc_recook.py`（新增）及受影响既有测试
+> - 其他工作区请暂缓修改上述文件，待本主机完成验证、更新本文档并推送释放占用后再继续。
+
 > 2026-12-12 已完成，占用已释放：OSS v1.9 支持本地存储历史版本补传云端，沿用覆盖和入口更新设置。插件加载、双存储与清单复用等 18 项测试通过，云端使用临时存储模拟。
 
 > 2026-12-12 已完成，占用已释放：自动打包 v1.10 步骤 11 跳过 SVN 状态扫描，OSS v1.8 保留还原元数据校验与手动瘦身检查。自动打包和瘦身测试共 62 项通过。
