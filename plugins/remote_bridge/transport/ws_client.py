@@ -27,6 +27,7 @@ from ..contracts.models import (
     now_iso,
 )
 from .codec import decode, encode
+from . import erp_dev
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +163,7 @@ class WsClientChannel(TransportChannel):
             source=source,
             payload={
                 "app": "UltraUnrealLauncher",
-                "plugin_version": "1.0",
+                "plugin_version": "1.1",
                 "hostname": hostname,
                 "channel_id": self.channel_id,
             },
@@ -234,7 +235,15 @@ class WsClientChannel(TransportChannel):
                 if ssl_ctx is not None:
                     connect_kwargs["ssl"] = ssl_ctx
 
-                async with connect(url, **connect_kwargs) as ws:
+                async with contextlib.AsyncExitStack() as stack:
+                    target = url
+                    if self.channel_id == erp_dev.CHANNEL and url == erp_dev.ADDRESS:
+                        sock, token = await stack.enter_async_context(erp_dev.open_erp())
+                        if self._stop_requested:
+                            break
+                        target = 'ws://127.0.0.1:8765/uul'
+                        connect_kwargs.update(sock=sock, proxy=None, additional_headers={'Authorization': 'Bearer ' + token})
+                    ws = await stack.enter_async_context(connect(target, **connect_kwargs))
                     self._ws = ws
                     self._reconnect_attempts = 0
                     self._connected_at = now_iso()

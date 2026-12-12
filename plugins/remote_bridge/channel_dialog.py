@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from .transport import erp_dev
 from uuid import uuid4
 
 from PySide6.QtWidgets import (
@@ -114,6 +115,12 @@ class ChannelConfigDialog(QDialog):
         self.channel_id_edit.setText(b.channel_id)
         self.name_edit.setText(b.name)
         self.url_edit.setText(b.url)
+        if b.channel_id == erp_dev.CHANNEL and b.url == erp_dev.ADDRESS:
+            self.channel_id_edit.setReadOnly(True)
+            self.url_edit.setReadOnly(True)
+            self.token_edit.setEnabled(False)
+            self.proxy_edit.setEnabled(False)
+            self.headers_edit.setEnabled(False)
         self.token_edit.setText(b.auth_token)
         idx = self.mode_combo.findData(b.outbound_mode)
         if idx >= 0:
@@ -138,7 +145,8 @@ class ChannelConfigDialog(QDialog):
         if not cid:
             QMessageBox.warning(self, "参数错误", "通道 ID 不能为空。")
             return
-        if not url or not (url.startswith("ws://") or url.startswith("wss://")):
+        managed = cid == erp_dev.CHANNEL and url == erp_dev.ADDRESS
+        if not managed and not url.startswith(('ws://', 'wss://')):
             QMessageBox.warning(self, "参数错误", "WS 地址必须以 ws:// 或 wss:// 开头。")
             return
         headers_text = self.headers_edit.toPlainText().strip()
