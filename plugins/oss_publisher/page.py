@@ -188,7 +188,7 @@ class WorkerJob(QObject):
         self._timeout_ms = 0
 
     LONG_OPERATIONS = frozenset({
-        'publish', 'pack', 'pack_dry_run', 'dry_run', 'scan', 'diff', 'verify',
+        'publish', 'upload_local', 'pack', 'pack_dry_run', 'dry_run', 'scan', 'diff', 'verify',
         'pack_and_publish', 'pack-and-publish', 'build_editor', 'cook', 'stage',
         'clean_cooked', 'slim_execute', 'slim_restore', 'slim_cleanup_svn',
     })
@@ -681,6 +681,7 @@ class OssPublisherPage(QWidget):
             ('build_editor', '编译工程 (Editor)'), ('cook_full', '全量 Cook'), ('cook_incremental', '增量 Cook'), ('stage', '构建运行时 (Build+Stage)'), ('pack_dry_run', '打包预览 (Dry-Run)'),
             ('pack', '仅本地打包'), ('pack_and_publish', '打包并发布'), ('scan', '预检扫描'), ('diff', '双版本 Diff'),
             ('dry_run', '试运行 (Dry-Run)'), ('publish', '开始发布'), ('verify', '远端校验 (Verify)'),
+            ('upload_local', '本地版本补传到云端'),
         ]
         for index, (key, text) in enumerate(operation_buttons):
             button = QPushButton(text)
@@ -1137,6 +1138,31 @@ class OssPublisherPage(QWidget):
         except (ValueError, OSError, RuntimeError) as exc:
             self._event({'event': 'error', 'message': str(exc), 'code': 'ERR_INVALID_ARGS'})
 
+    def _select_local_version(self, params):
+        from PySide6.QtWidgets import QInputDialog
+        from .core import contract as c
+        from .core.storage import FSStore
+
+        directory = self.fields['local_store_dir'].text().strip()
+        if not directory or not Path(directory).is_dir():
+            raise ValueError('请填写已有的本地存储目录')
+        params['local_store'] = directory
+        prefix = c.join_prefix(params['prefix'], 'manifests') + '/'
+        versions = sorted((Path(item.key).stem for item in FSStore(directory).list_objects(prefix)
+                           if item.key.endswith('.json') and not item.key.endswith('.meta.json')), reverse=True)
+        if not versions:
+            raise ValueError(f'未找到本地发布版本：{directory}/{prefix}')
+        version, ok = QInputDialog.getItem(self, '本地版本补传', '选择本地已发布版本', versions, 0, False)
+        if not ok:
+            return False
+        params['version'] = version
+        entry = '不更新渠道入口' if params['skip_latest'] else '将渠道入口切换到此版本'
+        overwrite = '允许覆盖同名版本' if params['force'] else '同名版本已存在时停止'
+        return QMessageBox.question(self, '确认补传到云端',
+            f"版本：{version}\n目标：{params['bucket']}/{params['prefix']}\n渠道：{params['channel']}，{entry}\n{overwrite}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
     def run_operation(self, operation):
         if self.job.busy or self._closing:
             return
@@ -1157,12 +1183,16 @@ class OssPublisherPage(QWidget):
             if operation in ('dry_run', 'publish', 'pack_and_publish', 'verify'):
                 if not params.get('enable_local_store') and not params.get('enable_cloud_store'):
                     raise ValueError('请至少勾选本地存储或云端存储')
-            if operation in ('publish', 'pack_and_publish') and params.get('enable_cloud_store'):
+            if operation == 'upload_local' and not params.get('enable_cloud_store'):
+                raise ValueError('请先勾选云端存储并配置补传目标')
+            if operation in ('publish', 'pack_and_publish', 'upload_local') and params.get('enable_cloud_store'):
                 if params['storage_provider'] == 'dogecloud':
                     if not params['bucket']:
                         raise ValueError('请填写多吉云标准型空间名称')
                 elif not all(params.get(key) for key in ('endpoint', 'region', 'bucket')):
                     raise ValueError('发布到云端需要完整的目标存储参数')
+            if operation == 'upload_local' and not self._select_local_version(params):
+                return
             if operation == 'verify':
                 params.pop('version', None)
                 if self.skip_latest.isChecked():

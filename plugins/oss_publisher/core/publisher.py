@@ -125,7 +125,8 @@ def parse_cdn_base_urls(value: str) -> list[str]:
     return clean_urls
 
 
-def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, cancel_event=None) -> PublishResult:
+def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, cancel_event=None,
+                    *, local_source: FSStore | None = None) -> PublishResult:
     def event(kind, **values):
         if on_event:
             on_event({'event': kind, **values})
@@ -139,21 +140,31 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
     if not config.latest_cache_control or any(ch in config.latest_cache_control for ch in '\r\n'):
         raise ValueError('latest 缓存头无效')
     cdn_base_urls = parse_cdn_base_urls(config.cdn_base_url)
-    root = Path(config.release_dir).absolute()
+    root = local_source.root if local_source else Path(config.release_dir).absolute()
     if isinstance(store, FSStore) and store.root.is_relative_to(root.resolve()):
         raise ValueError('本地对象存储必须放在 Release 目录之外')
     actual = lambda key: c.join_prefix(config.prefix, key)
     check_cancel(cancel_event)
-    event('phase', phase='scan', message='正在校验并扫描 Release 目录')
 
     def scan_progress(p):
         event('progress', phase=p.phase, completed=p.completed_files, total=p.total_files,
               bytes_done=p.hashed_bytes, bytes_total=p.total_bytes, speed_bps=0, current_item=p.current_path)
 
-    manifest = scan_dir(root, ScanOptions(config.version, project_name=config.project_name, channel=config.channel,
-        include_readme=config.include_readme, exclude_globs=config.exclude_globs,
-        preserved_user_dirs=config.preserved_user_dirs, created_at=config.created_at, allow_remote_reused_artifacts=True,
-        on_progress=scan_progress, cancel_event=cancel_event))
+    if local_source:
+        event('phase', phase='scan', message='正在读取本地版本清单')
+        manifest_bytes = local_source.get_bytes(actual(c.manifest_key_for_version(config.version)))
+        manifest = c.Manifest.from_dict(c.load_json(manifest_bytes))
+        manifest.validate()
+        if (manifest.version != config.version or manifest.channel != config.channel or
+                (config.project_name and config.project_name != manifest.project_name)):
+            raise ValueError('所选版本与本地清单的版本、工程或渠道不一致')
+    else:
+        event('phase', phase='scan', message='正在校验并扫描 Release 目录')
+        manifest = scan_dir(root, ScanOptions(config.version, project_name=config.project_name, channel=config.channel,
+            include_readme=config.include_readme, exclude_globs=config.exclude_globs,
+            preserved_user_dirs=config.preserved_user_dirs, created_at=config.created_at, allow_remote_reused_artifacts=True,
+            on_progress=scan_progress, cancel_event=cancel_event))
+        manifest_bytes = c.marshal_canonical_json(manifest)
     config.version = manifest.version
     manifest_key = c.manifest_key_for_version(config.version)
     latest_key = c.latest_key_for_channel(config.channel)
@@ -176,7 +187,7 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
         for future in as_completed(futures):
             check_cancel(cancel_event)
             f, meta = futures[future], future.result()
-            if getattr(f, "remote_reused", False):
+            if not local_source and getattr(f, "remote_reused", False):
                 if meta is None or meta.size != f.size:
                     raise PublishError(f"远端复用产物缺失或大小不一致: {f.path}", "ERR_MISSING_ARTIFACT", [f.path, f.size, getattr(meta, "size", None)])
                 reused += 1
@@ -185,7 +196,6 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
             else:
                 pending.append(f)
     pending.sort(key=lambda f: f.path)
-    manifest_bytes = c.marshal_canonical_json(manifest)
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise ValueError('manifest.json 超过客户端 64 MiB 读取上限，请减少分发文件数量')
     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
@@ -234,7 +244,7 @@ def publish_release(store: ObjectStore, config: PublishConfig, on_event=None, ca
         check_cancel(abort)
         # Stage a verified, private snapshot. An upstream rebuild during network
         # upload cannot silently place new bytes under an old content hash.
-        source = safe_source(root.resolve(), f.path)
+        source = safe_source(root.resolve(), actual(f.object_key) if local_source else f.path)
         before = source.stat()
         digest, size = hashlib.sha256(), 0
         with tempfile.TemporaryDirectory(prefix='releasetooss-upload-') as staging:

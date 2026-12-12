@@ -55,6 +55,36 @@ class TestOssDualStoreAndQuickInit(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = _ensure_qapp()
 
+    def test_upload_local_version(self):
+        from PySide6.QtWidgets import QMessageBox
+        from plugins.oss_publisher.core import contract as c
+        from plugins.oss_publisher.core.publisher import PublishConfig, publish_release
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local, cloud = FSStore(root / 'local'), FSStore(root / 'cloud')
+            publish_release(local, PublishConfig(_make_release(root), version='1.0.0', prefix='Demo'))
+            page = OssPublisherPage(PluginContext(project_root=root), storage=root / 'ui.json')
+            try:
+                page.tabs.setCurrentIndex(1)
+                page.tabs.setCurrentIndex(0)
+                page.fields['local_store_dir'].setText(str(local.root))
+                params = dict(prefix='Demo', channel='stable', bucket='test', force=False,
+                              skip_latest=True, enable_cloud_store=True)
+                with patch('PySide6.QtWidgets.QInputDialog.getItem', return_value=('1.0.0', True)) as pick, \
+                     patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
+                    self.assertTrue(page._select_local_version(params))
+                    self.assertEqual(pick.call_args.args[3], ['1.0.0'])
+                with patch('plugins.oss_publisher.worker.make_cloud_store', return_value=cloud):
+                    execute('upload_local', params, lambda e: None, threading.Event())
+                key = 'Demo/manifests/1.0.0.json'
+                self.assertEqual(cloud.get_bytes(key), local.get_bytes(key))
+                self.assertIsNone(cloud.head('Demo/' + c.latest_key_for_channel('stable')))
+                for record in c.load_json(local.get_bytes(key))['files']:
+                    obj = 'Demo/' + record['object_key']
+                    self.assertEqual(cloud.get_bytes(obj), local.get_bytes(obj))
+            finally:
+                page.shutdown()
+
     def test_config_store_legacy_and_dual_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)

@@ -344,9 +344,16 @@ def execute(operation, params, emit, cancel_event):
         if params.get('out'):
             Path(params['out']).write_text(report, encoding='utf-8')
         return {**summary.to_dict(), 'report': report}
-    if operation == 'publish':
+    if operation in ('publish', 'upload_local'):
         allowed = {f.name for f in fields(PublishConfig)}
+        if operation == 'upload_local':
+            if not params.get('enable_cloud_store') or not params.get('local_store'):
+                raise ValueError('补传需要本地存储目录和云端目标')
+            params['release_dir'] = params['local_store']
         config = PublishConfig(**{k: v for k, v in params.items() if k in allowed})
+        if operation == 'upload_local':
+            return publish_release(make_cloud_store(params), config, emit, cancel_event,
+                                   local_source=FSStore(params['local_store'])).to_dict()
         return _publish_to_stores(params, config, emit, cancel_event)
     if operation == 'build_editor':
         if not params.get('project_root'):
