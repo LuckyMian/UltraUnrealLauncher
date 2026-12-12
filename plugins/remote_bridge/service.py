@@ -17,6 +17,7 @@ from .contracts.models import (
 )
 from .qt_bridge import TransportQtBridge
 from .transport.runtime import AsyncioTransportRuntime
+from .transport import erp_dev
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,14 @@ class RemoteTransportFacade:
 
     def connect_channel(self, channel_id: str) -> bool:
         return self._runtime.connect_channel(channel_id)
+
+    def set_hello_fields(self, channel_id: str, fields: dict) -> None:
+        # 网络线程只读完整快照，不从该线程调用订阅方。
+        self._runtime.manager.hello_fields[channel_id] = dict(fields)
+
+    def is_managed_channel(self, channel_id: str) -> bool:
+        cfg = self._configs.get(channel_id)
+        return bool(cfg and cfg.enabled and channel_id == erp_dev.CHANNEL and cfg.url == erp_dev.ADDRESS)
 
     def disconnect_channel(self, channel_id: str) -> bool:
         return self._runtime.disconnect_channel(channel_id)

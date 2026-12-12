@@ -1,10 +1,15 @@
 # UUL 自动化 SDK 开发交接：云天明自动打包
 
-2026-12-12｜阶段：准备实施，待跨工作区通知。尚未修改业务代码或联调。
+2026-12-12｜阶段：客户端首版实现与模拟验证完成，释放开发占用。已通知 ERP DEV 机器人开发线程。尚未进行真实群、工程或在线发布联调。
 
-> 致 ERP DEV 与 UUL 并行协作者：本工作区准备新增 `plugins/remote_sdk/`、扩展 `plugins/remote_bridge/` 的通用连接接口及 `plugins/auto_pack/` 的执行服务，并补充 `tests/`。请避免并行修改这些接口。ERP 保持 `pack.v1` 不变，本轮不改 OSS 插件，不执行真实发布。
+## 本轮交付
 
-协议基线：Figgo-ERP-DevSrc 仓库 `docs/UUL_AUTO_PACK_HANDOFF.md`（`pack.v1`）。以下是开发计划，不代表客户端已支持远程打包。
+- `remote.sdk` 1.0：`__init__.py` 提供逐仓库授权与单实例锁，`service.py` 负责订阅和路由，`commands/pack.py` 处理命令和步骤事件，`event_outbox.py` 统一维护 SQLite 身份、任务与待确认事件。
+- `remote.bridge` 1.2：入口、页面、服务、契约模型与接口、运行时及 WebSocket 通道增加受管会话标记和 Hello 扩展。`auto.pack` 1.11：入口、`executor.py`、模型、编排器和页面提供 `auto_pack.executor`、工作副本保护、暂停恢复与目标核验。三个插件均已同步 README。未改 OSS、VCS、主程序或 ERP。
+- 验证：`tests/test_remote_sdk.py` 新增模拟测试，`tests/test_plugins.py` 更新实际导航顺序。最后一轮通信及 SDK 12 项、自动打包 45 项、导航及版本 6 项通过。此前 offscreen 全量 300 项中 294 项通过；独立复核通过 4 项，仍有 `test_log_panel` 默认可见性及 `test_window_layout` 折叠宽度 2 项未通过。
+- 联调前：重启 UUL，在自动化 SDK 页面授权受控工程的完整 SVN 地址并重连 ERP DEV。先验证测试包。正式包真实发布须另获授权。`invalid` 回报会保留并停止重试，需人工排查。
+
+协议基线：Figgo-ERP-DevSrc 仓库 `docs/UUL_AUTO_PACK_HANDOFF.md`（`pack.v1`）。以下保留原设计与验收约定，实际文件分工以上述交付记录为准。
 
 ## 工作区分工与预计改动
 

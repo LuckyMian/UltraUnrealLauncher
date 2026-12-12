@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -79,7 +79,14 @@ class RemoteBridgePage(QWidget):
         self.facade.set_configs(self._configs)
         self._refresh_channels_table()
         self._refresh_target_combo()
-        self.runtime.connect_auto_channels()
+        QTimer.singleShot(0, self, self._defer_connect)
+
+    def _defer_connect(self) -> None:
+        QTimer.singleShot(0, self, self._connect_after_scan)
+
+    def _connect_after_scan(self) -> None:
+        if self.runtime.running:
+            self.runtime.connect_auto_channels()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)

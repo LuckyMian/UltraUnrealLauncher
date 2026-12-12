@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import random
 import socket
@@ -45,8 +46,11 @@ class WsClientChannel(TransportChannel):
         on_outbound: OutboundCallback | None = None,
         on_state: StateCallback | None = None,
         queue_maxsize: int = 256,
+        hello_fields: dict[str, dict] | None = None,
     ) -> None:
         super().__init__(config)
+        self._hello_fields = hello_fields if hello_fields is not None else {}
+        self._managed = False
         self._on_inbound = on_inbound
         self._on_outbound = on_outbound
         self._on_state = on_state
@@ -162,8 +166,9 @@ class WsClientChannel(TransportChannel):
             topic="uul.online",
             source=source,
             payload={
+                **(self._hello_fields.get(self.channel_id, {}) if self._managed else {}),
                 "app": "UltraUnrealLauncher",
-                "plugin_version": "1.1",
+                "plugin_version": "1.2",
                 "hostname": hostname,
                 "channel_id": self.channel_id,
             },
@@ -202,6 +207,11 @@ class WsClientChannel(TransportChannel):
             self._received_count += 1
             self._last_active_at = now_iso()
             env, raw_text = decode(message, source=source_fallback)
+            if self._managed and isinstance(message, str) and env.type in ('command', 'response'):
+                # 宽松解码可替普通聊天补齐字段，受管消息必须由对端明确提供。
+                wire = json.loads(message)
+                env.managed_session = all(wire.get(key) == getattr(env, key)
+                                          for key in ('protocol', 'source', 'msg_id', 'type', 'topic'))
             if self._on_inbound is not None:
                 try:
                     self._on_inbound(self.channel_id, env, raw_text)
@@ -237,8 +247,10 @@ class WsClientChannel(TransportChannel):
 
                 async with contextlib.AsyncExitStack() as stack:
                     target = url
+                    self._managed = False
                     if self.channel_id == erp_dev.CHANNEL and url == erp_dev.ADDRESS:
                         sock, token = await stack.enter_async_context(erp_dev.open_erp())
+                        self._managed = True
                         if self._stop_requested:
                             break
                         target = 'ws://127.0.0.1:8765/uul'
@@ -249,10 +261,9 @@ class WsClientChannel(TransportChannel):
                     self._connected_at = now_iso()
                     self._last_active_at = self._connected_at
                     self._drain_queue()
-                    self._emit_state(ChannelState.CONNECTED, error="")
-
-                    if self.config.send_hello_on_connect:
+                    if self.config.send_hello_on_connect or self._managed:
                         await self._send_hello(ws)
+                    self._emit_state(ChannelState.CONNECTED, error="")
 
                     send_task = asyncio.create_task(self._send_loop(ws))
                     recv_task = asyncio.create_task(self._recv_loop(ws))

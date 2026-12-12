@@ -30,6 +30,7 @@ class ChannelManager:
         self._on_state = on_state
         self._configs: dict[str, ChannelConfig] = {}
         self._channels: dict[str, TransportChannel] = {}
+        self.hello_fields: dict[str, dict] = {}
         self._tasks: dict[str, asyncio.Task] = {}
 
     def _create_channel(self, config: ChannelConfig) -> TransportChannel:
@@ -37,6 +38,7 @@ class ChannelManager:
             return WsClientChannel(
                 config,
                 on_inbound=self._on_inbound,
+                hello_fields=self.hello_fields,
                 on_outbound=self._on_outbound,
                 on_state=self._on_state,
             )

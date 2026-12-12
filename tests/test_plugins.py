@@ -21,11 +21,18 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(window.manager.errors)
         self.assertEqual(
             [p.info.id for p in window.manager.loaded],
-            ["hardware.info", "engine.manager", "project.manager", "oss.publisher", "appearance.settings", "vcs.manager", "debug.info", "debug.actions"],
+            ["hardware.info", "engine.manager", "project.manager", "auto.pack", "oss.publisher", "appearance.settings",
+             "vcs.manager", "debug.info", "remote.bridge", "remote.sdk", "debug.actions"],
         )
-        self.assertEqual(window.menu.count(), 8)
+        self.assertEqual(window.menu.count(), 11)
         self.assertIs(window.pages.currentWidget(), window.home)
         self.assertEqual(window.menu.currentRow(), -1)
+        for index, plugin in enumerate(window.manager.loaded):
+            if plugin.info.id in ('remote.sdk', 'remote.bridge', 'auto.pack'):
+                window.menu.setCurrentRow(index)
+                app.processEvents()
+                self.assertIs(window.pages.currentWidget(), plugin.widget)
+        window.home_button.click()
         self.assertTrue(window.grab().save(str(ROOT / "logs" / "home-window.png")))
         debug_index = next(i for i, plugin in enumerate(window.manager.loaded) if plugin.info.id == "debug.actions")
         window.home.module_buttons[debug_index].click()

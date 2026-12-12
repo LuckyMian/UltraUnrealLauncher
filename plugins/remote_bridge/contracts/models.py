@@ -57,6 +57,7 @@ class Envelope:
     msg_id: str = field(default_factory=new_msg_id)
     timestamp: str = field(default_factory=now_iso)
     protocol: str = PROTOCOL
+    managed_session: bool = field(default=False, init=False, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {

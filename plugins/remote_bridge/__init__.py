@@ -13,7 +13,7 @@ class RemoteBridgePlugin(LauncherPlugin):
         id="remote.bridge",
         name="远程通信桥接",
         description="基于 WebSocket 长连接的双向通信桥梁（支持多通道、自动重连与服务订阅）",
-        version="1.1",
+        version="1.2",
         order=12,
     )
 

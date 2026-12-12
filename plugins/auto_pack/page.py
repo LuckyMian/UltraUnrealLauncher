@@ -165,6 +165,7 @@ class AutoPackPage(QWidget):
         self._active_step: StepId | None = None
         self._active_step_started_mono: float | None = None
         self._active_sub_progress: dict[str, Any] | None = None
+        self._reported_progress = None
         self._timing_timer = QTimer(self)
         self._timing_timer.setInterval(200)
         self._timing_timer.timeout.connect(self._on_timing_tick)
@@ -947,6 +948,9 @@ class AutoPackPage(QWidget):
 
     @Slot()
     def continue_pipeline(self) -> None:
+        if self.orchestrator.paused and self.orchestrator._last_config.unattended:
+            self.orchestrator.continue_current()
+            return
         preset = self._resolve_latest_preset() or self.orchestrator._last_preset
         if not preset:
             return
@@ -979,8 +983,8 @@ class AutoPackPage(QWidget):
 
     @Slot()
     def cancel_pipeline(self) -> None:
-        self.orchestrator.cancel()
         self._update_status_card("正在取消任务…", "取消中", "#f2cc60", "#e4ae52", "正在安全中止当前执行步骤，请稍候…")
+        self.orchestrator.cancel()
 
     @Slot(int)
     def _select_step(self, step: int) -> None:
@@ -1092,6 +1096,9 @@ class AutoPackPage(QWidget):
             current_sub_progress=self._active_sub_progress,
         )
         self.timing_widget.apply_snapshot(snapshot)
+        if snapshot.sub_progress_calibrated and self._active_sub_progress is not self._reported_progress:
+            self._reported_progress = self._active_sub_progress
+            self.orchestrator.calibrated.emit(snapshot.effective_planned_total_sec)
         cur_rem = (
             snapshot.current_step_planned_sec - snapshot.current_step_elapsed_sec
             if snapshot.current_step is not None and snapshot.current_step_planned_sec > 0.05
@@ -1211,7 +1218,10 @@ class AutoPackPage(QWidget):
             badge_text, text_color, accent_color = _STATUS_ZH[node_st]
             title = interrupted_label or f"自动打包{badge_text}"
             self._update_status_card(title, badge_text, text_color, accent_color, msg)
-            self._show_interrupt_dialog(result)
+            if not getattr(self.orchestrator._last_config, "unattended", False):
+                self._show_interrupt_dialog(result)
+            else:
+                self.continue_button.setEnabled(self.orchestrator.paused)
 
     @Slot(str, str)
     def _log(self, message: str, level: str) -> None:
@@ -1220,6 +1230,9 @@ class AutoPackPage(QWidget):
 
     @Slot(bool)
     def _running_changed(self, running: bool) -> None:
+        if running and self.orchestrator._last_config.unattended:
+            self.flowchart.reset()
+            self._reset_timing_ui()
         self.config_combo.setEnabled(not running)
         for button in self.config_buttons:
             if button is self.delete_config_button:
@@ -1236,7 +1249,10 @@ class AutoPackPage(QWidget):
         self.profile_combo.setEnabled(not running and self._service("vcs.profiles") is not None)
         self.start_button.setEnabled(not running and bool(self._presets))
         self.diagnostic_button.setEnabled(not running and bool(self._presets))
-        self.cancel_button.setEnabled(running)
+        self.cancel_button.setEnabled(running or self.orchestrator.paused)
+        if self.orchestrator.paused and self.orchestrator._last_config.unattended:
+            self.start_button.setEnabled(False)
+            self.diagnostic_button.setEnabled(False)
         if running:
             self.continue_button.setEnabled(False)
 

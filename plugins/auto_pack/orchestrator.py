@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import threading
+import subprocess
 import time
 from typing import Any
 from uuid import uuid4
@@ -389,6 +390,13 @@ class _PipelineTask(QObject):
             project_decision = decide_project_sync(state, pull_only=pull_only)
             checker = self._service("vcs.checker")
             restored_project = False
+            if cfg.unattended:
+                root = Path(preset["project_root"])
+                if root.exists() and any(root.iterdir()) and (
+                    not state.get("has_svn") or not state.get("has_uproject")
+                ):
+                    self._finish(False, NodeStatus.PAUSED, "目录非空且工程不完整，请手动检查后继续", interrupted_step=StepId.PROJECT_SYNC)
+                    return
             if project_decision.action in {"slim_restore", "revert_and_update"}:
                 self._log(
                     "检测到项目被清理/缺少核心文件，先执行 SVN 还原（slim_restore / svn revert -R）再继续同步远端…",
@@ -407,7 +415,20 @@ class _PipelineTask(QObject):
                 project_decision = decide_project_sync(state, pull_only=pull_only)
             if project_decision.action in {"revert_and_update", "ready", "update", "cleanup_and_reinspect", "pause"} and checker is not None:
                 root = str(state.get("project_root") or preset.get("project_root") or "")
-                checked = self._call(checker, "inspect_svn_repo", root, include_remote=True) or state
+                if cfg.unattended:
+                    # 状态检查不提供仓库 URL；用同一个 SVN 客户端核对实际工作副本。
+                    exe = self._call(checker, "get_svn_executable")
+                    info = subprocess.run([exe, "info", "--show-item", "url", "--non-interactive", "--", root],
+                                          capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if info.returncode or info.stdout.decode().strip().rstrip("/") != preset["svn_url"].rstrip("/"):
+                        self._finish(False, NodeStatus.FAILED, "工作副本与任务仓库不一致", interrupted_step=StepId.PROJECT_SYNC)
+                        return
+                checked = self._call(checker, "inspect_svn_repo", root, include_remote=True)
+                if cfg.unattended and (not checked or not checked.get("ok") or not checked.get("clean") or checked.get("local_changes")
+                                       or checked.get("conflicts") or checked.get("locked")):
+                    self._finish(False, NodeStatus.PAUSED, "请检查 SVN 状态及本地修改后继续", interrupted_step=StepId.PROJECT_SYNC)
+                    return
+                checked = checked or state
                 local_changes = list(checked.get("local_changes") or []) if isinstance(checked, dict) else []
                 # 若工作副本缺失文件（状态全为 '!' missing 且无其他修改），自动先执行 SVN 还原再重新检查
                 if local_changes and all(
@@ -652,6 +673,9 @@ class _PipelineTask(QObject):
         else:
             publish_decision = decide_publish(cfg.pack_mode.value, preset)
             if publish_decision.action != "publish":
+                if cfg.unattended:
+                    self._finish(False, NodeStatus.FAILED, "未完成要求的发布步骤", interrupted_step=StepId.PUBLISH)
+                    return
                 self._set_step(StepId.PUBLISH, publish_decision.status, publish_decision.reason, version=version, **publish_decision.details)
                 done_msg = (
                     f"本地打包完成（版本 {version or '未知'}；{publish_decision.reason}）"
@@ -679,6 +703,9 @@ class _PipelineTask(QObject):
                     target_keys = [str(k) for k in raw_targets.keys()]
                 elif isinstance(raw_targets, (list, tuple)):
                     target_keys = [str(k) for k in raw_targets]
+                if cfg.unattended and set(target_keys) != ({"local", "cloud"} if preset["enable_cloud_store"] else {"local"}):
+                    self._finish(False, NodeStatus.FAILED, "发布结果与要求的存储目标不一致", interrupted_step=StepId.PUBLISH)
+                    return
                 if target_keys:
                     target_labels = {"local": "本地存储", "cloud": "云端存储"}
                     target_summary = " + ".join(target_labels.get(k, k) for k in target_keys)
@@ -862,6 +889,7 @@ class AutoPackOrchestrator(QObject):
     log_message = Signal(str, str)
     completed = Signal(dict)
     running_changed = Signal(bool)
+    calibrated = Signal(float)
 
     def __init__(self, context, parent=None, *, timing_store: TimingLogStore | None = None) -> None:
         super().__init__(parent)
@@ -873,14 +901,16 @@ class AutoPackOrchestrator(QObject):
         self.pipeline: PipelineContext | None = None
         self._last_config: PipelineConfig | None = None
         self._last_preset: dict[str, Any] = {}
+        self.paused = False
 
     @property
     def running(self) -> bool:
         return self.thread is not None and self.thread.isRunning()
 
     def start(self, preset: dict[str, Any], config: PipelineConfig | None = None, *, diagnostic: bool = False) -> bool:
-        if self.running:
+        if self.thread is not None or (self.paused and self._last_config.unattended):
             return False
+        self.paused = False
         self.cancel_event.clear()
         self._last_config = config or PipelineConfig()
         self._last_preset = dict(preset or {})
@@ -909,6 +939,11 @@ class AutoPackOrchestrator(QObject):
     def continue_current(self, config: PipelineConfig | None = None, preset: dict[str, Any] | None = None) -> bool:
         if self.running or not self.pipeline:
             return False
+        if self._last_config.unattended:
+            if not self.paused or self.thread is not None:
+                return False
+            self.paused = False
+            return self.start(self._last_preset, self._last_config)
         effective_preset = dict(preset) if preset else self._last_preset
         return self.start(effective_preset, config or self._last_config)
 
@@ -917,8 +952,15 @@ class AutoPackOrchestrator(QObject):
 
     def cancel(self) -> None:
         self.cancel_event.set()
+        if self.paused and self.thread is None:
+            self.paused = False
+            self.completed.emit(dict(ok=False, status="failed", message="任务已取消"))
+            self.running_changed.emit(False)
 
     def _completed(self, result: dict) -> None:
+        self.paused = result.get("status") == "paused" and not self.cancel_event.is_set()
+        if self.cancel_event.is_set() and self._last_config.unattended:
+            result = dict(result, ok=False, status="failed")
         self.completed.emit(result)
 
     def _thread_finished(self) -> None:

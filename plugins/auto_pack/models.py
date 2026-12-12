@@ -232,6 +232,7 @@ class StepValidationResult:
 
 @dataclass(slots=True)
 class PipelineConfig:
+    unattended: bool = field(default=False, kw_only=True)
     preset_id: str = ""
     vcs_profile_id: str = ""
     pack_mode: PackMode = PackMode.PUBLISH
