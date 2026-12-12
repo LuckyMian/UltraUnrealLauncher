@@ -263,9 +263,14 @@ def run_slim_execute(
     report = None
 
     if needs_svn_guard:
+        auto_pack = params.get('auto_pack_skip_svn_status') is True
         if emit:
-            emit({'event': 'log', 'level': 'info', 'message': '正在执行瘦身前 SVN 安全预检…'})
-        report = backend.check_status(root, rel_dir, emit=emit, cancel_event=cancel_event)
+            message = '自动打包步骤 11：跳过未提交检查，仅记录 SVN 还原信息。' if auto_pack else '正在执行瘦身前 SVN 安全预检…'
+            emit({'event': 'log', 'level': 'info', 'message': message})
+        if auto_pack:
+            report = backend.read_restore_info(root, rel_dir, cancel_event=cancel_event)
+        else:
+            report = backend.check_status(root, rel_dir, emit=emit, cancel_event=cancel_event)
         if report.vcs_type == 'git':
             raise SlimError(report.error or '检测到 Git 仓库：Git 项目瘦身检查暂未实现，本期仅支持 SVN。', 'ERR_GIT_UNSUPPORTED')
         if report.vcs_type != 'svn':
@@ -273,7 +278,7 @@ def run_slim_execute(
                 '未检测到 SVN 仓库，禁止删除核心项目内容、release 或 .svn（避免无法还原）。',
                 'ERR_NO_SVN',
             )
-        if not report.clean:
+        if not auto_pack and not report.clean:
             raise SlimError(
                 f'检测到 {len(report.dirty_items)} 项未提交改动（含 release {report.release_dirty_count} 项），已硬拦截瘦身操作。',
                 'ERR_SVN_DIRTY',

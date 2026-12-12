@@ -158,6 +158,24 @@ class OssSlimmingCoreTests(unittest.TestCase):
             self.assertTrue((proj / 'DemoGame.uproject').is_file())
             self.assertTrue((proj / 'release' / 'v1.0' / 'PakManifest.json').is_file())
 
+    def test_auto_pack_slim_skips_status_but_requires_restore_url(self):
+        with TemporaryDirectory() as tmp:
+            proj = _make_sample_project(Path(tmp), with_svn=True)
+            params = {'project_root': str(proj), 'records_path': str(Path(tmp) / 'records.json'),
+                      'categories': [CAT_SAVED, CAT_RELEASE, CAT_PROJECT_CONTENT],
+                      'auto_pack_skip_svn_status': True}
+            with patch.object(SvnSlimBackend, '_require_svn', return_value='svn'), \
+                 patch.object(SvnSlimBackend, 'get_info', return_value={}) as info, \
+                 patch.object(SvnSlimBackend, 'check_status', side_effect=AssertionError):
+                with self.assertRaises(SlimError) as exc:
+                    run_slim_execute(params)
+                self.assertEqual(exc.exception.code, 'ERR_MISSING_SVN_URL')
+                self.assertTrue((proj / 'Content').exists())
+                info.return_value = {'url': 'https://svn.example.com/repos/DemoGame'}
+                run_slim_execute(params)
+                self.assertFalse((proj / 'Content').exists())
+                self.assertTrue((proj / '.svn').exists())
+
     def test_dirty_svn_hard_intercept_blocks_until_clean_then_slim(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp)

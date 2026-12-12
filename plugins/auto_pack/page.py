@@ -36,6 +36,7 @@ from .config_store import (
     import_config_file,
 )
 from .decision import validate_pipeline_steps
+from .default_preset import PresetDialog, reference_api
 from .flowchart_widget import FlowchartWidget
 from .models import (
     DEFAULT_MIN_FREE_DISK_GB,
@@ -187,12 +188,16 @@ class AutoPackPage(QWidget):
         self.config_combo = QComboBox()
         config_bar.addWidget(self.config_combo, 1)
         self.new_config_button = QPushButton("新建配置")
+        self.from_default_button = QPushButton("从默认预设创建")
+        self.edit_default_button = QPushButton("编辑默认预设")
         self.save_config_button = QPushButton("保存配置")
         self.export_config_button = QPushButton("另存为配置…")
         self.import_config_button = QPushButton("从文件读取配置…")
         self.delete_config_button = QPushButton("删除配置")
         self.config_buttons = [
             self.new_config_button,
+            self.from_default_button,
+            self.edit_default_button,
             self.save_config_button,
             self.export_config_button,
             self.import_config_button,
@@ -358,6 +363,8 @@ class AutoPackPage(QWidget):
         root_layout.addWidget(slim_box)
 
     def _connect_signals(self) -> None:
+        self.from_default_button.clicked.connect(lambda: self._open_default_dialog(False))
+        self.edit_default_button.clicked.connect(lambda: self._open_default_dialog(True))
         self.config_combo.currentIndexChanged.connect(self._select_config)
         self.new_config_button.clicked.connect(self.new_config)
         self.save_config_button.clicked.connect(self.save_config)
@@ -384,6 +391,12 @@ class AutoPackPage(QWidget):
         self.orchestrator.log_message.connect(self._log)
         self.orchestrator.completed.connect(self._completed)
         self.orchestrator.running_changed.connect(self._running_changed)
+
+    def _open_default_dialog(self, edit: bool) -> None:
+        self.refresh_profiles()
+        dialog = PresetDialog(self, edit=edit)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _service(self, name: str):
         try:
@@ -672,6 +685,7 @@ class AutoPackPage(QWidget):
 
     def refresh_presets(self) -> None:
         service = self._service("oss.publisher")
+        self.from_default_button.setVisible(reference_api(service) is not None)
         current_selected_id = str(self.preset_combo.currentData() or "")
         self._presets = list(self._call(service, "list_presets") or [])
         self.preset_combo.blockSignals(True)

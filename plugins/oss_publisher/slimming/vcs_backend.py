@@ -333,14 +333,8 @@ class SvnSlimBackend(VcsSlimBackend):
             raise SlimError(f'获取 SVN 信息失败：{err.strip() or out.strip()}', 'ERR_SVN_INFO')
         return parse_svn_info_xml(out)
 
-    def check_status(
-        self,
-        project_root: Path,
-        release_dir: Path,
-        *,
-        emit: Callable[[dict], None] | None = None,
-        cancel_event: threading.Event | None = None,
-    ) -> SvnCheckReport:
+    def read_restore_info(self, project_root: Path, release_dir: Path, *,
+                          cancel_event: threading.Event | None = None) -> SvnCheckReport:
         if not project_root.is_dir():
             return SvnCheckReport(vcs_type='none', error=f'项目目录不存在：{project_root}')
 
@@ -359,6 +353,30 @@ class SvnSlimBackend(VcsSlimBackend):
 
         svn_exe = self._require_svn()
         info = self.get_info(project_root, cancel_event=cancel_event)
+        report = SvnCheckReport(
+            vcs_type='svn', svn_exe=svn_exe, clean=False,
+            wc_root=info.get('wc_root') or str(project_root),
+            svn_url=info.get('url', ''), repo_root=info.get('repo_root', ''),
+            revision=info.get('revision', ''),
+        )
+        if not is_subpath(release_dir, project_root) and (release_dir / '.svn').is_dir():
+            rel_info = self.get_info(release_dir, cancel_event=cancel_event)
+            report.release_wc_root = rel_info.get('wc_root') or str(release_dir)
+            report.release_svn_url = rel_info.get('url', '')
+        return report
+
+    def check_status(
+        self,
+        project_root: Path,
+        release_dir: Path,
+        *,
+        emit: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> SvnCheckReport:
+        report = self.read_restore_info(project_root, release_dir, cancel_event=cancel_event)
+        if report.vcs_type != 'svn':
+            return report
+        svn_exe = report.svn_exe
         code, out, err = run_svn_command(
             svn_exe,
             ['status', '--xml', '--non-interactive', str(project_root)],
@@ -370,16 +388,7 @@ class SvnSlimBackend(VcsSlimBackend):
         dirty_items, has_locked = parse_svn_status_xml(out, project_root, project_root, release_dir)
 
         # 若 release_dir 位于 project_root 外部且本身是独立 SVN 工作副本，也一并检查
-        release_wc_root = ''
-        release_svn_url = ''
-        if (
-            release_dir.is_dir()
-            and not is_subpath(release_dir, project_root)
-            and (release_dir / '.svn').is_dir()
-        ):
-            rel_info = self.get_info(release_dir, cancel_event=cancel_event)
-            release_wc_root = rel_info.get('wc_root') or str(release_dir)
-            release_svn_url = rel_info.get('url', '')
+        if report.release_wc_root:
             rel_code, rel_out, rel_err = run_svn_command(
                 svn_exe,
                 ['status', '--xml', '--non-interactive', str(release_dir)],
@@ -393,21 +402,11 @@ class SvnSlimBackend(VcsSlimBackend):
             dirty_items.extend(rel_dirty)
             has_locked = has_locked or rel_locked
 
-        release_dirty_count = sum(1 for item in dirty_items if item.in_release)
-        return SvnCheckReport(
-            vcs_type='svn',
-            svn_exe=svn_exe,
-            wc_root=info.get('wc_root') or str(project_root),
-            svn_url=info.get('url', ''),
-            repo_root=info.get('repo_root', ''),
-            revision=info.get('revision', ''),
-            release_wc_root=release_wc_root,
-            release_svn_url=release_svn_url,
-            clean=(len(dirty_items) == 0 and not has_locked),
-            locked=has_locked,
-            dirty_items=dirty_items,
-            release_dirty_count=release_dirty_count,
-        )
+        report.release_dirty_count = sum(1 for item in dirty_items if item.in_release)
+        report.clean = not dirty_items and not has_locked
+        report.locked = has_locked
+        report.dirty_items = dirty_items
+        return report
 
     def cleanup_repository(
         self,

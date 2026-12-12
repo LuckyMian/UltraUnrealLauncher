@@ -16,6 +16,7 @@ from launcher.plugin_api import PluginContext
 from launcher.plugin_manager import PluginManager
 from plugins.auto_pack.config_store import AutoPackConfigStore, export_config_file, import_config_file
 from plugins.auto_pack.decision import decide_pre_publish, decide_publish
+from plugins.auto_pack.default_preset import PresetDialog, create_from_default
 from plugins.auto_pack.flowchart_widget import FlowchartWidget, STATUS_DOT_COLORS
 from plugins.auto_pack.models import (
     DEFAULT_MIN_FREE_DISK_GB,
@@ -74,6 +75,58 @@ class _FakeWorkerJob(QObject):
 
 
 class AutoPackPluginTests(unittest.TestCase):
+    def test_default_preset_dialog_and_oss(self):
+        from plugins.oss_publisher.service import OssPublisherService
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict('os.environ', {'LOCAPACHPATH': temp}):
+            oss = OssPublisherService(lambda: None, storage=Path(temp) / 'oss.json')
+            vcs = {'list_profiles': lambda: [{'id': 'v', 'name': '外部仓库'}]}
+            ctx = _Context(ROOT, {'oss.publisher': oss, 'vcs.profiles': vcs})
+            storage = Path(temp) / 'auto.json'
+            page = AutoPackPage(ctx, storage=storage)
+            self.addCleanup(page.shutdown)
+            editor = PresetDialog(page, edit=True)
+            editor.profile.setCurrentIndex(1)
+            editor.auto.setChecked(False)
+            editor.pull.setChecked(True)
+            self.assertEqual(len(editor.steps), 11)
+            for step, check in editor.steps.items():
+                check.setChecked(bool(step.value % 2))
+            editor.slim.setCurrentIndex(editor.slim.findData(SlimMode.KEEP_SVN_ONLY.value))
+            with mock.patch.object(QMessageBox, 'warning', side_effect=AssertionError):
+                editor.accept()
+                dialog = PresetDialog(page, edit=False)
+                dialog.url.setText('https://host/svn/GameA')
+                dialog.accept()
+            self.assertEqual(page.config_name_edit.text(), 'GameA')
+            self.assertEqual(page.profile_combo.currentData(), 'v')
+            self.assertFalse(page.auto_continue_check.isChecked())
+            self.assertTrue(page.project_pull_only_check.isChecked())
+            self.assertEqual(page.selected_slim_mode(), SlimMode.KEEP_SVN_ONLY)
+            for step, check in editor.steps.items():
+                self.assertEqual(page.flowchart.enabled_steps()[step], check.isChecked())
+            reloaded = AutoPackConfigStore(storage)
+            self.assertEqual(reloaded.default_preset, page.store.default_preset)
+            self.assertEqual(reloaded.configs[0]['oss_preset_id'], oss.list_presets()[0]['id'])
+            other = AutoPackConfigStore(Path(temp) / 'other.json')
+            cfg, reused = create_from_default(other, oss, [], 'GameA', 'https://host/svn/Other')
+            self.assertTrue(reused)
+            self.assertEqual(cfg['oss_preset_id'], page.preset_combo.currentData())
+            self.assertEqual(len(oss.list_presets()), 1)
+            self.assertEqual(oss.list_presets()[0]['svn_url'], 'https://host/svn/GameA')
+
+    def test_default_preset_validation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = AutoPackConfigStore(Path(temp) / 'auto.json')
+            oss = mock.Mock()
+            with self.assertRaisesRegex(ValueError, 'SVN'):
+                create_from_default(store, oss, [], 'Game', '  ')
+            store.default_preset['vcs_profile_id'] = 'missing'
+            with self.assertRaisesRegex(ValueError, '版本控制'):
+                create_from_default(store, oss, [], 'Game', 'https://host/svn/Game')
+            oss.create_preset_from_reference.assert_not_called()
+            self.assertFalse(store.configs)
+
     def test_plugin_is_discovered(self):
         context = _Context(ROOT)
         manager = PluginManager(ROOT / "plugins", context)
@@ -480,6 +533,7 @@ class AutoPackPluginTests(unittest.TestCase):
         slim_calls2 = [params for op, params in calls2 if op == "slim_execute"]
         self.assertEqual(slim_calls2[0]["categories"], ["saved", "release", "project_content"])
         self.assertFalse(slim_calls2[0]["preserve_pak_manifest"])
+        self.assertIs(slim_calls2[0]["auto_pack_skip_svn_status"], True)
         self.assertTrue(result2["ok"])
         self.assertEqual(pipeline2.step_states[StepId.SLIM].status, NodeStatus.SUCCESS)
 
@@ -500,7 +554,7 @@ class AutoPackPluginTests(unittest.TestCase):
             PackMode.PUBLISH,
             enabled_steps=steps,
             slim_mode=SlimMode.KEEP_SVN_ONLY,
-            slim_result={"ok": False, "error": "检测到未提交改动，已硬拦截瘦身操作"},
+            slim_result={"ok": False, "error": "瘦身还原元数据落盘校验失败"},
         )
         self.assertFalse(result4["ok"])
         self.assertEqual(result4["interrupted_step"], int(StepId.SLIM))

@@ -173,6 +173,7 @@ class AutoPackConfigStore:
         self.storage_error = False
         self.migrated_from_legacy = False
         self.configs = []
+        self.default_preset = default_config_values()
         self.last_config_id = ""
         if not self.storage.exists():
             return
@@ -194,6 +195,7 @@ class AutoPackConfigStore:
                 if type(value.get("schema_version")) is not int or value["schema_version"] != SCHEMA_VERSION:
                     raise ValueError("不支持的配置格式版本")
                 self.configs = self._clean(value.get("configs"))
+                self.default_preset = _clean_single_config(value.get("default_preset", {}), require_id=False)
                 last_id = value.get("last_config_id", "")
                 if not isinstance(last_id, str):
                     raise ValueError("最后选用配置 ID 无效")
@@ -217,6 +219,7 @@ class AutoPackConfigStore:
         payload = {
             "schema_version": SCHEMA_VERSION,
             "configs": configs,
+            "default_preset": _clean_single_config(self.default_preset, require_id=False),
             "last_config_id": self.last_config_id,
         }
         raw = (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")

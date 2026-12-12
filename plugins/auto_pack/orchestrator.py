@@ -713,6 +713,7 @@ class _PipelineTask(QObject):
                 return
             self._set_step(StepId.SLIM, NodeStatus.RUNNING, slim_decision.reason, **slim_decision.details)
             slim_overrides = {
+                "auto_pack_skip_svn_status": True,
                 "categories": list(slim_decision.details["categories"]),
                 "preserve_pak_manifest": bool(slim_decision.details.get("preserve_pak_manifest", False)),
             }
