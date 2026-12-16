@@ -23,7 +23,7 @@ from plugins.oss_publisher.core.verify import verify_remote
 from plugins.oss_publisher.core.remote_ops import (
     execute_remote_delete, execute_remote_prune, plan_remote_delete, plan_remote_prune,
 )
-from plugins.oss_publisher.packer import PackError, PackRequest, run_pack_pipeline
+from plugins.oss_publisher.packer import PackError, PackRequest, resolve_baseline_version, run_pack_pipeline
 from plugins.oss_publisher.packer.cooker import (
     BuildRequest, CookRequest, StageRequest,
     clean_cooked_dir, inspect_cooked_dir, run_build_editor, run_cook, run_stage,
@@ -226,7 +226,7 @@ def _normal_params(params):
             values[dest] = values.pop(source)
     for name in ('dry_run', 'skip_latest', 'force', 'include_readme', 'markdown', 'follow_symlinks',
                  'allow_shadowed_deletes', 'force_full_hash', 'verify_after_publish',
-                 'enable_local_store', 'enable_cloud_store'):
+                 'enable_local_store', 'enable_cloud_store', 'baseline_probe_done', 'include_cloud'):
         if name in values and type(values[name]) is not bool:
             raise ValueError(f'{name} 必须是布尔值')
     for name in ('workers', 'concurrency', 'max_attempts', 'split_size_mb'):
@@ -269,16 +269,57 @@ def execute(operation, params, emit, cancel_event):
     elif operation == 'pack_dry_run':
         operation = 'pack'
         params = {**params, 'dry_run': True}
+    if operation == 'resolve_baseline_version':
+        probe = resolve_baseline_version(
+            params,
+            include_cloud=bool(params.get('include_cloud', True)),
+        )
+        data = probe.to_dict()
+        data['first_pack_message'] = probe.format_first_pack_message(
+            str(params.get('project_name') or params.get('prefix') or '')
+        )
+        return data
     if operation in ('pack', 'pack_and_publish'):
         for name in ('project_root',):
             if not params.get(name):
                 raise PackError(f'缺少参数: {name}', 'ERR_INVALID_ARGS')
+        explicit_version = str(params.get('version') or '').strip()
+        if not explicit_version and not params.get('baseline_probe_done') and not str(params.get('baseline_version') or '').strip():
+            probe = resolve_baseline_version(
+                params,
+                include_cloud=bool(params.get('include_cloud', True)),
+            )
+            if probe.version:
+                params = {
+                    **params,
+                    'baseline_version': probe.version,
+                    'baseline_version_source': probe.source,
+                }
+                emit({
+                    'event': 'log',
+                    'level': 'INFO',
+                    'message': f'[版本号基线] 命中{probe.source_label}：当前版本 {probe.version}',
+                })
+            else:
+                emit({
+                    'event': 'log',
+                    'level': 'INFO',
+                    'message': '[版本号基线] 本地存储、云端 OSS 与本地 Release 均未找到历史版本，判定为第一次打包（默认 1.00）',
+                })
+        elif not explicit_version and str(params.get('baseline_version') or '').strip():
+            source_map = {'local_store': '本地存储', 'cloud_store': '云端 OSS', 'local_release': '本地 Release'}
+            src_label = source_map.get(str(params.get('baseline_version_source') or ''), str(params.get('baseline_version_source') or '外部探测'))
+            emit({
+                'event': 'log',
+                'level': 'INFO',
+                'message': f'[版本号基线] 使用已探测基准版本 {params["baseline_version"]}（来源：{src_label}）',
+            })
         pack_keys = {
             'project_root', 'release_dir', 'build_dir', 'cooked_dir', 'engine_dir', 'unrealpak',
             'project_name', 'pack_mode', 'strategy', 'split_size_mb', 'io_compression_format',
             'allow_shadowed_deletes', 'force_full_hash', 'dry_run', 'cook_index_path',
             'bloat_warn_patch_count', 'bloat_warn_shadowed_bytes', 'bloat_warn_ratio',
-            'version',
+            'version', 'baseline_version', 'baseline_version_source',
         }
         request = PackRequest(**{k: params[k] for k in pack_keys if k in params})
         packed = run_pack_pipeline(request, emit=emit, cancel_event=cancel_event).to_dict()

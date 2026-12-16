@@ -1,5 +1,7 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
+> 2026-12-16 已完成，占用已释放：OSS v1.11 & AutoPack v1.13 实现「打包默认版本号三级基准探测（本地存储 → 云端 OSS → 本地 Release）与首次打包弹窗提示」（[docs/DEV_PLAN_OSS_VERSION_BASELINE_PROBE.md](docs/DEV_PLAN_OSS_VERSION_BASELINE_PROBE.md)），覆盖 `packer/versioning.py`、`packer/pipeline.py`、`worker.py`、`service.py`、`page.py` 及 `auto_pack/models.py`、`orchestrator.py`、`page.py`；新增 `tests/test_oss_version_baseline_probe.py`（10/10）并通过全量 OSS（129/129）、AutoPack 与插件版本一致性回归测试。
+
 > 2026-12-12 已完成，占用已释放：OSS v1.10 新增「冷 DDC 检测 + 自动热复 Cook（锁定确定性基线）」，覆盖 `run_stage` / `run_cook`、预设与参考预设、CLI、Service、Worker 与 UI 勾选框（默认开启），避免首次 `1.0.0` 冷 DDC 产物与后续热 DDC 产物因 UE 5.x 序列化差异触发海量分包假变更；新增 `tests/test_oss_warm_ddc_recook.py` 并通过全量 OSS、AutoPack 及插件版本一致性回归测试。
 
 > 2026-12-12 已完成，占用已释放：OSS v1.9 支持本地存储历史版本补传云端，沿用覆盖和入口更新设置。插件加载、双存储与清单复用等 18 项测试通过，云端使用临时存储模拟。

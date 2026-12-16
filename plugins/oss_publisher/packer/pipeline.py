@@ -174,6 +174,8 @@ class PackRequest:
     bloat_warn_shadowed_bytes: int = 2 * 1024**3
     bloat_warn_ratio: float = 0.20
     version: str = ""
+    baseline_version: str | None = None
+    baseline_version_source: str | None = None
 
 
 @dataclass
@@ -200,6 +202,7 @@ class PackResult:
     pak_count: int = 0
     version: str = ""
     previous_version: str | None = None
+    previous_version_source: str | None = None
     built_at: str = ""
     build_fingerprint: str = ""
     paks: list[dict] = field(default_factory=list)
@@ -575,7 +578,14 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
         check_required_global_artifacts(cooked_dir, sources, plan.manifest)
         check_io_container_integrity(plan.manifest)
         verify_effective_records(plan.manifest, sources)
-        previous_version = previous.version if previous else None
+        manifest_previous_version = previous.version if previous else None
+        override_baseline = str(request.baseline_version or "").strip() or None
+        if override_baseline is not None:
+            previous_version = override_baseline
+            previous_version_source = str(request.baseline_version_source or "").strip() or "external"
+        else:
+            previous_version = manifest_previous_version
+            previous_version_source = "local_release" if manifest_previous_version else None
         version = compute_version(previous_version, strategy=request.strategy,
                                   effective_strategy=plan.effective_strategy,
                                   no_changes=plan.no_changes, override=request.version)
@@ -648,6 +658,7 @@ def run_pack_pipeline(request: PackRequest, emit=None, cancel_event=None) -> Pac
             pak_count=len(plan.manifest.paks),
             version=version,
             previous_version=previous_version,
+            previous_version_source=previous_version_source,
             paks=pak_summaries,
             change_summary=change_summary,
         )

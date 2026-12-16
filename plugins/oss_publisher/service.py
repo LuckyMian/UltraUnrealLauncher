@@ -20,6 +20,7 @@ from .config_store import (
 from .packer.config import IO_RESPONSE_VERSION, MANIFEST_SCHEMA
 from .packer.cooker import _resolve_staging_dirs, inspect_cooked_dir, normalize_shader_formats
 from .packer.manifest import PakManifest
+from .packer.versioning import resolve_baseline_version
 from .slimming.store import SlimRecordStore
 
 
@@ -529,6 +530,28 @@ class OssPublisherService:
         rec = SlimRecordStore().get_by_project_root(raw)
         return rec.to_dict() if rec is not None else None
 
+    def resolve_baseline_version(
+        self,
+        preset: dict[str, Any],
+        *,
+        credentials: dict[str, str] | None = None,
+        overrides: dict[str, Any] | None = None,
+        include_cloud: bool = True,
+    ) -> dict[str, Any]:
+        """按 本地存储 → 云端 OSS → 本地 Release 三级短路探测项目已有基准版本号。"""
+        params = self.build_operation_params(preset, 'pack', overrides or {})
+        creds = dict(credentials) if credentials is not None else self.get_active_credentials(preset)
+        probe = resolve_baseline_version(
+            params,
+            credentials=creds,
+            include_cloud=include_cloud,
+        )
+        data = probe.to_dict()
+        data['first_pack_message'] = probe.format_first_pack_message(
+            str(params.get('project_name') or params.get('prefix') or '')
+        )
+        return data
+
     def build_operation_params(
         self,
         preset: dict[str, Any],
@@ -627,7 +650,15 @@ class OssPublisherService:
         release_dir = Path(raw_release).expanduser() if raw_release else ((root / 'Release') if root else None)
         manifest_path = (release_dir / 'PakManifest.json') if release_dir is not None else None
         manifest_exists = bool(manifest_path and manifest_path.is_file())
-        manifest_version = _read_manifest_version_fast(manifest_path) if (manifest_exists and manifest_path is not None) else ''
+        local_probe = resolve_baseline_version(
+            merged,
+            prefix=str(merged.get('prefix') or '').strip() or project_name,
+            release_dir=release_dir,
+            include_cloud=False,
+        )
+        manifest_version = local_probe.version or (
+            _read_manifest_version_fast(manifest_path) if (manifest_exists and manifest_path is not None) else ''
+        )
 
         engine_association = ''
         if uproject_path:

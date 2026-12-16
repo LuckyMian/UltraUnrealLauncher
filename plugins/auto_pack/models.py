@@ -268,6 +268,9 @@ class PipelineContext:
     full_cook_done_in_stage: bool = False
     effective_strategy: PackStrategy | None = None
     preview: dict[str, Any] = field(default_factory=dict)
+    baseline_probe_done: bool = False
+    baseline_version: str = ""
+    baseline_version_source: str | None = None
     step_states: dict[StepId, StepState] = field(
         default_factory=lambda: {step: StepState(step) for step in StepId}
     )

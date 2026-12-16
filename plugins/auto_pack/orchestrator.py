@@ -55,6 +55,7 @@ class _PipelineTask(QObject):
     plan_updated = Signal(dict)
     log_message = Signal(str, str)
     completed = Signal(dict)
+    first_pack_confirmation_requested = Signal(dict)
 
     def __init__(
         self,
@@ -64,6 +65,8 @@ class _PipelineTask(QObject):
         diagnostic: bool,
         cancel_event: threading.Event,
         timing_store: TimingLogStore | None = None,
+        first_pack_confirmer=None,
+        has_first_pack_ui: bool = False,
     ) -> None:
         super().__init__()
         self.context = context
@@ -71,11 +74,14 @@ class _PipelineTask(QObject):
         self.diagnostic = diagnostic
         self.cancel_event = cancel_event
         self.timing_store = timing_store
+        self.first_pack_confirmer = first_pack_confirmer
+        self.has_first_pack_ui = bool(has_first_pack_ui)
         self._current_step: StepId | None = None
         self._run_id: str = uuid4().hex
         self._run_started_monotonic: float = time.monotonic()
         self._run_started_iso: str = now_iso()
         self._timing_plan: PipelineTimingPlan | None = None
+        self._baseline_probe_attempted: bool = False
 
     def _service(self, name: str):
         try:
@@ -197,6 +203,96 @@ class _PipelineTask(QObject):
             self._finish(False, NodeStatus.PAUSED, "任务已取消", version=version, interrupted_step=step)
             return True
         return False
+
+    def _baseline_pack_overrides(self) -> dict[str, Any]:
+        if not self.pipeline.baseline_probe_done:
+            return {}
+        return {
+            "baseline_probe_done": True,
+            "baseline_version": self.pipeline.baseline_version,
+            "baseline_version_source": self.pipeline.baseline_version_source,
+        }
+
+    def _ensure_baseline_version(self, step: StepId) -> bool:
+        """按 本地存储 → 云端 OSS → 本地 Release 三级探测基准版本号；三条均未命中时提示首次打包。"""
+        if self._baseline_probe_attempted or self.pipeline.baseline_probe_done:
+            return True
+        self._baseline_probe_attempted = True
+        oss = self._service("oss.publisher")
+        if oss is None:
+            return True
+        resolver = oss.get("resolve_baseline_version") if isinstance(oss, dict) else getattr(oss, "resolve_baseline_version", None)
+        if not callable(resolver):
+            return True
+
+        preset = self.pipeline.preset
+        credentials = self._call(oss, "get_active_credentials", preset) or {}
+        probe = self._call(oss, "resolve_baseline_version", preset, credentials=credentials)
+        if not isinstance(probe, dict):
+            return True
+
+        version = str(probe.get("version") or "").strip()
+        if version:
+            source = probe.get("source")
+            source_label = str(probe.get("source_label") or source or "存储")
+            self.pipeline.baseline_version = version
+            self.pipeline.baseline_version_source = str(source) if source else None
+            self.pipeline.baseline_probe_done = True
+            self._log(f"版本号基线探测命中{source_label}：当前版本 {version}", "LOG")
+            return True
+
+        project_name = str(
+            self.pipeline.project_state.get("project_name")
+            or preset.get("project_name")
+            or preset.get("prefix")
+            or ""
+        ).strip()
+        self._log("本地存储、云端 OSS 与本地 Release 均未检测到历史版本号，判定为第一次打包（初始版本 1.00）", "LOG")
+
+        if self.diagnostic or self.pipeline.config.unattended:
+            self.pipeline.baseline_version = ""
+            self.pipeline.baseline_version_source = None
+            self.pipeline.baseline_probe_done = True
+            return True
+
+        message = str(probe.get("first_pack_message") or "").strip()
+        if not message:
+            name_part = f"项目「{project_name}」" if project_name else "当前项目"
+            message = f"本地存储、云端 OSS 与本地 Release 均未检测到{name_part}的历史版本号，将判定为第一次打包（初始版本 1.00）。\n\n点击「继续打包」将继续执行。"
+        payload = {
+            "project_name": project_name,
+            "message": message,
+            "probe": probe,
+        }
+
+        confirmed = True
+        if callable(self.first_pack_confirmer):
+            try:
+                confirmed = bool(self.first_pack_confirmer(payload))
+            except Exception as exc:
+                self._log(f"首次打包确认回调异常，按继续执行处理：{exc}", "WARNING")
+                confirmed = True
+        elif self.has_first_pack_ui:
+            wait_event = threading.Event()
+            box = {"confirmed": True}
+            self.first_pack_confirmation_requested.emit({**payload, "_event": wait_event, "_box": box})
+            while not wait_event.wait(0.05):
+                if self.cancel_event.is_set():
+                    confirmed = False
+                    break
+            else:
+                confirmed = bool(box.get("confirmed", True))
+
+        if not confirmed or self.cancel_event.is_set():
+            msg = "用户取消首次打包" if not self.cancel_event.is_set() else "任务已取消"
+            self._set_step(step, NodeStatus.PAUSED, msg)
+            self._finish(False, NodeStatus.PAUSED, msg, interrupted_step=step)
+            return False
+
+        self.pipeline.baseline_version = ""
+        self.pipeline.baseline_version_source = None
+        self.pipeline.baseline_probe_done = True
+        return True
 
     @staticmethod
     def _format_worker_error(default_message: str, worker_result: dict[str, Any] | None) -> str:
@@ -566,14 +662,17 @@ class _PipelineTask(QObject):
         preview: dict[str, Any] = {}
         if not self._skip_if_disabled(StepId.PREVIEW):
             self._set_step(StepId.PREVIEW, NodeStatus.RUNNING, "正在生成打包预览并判断策略")
+            if not self._ensure_baseline_version(StepId.PREVIEW):
+                return
+            baseline_overrides = self._baseline_pack_overrides()
             compatible_decision = decide_pack_strategy(state, {}, preset)
             if compatible_decision.action == "full":
-                preview = self._run_worker("pack_dry_run", {"strategy": "full"}) or {}
+                preview = self._run_worker("pack_dry_run", {**baseline_overrides, "strategy": "full"}) or {}
             else:
-                preview = self._run_worker("pack_dry_run", {"strategy": "patch"}) or {}
+                preview = self._run_worker("pack_dry_run", {**baseline_overrides, "strategy": "patch"}) or {}
                 if preview and preview.get("ok") is False and preview.get("code") == "ERR_SHADOWED_SENSITIVE_DELETE":
                     self._log("PATCH 预览检测到敏感非资产删除，自动切换为 COMPACT 策略重新预览…", "LOG")
-                    preview = self._run_worker("pack_dry_run", {"strategy": "compact"}) or {}
+                    preview = self._run_worker("pack_dry_run", {**baseline_overrides, "strategy": "compact"}) or {}
                     if preview and preview.get("ok") is not False:
                         compatible_decision = Decision(
                             True,
@@ -585,7 +684,7 @@ class _PipelineTask(QObject):
                 elif preview and preview.get("ok") is not False:
                     compatible_decision = decide_pack_strategy(state, preview, preset)
                     if compatible_decision.action == "compact":
-                        preview = self._run_worker("pack_dry_run", {"strategy": "compact"}) or preview
+                        preview = self._run_worker("pack_dry_run", {**baseline_overrides, "strategy": "compact"}) or preview
             if self._abort_if_cancelled(StepId.PREVIEW):
                 return
             if not preview or preview.get("ok") is False:
@@ -633,7 +732,9 @@ class _PipelineTask(QObject):
                 NodeStatus.RUNNING,
                 f"正在执行本地打包（策略：{str(self.pipeline.effective_strategy).upper()}）",
             )
-            packed = self._run_worker("pack", {"strategy": self.pipeline.effective_strategy})
+            if not self._ensure_baseline_version(StepId.PACK):
+                return
+            packed = self._run_worker("pack", {**self._baseline_pack_overrides(), "strategy": self.pipeline.effective_strategy})
             if self._abort_if_cancelled(StepId.PACK):
                 return
             if not packed or packed.get("ok") is False:
@@ -890,11 +991,14 @@ class AutoPackOrchestrator(QObject):
     completed = Signal(dict)
     running_changed = Signal(bool)
     calibrated = Signal(float)
+    first_pack_confirmation_requested = Signal(dict)
 
-    def __init__(self, context, parent=None, *, timing_store: TimingLogStore | None = None) -> None:
+    def __init__(self, context, parent=None, *, timing_store: TimingLogStore | None = None, first_pack_confirmer=None) -> None:
         super().__init__(parent)
         self.context = context
         self.timing_store = timing_store if timing_store is not None else TimingLogStore()
+        self.first_pack_confirmer = first_pack_confirmer
+        self._first_pack_ui_attached = False
         self.thread: QThread | None = None
         self.task: _PipelineTask | None = None
         self.cancel_event = threading.Event()
@@ -922,6 +1026,8 @@ class AutoPackOrchestrator(QObject):
             diagnostic=diagnostic,
             cancel_event=self.cancel_event,
             timing_store=self.timing_store,
+            first_pack_confirmer=self.first_pack_confirmer,
+            has_first_pack_ui=self._first_pack_ui_attached,
         )
         self.task.moveToThread(self.thread)
         self.thread.started.connect(self.task.run)
@@ -929,6 +1035,7 @@ class AutoPackOrchestrator(QObject):
         self.task.step_progress.connect(self.step_progress)
         self.task.plan_updated.connect(self.plan_updated)
         self.task.log_message.connect(self.log_message)
+        self.task.first_pack_confirmation_requested.connect(self.first_pack_confirmation_requested)
         self.task.completed.connect(self._completed)
         self.task.completed.connect(self.thread.quit)
         self.thread.finished.connect(self._thread_finished)

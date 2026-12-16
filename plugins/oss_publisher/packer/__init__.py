@@ -9,10 +9,18 @@ from .planner import PackPlan, plan_pack
 from .stage_sync import SourceFile
 from .guards import check_uproject_plugin_consistency
 from .pipeline import PackRequest, PackResult, run_pack_pipeline
-from .versioning import compute_build_fingerprint, compute_version
+from .versioning import (
+    BaselineVersionResult,
+    VersionProbeStep,
+    compute_build_fingerprint,
+    compute_version,
+    pick_latest_version,
+    resolve_baseline_version,
+)
 from .unrealpak import BuildOutput, UnrealPakExecutor, find_io_metadata, find_unrealpak
 
 __all__ = [
+    "BaselineVersionResult",
     "FileRecord",
     "PackConfig",
     "PackError",
@@ -20,6 +28,7 @@ __all__ = [
     "PakManifest",
     "PackPlan",
     "SourceFile",
+    "VersionProbeStep",
     "check_uproject_plugin_consistency",
     "plan_pack",
     "PackRequest",
@@ -27,6 +36,8 @@ __all__ = [
     "run_pack_pipeline",
     "compute_version",
     "compute_build_fingerprint",
+    "pick_latest_version",
+    "resolve_baseline_version",
     "BuildOutput",
     "UnrealPakExecutor",
     "find_io_metadata",

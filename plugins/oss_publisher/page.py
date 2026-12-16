@@ -946,21 +946,101 @@ class OssPublisherPage(QWidget):
     _MANIFEST_VERSION_UNSET = object()
 
     def refresh_version_preview(self, manifest_version=_MANIFEST_VERSION_UNSET):
+        from .packer.versioning import compute_version, resolve_baseline_version
+
         strategy = self.pack_strategy.currentData() if hasattr(self, 'pack_strategy') else 'patch'
+        release = self.fields.get('release_dir')
+        release_text = release.text().strip() if release else ''
+        local_store_field = self.fields.get('local_store_dir')
+        local_store_text = local_store_field.text().strip() if local_store_field else ''
+        prefix_field = self.fields.get('prefix')
+        project_field = self.fields.get('project_name')
+        project_root_field = self.fields.get('project_root')
+        channel_text = self.channel.currentText().strip() if hasattr(self, 'channel') else 'stable'
+
+        probe_params = {
+            'local_store_dir': local_store_text,
+            'prefix': prefix_field.text().strip() if prefix_field else '',
+            'project_name': project_field.text().strip() if project_field else '',
+            'project_root': project_root_field.text().strip() if project_root_field else '',
+            'release_dir': release_text,
+            'channel': channel_text or 'stable',
+        }
+        # 启动与切换预设时仅执行纯本地探测（本地存储 → 本地 Release），避免主线程网络阻塞
         if manifest_version is self._MANIFEST_VERSION_UNSET:
-            current = None
-            release = self.fields.get('release_dir')
-            if release and release.text().strip():
-                target = Path(release.text().strip()) / 'PakManifest.json'
-                if target.is_file():
-                    from .service import _read_manifest_version_fast
-                    current = _read_manifest_version_fast(target) or None
+            probe = resolve_baseline_version(probe_params, include_cloud=False)
+            current = probe.version
+            source_label = probe.source_label
         else:
-            current = manifest_version or None
-        from .packer.versioning import compute_version
-        expected = compute_version(current, strategy=strategy)
-        current_label = current or '首次'
+            local_only = resolve_baseline_version(probe_params, include_cloud=False, include_local_release=False)
+            if local_only.version:
+                current = local_only.version
+                source_label = local_only.source_label
+            else:
+                current = manifest_version or None
+                source_label = '本地 Release' if current else ''
+
+        effective_strategy = 'full' if (not release_text or not (Path(release_text) / 'PakManifest.json').is_file()) else strategy
+        expected = compute_version(current, strategy=strategy, effective_strategy=effective_strategy)
+        current_label = f'{current}（{source_label}）' if (current and source_label) else (current or '首次')
         self.version_preview_label.setText(f'当前版本: {current_label} → 预计版本: {expected}')
+
+    def _confirm_first_pack(self, probe, project_name: str = '') -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle('首次打包提示')
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText('未检测到历史版本，判定为第一次打包（初始版本 1.00）')
+        box.setInformativeText(probe.format_first_pack_message(project_name))
+        btn_continue = box.addButton('继续打包', QMessageBox.ButtonRole.AcceptRole)
+        box.addButton('取消', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_continue)
+        box.exec()
+        return box.clickedButton() == btn_continue
+
+    def _resolve_and_confirm_baseline_version(self, params: dict) -> bool:
+        """在未显式指定版本号时执行三级基准探测；三条均未命中时弹窗提示首次打包并确认继续。"""
+        if str(params.get('version') or '').strip():
+            return True
+        from .packer.versioning import resolve_baseline_version
+
+        probe_params = dict(params)
+        local_store_text = self.fields['local_store_dir'].text().strip() if 'local_store_dir' in self.fields else ''
+        if local_store_text and not probe_params.get('local_store'):
+            probe_params['local_store_dir'] = local_store_text
+        probe = resolve_baseline_version(
+            probe_params,
+            credentials=self.credentials(),
+            include_cloud=True,
+        )
+        if probe.version:
+            params['baseline_version'] = probe.version
+            params['baseline_version_source'] = probe.source
+            params['baseline_probe_done'] = True
+            self.context.append_log(
+                f'版本号基线探测命中{probe.source_label}：当前版本 {probe.version}',
+                'INFO',
+                'OSS',
+            )
+            return True
+
+        project_name = str(
+            params.get('project_name')
+            or params.get('prefix')
+            or (Path(params['project_root']).name if params.get('project_root') else '')
+        )
+        self.context.append_log(
+            f'本地存储、云端 OSS 与本地 Release 均未找到项目「{project_name or "当前项目"}」的历史版本，提示首次打包',
+            'INFO',
+            'OSS',
+        )
+        if not self._confirm_first_pack(probe, project_name):
+            self.notice.setText('已取消首次打包。')
+            self.context.show_status('已取消首次打包')
+            return False
+        params['baseline_version'] = ''
+        params['baseline_version_source'] = None
+        params['baseline_probe_done'] = True
+        return True
 
     def _edit(self, name):
         edit = QLineEdit()
@@ -1205,6 +1285,9 @@ class OssPublisherPage(QWidget):
                 if self.skip_latest.isChecked():
                     params.pop('channel', None)
                     params['version'] = self.fields['version'].text().strip()
+            if operation in ('pack_dry_run', 'pack', 'pack_and_publish'):
+                if not self._resolve_and_confirm_baseline_version(params):
+                    return
             worker_operation = operation
             if operation == 'dry_run':
                 params['dry_run'] = True
@@ -1451,7 +1534,7 @@ class OssPublisherPage(QWidget):
             self.refresh_version_preview(manifest_version=None)
             return
         if not target.exists():
-            self.bloat_status.setText('包体健康度：当前目录尚无 PakManifest.json（首次打包将执行 FULL，版本 1.00）')
+            self.bloat_status.setText('包体健康度：当前目录尚无 PakManifest.json（将执行 FULL 全量打包）')
             self.bloat_status.setStyleSheet('')
             self.bloat_status.setToolTip('')
             self.refresh_version_preview(manifest_version=None)

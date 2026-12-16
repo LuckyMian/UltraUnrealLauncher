@@ -1,14 +1,21 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.10`
-- **最近更新**：`2026-12-12`
+- **当前版本**：`1.11`
+- **最近更新**：`2026-12-16`
 
 ## 功能简介
 
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.11（2026-12-16）
+
+- **新增打包默认版本号三级基准探测与首次打包弹窗提示**：
+  - `packer/versioning.py`：新增 `resolve_baseline_version()`、`pick_latest_version()`、`VersionProbeStep` 与 `BaselineVersionResult`，按 **本地对象存储（如 `R:\` / `LOCAPACHPATH`）→ 云端 OSS → 本地 `Release/PakManifest.json`** 三级顺序短路探测已有最高基准版本号（同时兼顾 `manifests/*.json` 与 `channels/<channel>/latest.json`，本地采用纯只读扫描不创建目录）。
+  - `packer/pipeline.py` / `worker.py` / `service.py`：`PackRequest` 支持接收 `baseline_version` 与 `baseline_version_source`，彻底清空本地 `Release` 目录后重打可基于本地/云端已发布版本自动进位（如 `1.00 → 2.00`）而不再回退 `1.00` 撞号；`worker.py` 兜底探测并输出命中来源日志；`OssPublisherService` 新增 `resolve_baseline_version()` 供外部插件松耦合调用，并优化 `inspect_preset_summary()` 优先读取本地存储版本。
+  - `page.py`：打包预览/本地打包/打包并发布前若三级均未检测到历史版本，弹出「首次打包提示」列出三处排查明细并由用户确认继续；版本预览标签同步优先展示本地存储基准版本（纯本地毫秒级读取，不阻塞网络）。
 
 ### v1.10（2026-12-12）
 

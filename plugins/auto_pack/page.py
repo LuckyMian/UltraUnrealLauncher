@@ -397,6 +397,8 @@ class AutoPackPage(QWidget):
         self.orchestrator.log_message.connect(self._log)
         self.orchestrator.completed.connect(self._completed)
         self.orchestrator.running_changed.connect(self._running_changed)
+        self.orchestrator.first_pack_confirmation_requested.connect(self._on_first_pack_confirmation_requested)
+        self.orchestrator._first_pack_ui_attached = True
 
     def _open_default_dialog(self, edit: bool) -> None:
         self.refresh_profiles()
@@ -1231,6 +1233,31 @@ class AutoPackPage(QWidget):
                 self._show_interrupt_dialog(result)
             else:
                 self.continue_button.setEnabled(self.orchestrator.paused)
+
+    @Slot(dict)
+    def _on_first_pack_confirmation_requested(self, payload: dict) -> None:
+        wait_event = payload.get("_event")
+        box = payload.get("_box")
+        confirmed = True
+        try:
+            if self._shutting_down:
+                confirmed = False
+            else:
+                dlg = QMessageBox(self)
+                dlg.setWindowTitle("首次打包提示")
+                dlg.setIcon(QMessageBox.Icon.Information)
+                dlg.setText("未检测到历史版本，判定为第一次打包（初始版本 1.00）")
+                dlg.setInformativeText(str(payload.get("message") or ""))
+                btn_continue = dlg.addButton("继续打包", QMessageBox.ButtonRole.AcceptRole)
+                dlg.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                dlg.setDefaultButton(btn_continue)
+                dlg.exec()
+                confirmed = dlg.clickedButton() == btn_continue
+        finally:
+            if isinstance(box, dict):
+                box["confirmed"] = confirmed
+            if wait_event is not None:
+                wait_event.set()
 
     @Slot(str, str)
     def _log(self, message: str, level: str) -> None:
