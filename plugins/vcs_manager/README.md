@@ -1,14 +1,22 @@
 # 版本控制（`vcs_manager`）
 
 - **插件 ID**：`vcs.manager`
-- **当前版本**：`1.2`
-- **最近更新**：`2026-12-08`
+- **当前版本**：`1.3`
+- **最近更新**：`2026-12-16`
 
 ## 功能简介
 
 统一管理本机 SVN 与 Git 仓库及工具环境，提供「仓库管理（SVN + Git 混管）」多配置总表、独立的 SVN/Git 图形化管理面板、冲突解决与 UE 专属过滤规则初始化脚本调用，并通过 `PluginContext` 注册 `vcs.checker`、`vcs.profiles` 服务及右键菜单扩展。
 
 ## 更新日志
+
+### v1.3（2026-12-16）
+- **新增 SVN 工作副本 `incomplete`（不完整）状态识别与续拉支持**：
+  - `svn_client.py`：`SvnStatusEntry` / `SvnStatusSummary` 新增 `is_incomplete`、`incomplete_entries`、`has_incomplete` 属性。
+  - `__init__.py`：`VcsCheckerService.inspect_svn_repo()` 返回结构新增 `incomplete`、`incomplete_items`、`timed_out`、`cancelled` 字段并将 `incomplete` 排除在 `clean` 之外；`update_svn_repo()` 更新完成后复检是否存在残留 `incomplete`；`sync_single_repo()` 遇 `incomplete` 时自动执行 `cleanup` + `update` 补全。
+- **修复取消或关闭启动器时后台 `svn.exe` / `git.exe` 进程残留，并优化大仓库拉取超时策略**：
+  - `__init__.py`：同步 CLI 执行重构为基于 `Popen` + Windows Job Object + 后台 `read1` 流式读线程的 `_run_cli_sync_detailed()`，支持 `cancel_event` 即时取消、`ActiveSubprocessRegistry` 退出一键清场；`inspect_svn_repo` 默认超时放宽至 `600s`，`update_svn_repo` 改为 `600s` 无输出空闲超时（只要仍在持续传输就不会被固定总时长误杀）。
+  - `runner.py`：`CommandRunner` 绑定 `ProcessTreeJob`，取消、超时与 `shutdown()` 统一按进程树彻底终止。
 
 ### v1.2（2026-12-08）
 - **自动修复 SVN 缺失 `.svn/tmp` 目录导致的 `E720003` 报错**：新增 `ensure_svn_tmp_dir()`，在 `VcsCheckerService`、仓库管理标签页、独立 SVN 面板及插件批量检查对话框执行 `svn cleanup` / `svn update` 前自动补建缺失的 `.svn/tmp` 目录。

@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 
 from .analyzer import is_subpath, measure_dir_bytes, resolve_release_dir
 from .models import CORE_PROJECT_DIRS, SlimError, SvnCheckReport, SvnDirtyItem, normalize_path_key
+from launcher.process_utils import ProcessTreeJob, terminate_process_tree, windows_no_window_flags
 
 SVN_STATUS_LABELS = {
     'modified': '已修改 (M)',
@@ -95,16 +96,22 @@ def run_svn_command(
     if cancel_event is not None and cancel_event.is_set():
         raise CancelledError()
     cmd = [svn_exe, *args]
-    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
+    creationflags = windows_no_window_flags()
     if stream_output and emit is not None:
         emit({'event': 'log', 'level': 'info', 'message': f'执行命令：{" ".join(cmd)}'})
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-    )
+    job = ProcessTreeJob()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+        )
+    except Exception:
+        job.close()
+        raise
+    job.assign_popen(proc)
 
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
@@ -112,33 +119,46 @@ def run_svn_command(
     def _pump(stream, bucket: list[bytes], level: str) -> None:
         if stream is None:
             return
-        while True:
-            line = stream.readline()
-            if not line:
-                break
-            bucket.append(line)
-            if stream_output and emit is not None:
-                text = _decode_bytes(line).rstrip('\r\n')
-                if text:
-                    emit({'event': 'log', 'level': level, 'message': text})
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                bucket.append(line)
+                if stream_output and emit is not None:
+                    text = _decode_bytes(line).rstrip('\r\n')
+                    if text:
+                        emit({'event': 'log', 'level': level, 'message': text})
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
     t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks, 'info'), daemon=True)
     t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks, 'warning'), daemon=True)
     t_out.start()
     t_err.start()
 
-    while proc.poll() is None:
-        if cancel_event is not None and cancel_event.is_set():
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            raise CancelledError()
-        t_out.join(timeout=0.05)
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                terminate_process_tree(proc.pid, process=proc, job=job)
+                raise CancelledError()
+            t_out.join(timeout=0.05)
+    except BaseException:
+        if proc.poll() is None:
+            terminate_process_tree(proc.pid, process=proc, job=job)
+        else:
+            job.close()
+        raise
+    finally:
+        if proc.poll() is None:
+            terminate_process_tree(proc.pid, process=proc, job=job)
+        else:
+            job.close()
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
@@ -456,6 +476,72 @@ class SvnSlimBackend(VcsSlimBackend):
             'freed_bytes': freed_bytes,
             'used_vacuum_pristines': used_vacuum,
             'svn_version': '.'.join(map(str, version)) if any(version) else '',
+        }
+
+    def has_incomplete_working_copy(
+        self,
+        project_root: Path,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        """纯本地检测 SVN 工作副本是否存在 incomplete（如上次 checkout 中断遗留）。"""
+        if not (project_root / '.svn').is_dir():
+            return False
+        svn_exe = self._require_svn()
+        code, out, _err = run_svn_command(
+            svn_exe,
+            ['status', '--xml', '--non-interactive', str(project_root)],
+            cancel_event=cancel_event,
+        )
+        if code != 0 or not out.strip():
+            return False
+        try:
+            root = ET.fromstring(out)
+        except ET.ParseError:
+            return False
+        for wc in root.findall('.//wc-status'):
+            if wc.attrib.get('item', '').strip().lower() == 'incomplete':
+                return True
+        return False
+
+    def resume_incomplete_checkout(
+        self,
+        project_root: Path,
+        *,
+        emit: Callable[[dict], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """对中断遗留的 incomplete 工作副本执行 cleanup + svn update 断点续拉补全。"""
+        if not (project_root / '.svn').is_dir():
+            raise SlimError(f'目录不存在 .svn，无法执行断点续拉：{project_root}', 'ERR_NO_SVN')
+        svn_exe = self._require_svn()
+        tmp_dir = project_root / '.svn' / 'tmp'
+        try:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        run_svn_command(
+            svn_exe,
+            ['cleanup', '--non-interactive', str(project_root)],
+            emit=emit,
+            cancel_event=cancel_event,
+            stream_output=False,
+        )
+        code, out, err = run_svn_command(
+            svn_exe,
+            ['update', '--non-interactive', '--accept', 'postpone', str(project_root)],
+            emit=emit,
+            cancel_event=cancel_event,
+            stream_output=True,
+        )
+        if code != 0:
+            raise SlimError(f'断点续拉 svn update 失败：{err.strip() or out.strip()}', 'ERR_SVN_UPDATE')
+        if self.has_incomplete_working_copy(project_root, cancel_event=cancel_event):
+            raise SlimError('执行 svn update 续拉后工作副本仍处于不完整（incomplete）状态，请检查网络或服务端后重试。', 'ERR_SVN_INCOMPLETE')
+        return {
+            'mode': 'resume_update',
+            'project_root': str(project_root),
+            'message': '检测到上次拉取中断遗留的不完整工作副本，已执行 cleanup + svn update 续拉补全。',
         }
 
     def restore_from_local_svn(

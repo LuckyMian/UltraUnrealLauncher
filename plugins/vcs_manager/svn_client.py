@@ -79,6 +79,10 @@ class SvnStatusEntry:
         return self.item_status == "unversioned"
 
     @property
+    def is_incomplete(self) -> bool:
+        return self.item_status == "incomplete"
+
+    @property
     def is_remote_update(self) -> bool:
         return (
             self.repos_item_status not in {"none", "normal", ""}
@@ -134,6 +138,14 @@ class SvnStatusSummary:
     @property
     def remote_updates(self) -> list[SvnStatusEntry]:
         return [e for e in self.entries if e.is_remote_update]
+
+    @property
+    def incomplete_entries(self) -> list[SvnStatusEntry]:
+        return [e for e in self.entries if e.is_incomplete]
+
+    @property
+    def has_incomplete(self) -> bool:
+        return bool(self.incomplete_entries)
 
     @property
     def has_local_changes(self) -> bool:

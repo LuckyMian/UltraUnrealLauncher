@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Qt, QUrl, Signal
@@ -15,6 +16,8 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
+
+from launcher.process_utils import ProcessTreeJob, terminate_process_tree
 
 from .config_store import (
     ConfigStore,
@@ -173,7 +176,7 @@ class WorkerJob(QObject):
         self.timeout.timeout.connect(self._timed_out)
         self.kill_timer = QTimer(self)
         self.kill_timer.setSingleShot(True)
-        self.kill_timer.timeout.connect(self.process.kill)
+        self.kill_timer.timeout.connect(self._force_kill_tree)
         self.busy = False
         self.last_result = None
         self.last_log_dir = None
@@ -186,6 +189,9 @@ class WorkerJob(QObject):
         self._failed = False
         self._cancel_file = None
         self._timeout_ms = 0
+        self._proc_lock = threading.Lock()
+        self._proc_job: ProcessTreeJob | None = None
+        self._proc_pid: int = 0
 
     LONG_OPERATIONS = frozenset({
         'publish', 'upload_local', 'pack', 'pack_dry_run', 'dry_run', 'scan', 'diff', 'verify',
@@ -234,7 +240,65 @@ class WorkerJob(QObject):
         self.timeout.start(self._timeout_ms)
         self.process.start(sys.executable, [str(self.worker_path)])
 
+    def _release_proc_job(self):
+        with self._proc_lock:
+            job = self._proc_job
+            self._proc_job = None
+            self._proc_pid = 0
+        if job is not None:
+            job.close()
+
+    def _force_kill_tree(self):
+        with self._proc_lock:
+            job = self._proc_job
+            pid = self._proc_pid
+            self._proc_job = None
+            self._proc_pid = 0
+        if pid <= 0:
+            try:
+                pid = int(self.process.processId() or 0)
+            except Exception:
+                pid = 0
+        if pid > 0 or job is not None:
+            terminate_process_tree(pid, job=job)
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self.process.kill()
+
+    def _touch_cancel_file(self) -> bool:
+        cancel_file = self._cancel_file
+        if cancel_file is None:
+            return False
+        try:
+            cancel_file.parent.mkdir(parents=True, exist_ok=True)
+            cancel_file.touch()
+            return True
+        except OSError:
+            return False
+
+    def request_cancel_external(self, *, force: bool = False):
+        """跨线程安全取消入口：可从主线程安全触发取消文件，force=True 时直接清剿整棵进程树。"""
+        self._cancelled = True
+        self._touch_cancel_file()
+        if force:
+            with self._proc_lock:
+                job = self._proc_job
+                pid = self._proc_pid
+                self._proc_job = None
+                self._proc_pid = 0
+            if pid > 0 or job is not None:
+                terminate_process_tree(pid, job=job)
+
     def _started(self):
+        pid = int(self.process.processId() or 0)
+        if pid > 0:
+            job = ProcessTreeJob()
+            job.assign_pid(pid)
+            with self._proc_lock:
+                old_job = self._proc_job
+                self._proc_job = job
+                self._proc_pid = pid
+            if old_job is not None:
+                old_job.close()
         self.process.write(self._request)
         self._request = b''
         self.process.closeWriteChannel()
@@ -307,9 +371,11 @@ class WorkerJob(QObject):
 
     def _finish(self, ok):
         if not self.busy:
+            self._release_proc_job()
             return
         self.timeout.stop()
         self.kill_timer.stop()
+        self._release_proc_job()
         self.busy = False
         self._request = b''
         self.busy_changed.emit(False)
@@ -325,21 +391,20 @@ class WorkerJob(QObject):
             self._cancelled = True
             # Windows console workers do not receive a portable SIGTERM from
             # QProcess. Let the real worker unwind its private snapshots first.
-            try:
-                self._cancel_file.parent.mkdir(parents=True, exist_ok=True)
-                self._cancel_file.touch()
-            except OSError:
-                self.process.terminate()
-            self.kill_timer.start(1500)
+            if not self._touch_cancel_file():
+                self._force_kill_tree()
+                return
+            self.kill_timer.start(3000)
 
     def shutdown(self):
         self.timeout.stop()
         self.kill_timer.stop()
         if self.process.state() != QProcess.ProcessState.NotRunning:
-            self.cancel()
-            if not self.process.waitForFinished(300):
-                self.process.kill()
-                self.process.waitForFinished(1500)
+            self._cancelled = True
+            self._touch_cancel_file()
+            if not self.process.waitForFinished(1500):
+                self._force_kill_tree()
+                self.process.waitForFinished(2000)
         self._finish(False)
         self._secrets.clear()
 
@@ -881,6 +946,9 @@ class OssPublisherPage(QWidget):
         self.engine_status.setText('正在后台扫描「引擎管理」已注册引擎…')
         self._engine_timer.stop()
         if self._engine_process is not None and self._engine_process.state() != QProcess.ProcessState.NotRunning:
+            pid = int(self._engine_process.processId() or 0)
+            if pid > 0:
+                terminate_process_tree(pid)
             self._engine_process.kill()
             self._engine_process.waitForFinished(500)
         self._engine_buffer = b''
@@ -1971,6 +2039,9 @@ class OssPublisherPage(QWidget):
             self.slimming_tab.shutdown()
         self.job.shutdown()
         if self._engine_process is not None and self._engine_process.state() != QProcess.ProcessState.NotRunning:
+            pid = int(self._engine_process.processId() or 0)
+            if pid > 0:
+                terminate_process_tree(pid)
             self._engine_process.kill()
             self._engine_process.waitForFinished(500)
         self._engine_process = None

@@ -1,13 +1,6 @@
 # 跨主机开发占用声明（OSS 发布管理插件）
 
-> **2026-12-16 开发中（占用中）**：本主机正在实施「SVN 同步未完成误放行及后台子进程树（SVN / Cook）残留修复」（[docs/DEV_PLAN_SVN_SYNC_AND_PROCESS_TREE_CLEANUP.md](docs/DEV_PLAN_SVN_SYNC_AND_PROCESS_TREE_CLEANUP.md)），当前阶段：准备编码实现。
-> - 预计改动范围：
->   - `launcher/process_utils.py`（新增纯 OS 级进程树 / Windows Job Object 基础设施）
->   - `plugins/oss_publisher/`（`page.py`、`packer/cooker.py`、`packer/unrealpak.py`、`slimming/vcs_backend.py`、`slimming/operations.py`、`__init__.py`、`README.md`，计划 `v1.11` → `v1.12`）
->   - `plugins/auto_pack/`（`decision.py`、`orchestrator.py`、`__init__.py`、`README.md`，计划 `v1.13` → `v1.14`）
->   - `plugins/vcs_manager/`（`svn_client.py`、`runner.py`、`__init__.py`、`README.md`，计划 `v1.2` → `v1.3`）
->   - `tests/`（新增进程树清理、SVN 同步门禁、Cook/SVN 取消测试）
-> - 其他工作区请暂缓修改上述文件，待本主机完成回归验证并释放占用后再行操作。
+> 2026-12-16 已完成，占用已释放：OSS v1.12、AutoPack v1.14 & VCS v1.3 实现「SVN 同步未完成误放行及后台子进程树（SVN / Cook）残留修复」（[docs/DEV_PLAN_SVN_SYNC_AND_PROCESS_TREE_CLEANUP.md](docs/DEV_PLAN_SVN_SYNC_AND_PROCESS_TREE_CLEANUP.md)），新增 `launcher/process_utils.py`（Windows Job Object `KILL_ON_JOB_CLOSE` + `terminate_process_tree` + `ActiveSubprocessRegistry`），覆盖 `oss_publisher`（`page.py`、`packer/cooker.py` 非阻塞流式取消、`packer/unrealpak.py`、`slimming/vcs_backend.py`、`slimming/operations.py`）、`auto_pack`（`decision.py`、`orchestrator.py` 步骤 3 门禁与活跃 Worker 跨线程取消清理）及 `vcs_manager`（`svn_client.py` `incomplete` 识别、`runner.py`、`__init__.py` 可取消进程树与空闲超时）；新增 3 个专项测试套件（13/13）并通过全量 34 个测试文件共 228/228 回归测试（含插件版本一致性与加载测试）。
 
 > 2026-12-16 已完成，占用已释放：OSS v1.11 & AutoPack v1.13 实现「打包默认版本号三级基准探测（本地存储 → 云端 OSS → 本地 Release）与首次打包弹窗提示」（[docs/DEV_PLAN_OSS_VERSION_BASELINE_PROBE.md](docs/DEV_PLAN_OSS_VERSION_BASELINE_PROBE.md)），覆盖 `packer/versioning.py`、`packer/pipeline.py`、`worker.py`、`service.py`、`page.py` 及 `auto_pack/models.py`、`orchestrator.py`、`page.py`；新增 `tests/test_oss_version_baseline_probe.py`（10/10）并通过全量 OSS（129/129）、AutoPack 与插件版本一致性回归测试。
 

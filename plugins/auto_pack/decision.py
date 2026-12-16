@@ -90,6 +90,25 @@ def decide_environment(
 
 def decide_project_sync(state: Mapping[str, Any], *, pull_only: bool = False) -> Decision:
     """判断项目是需要 checkout、还原后同步、SVN 更新还是直接通过。"""
+    if state.get("svn_check_failed") or state.get("ok") is False:
+        if state.get("locked"):
+            return Decision(True, "cleanup_and_reinspect", "SVN 工作副本被锁定，先执行 cleanup 后重新检查", NodeStatus.RUNNING)
+        detail = str(state.get("error") or "SVN 状态检查失败或超时").strip()
+        return Decision(
+            False,
+            "svn_check_failed",
+            f"SVN 状态检查失败：{detail}",
+            NodeStatus.FAILED,
+            {"error": detail, "timed_out": bool(state.get("timed_out"))},
+        )
+    if state.get("incomplete"):
+        return Decision(
+            True,
+            "update",
+            "检测到 SVN 工作副本不完整（上次拉取中断），将先 cleanup 并执行 svn update 续拉补全",
+            NodeStatus.RUNNING,
+            {"incomplete": True},
+        )
     root_exists = _bool(state.get("root_exists"))
     has_svn = _bool(state.get("has_svn"))
     has_uproject = _bool(state.get("has_uproject"))

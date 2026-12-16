@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import threading
+import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -21,6 +23,12 @@ from PySide6.QtWidgets import (
 )
 
 from launcher.plugin_api import LauncherPlugin, MenuActionSpec, PluginContext, PluginInfo
+from launcher.process_utils import (
+    ActiveSubprocessRegistry,
+    ProcessTreeJob,
+    terminate_process_tree,
+    windows_no_window_flags,
+)
 
 from .batch_plugins_dialog import BatchPluginsVcsDialog
 from .detector import (
@@ -59,30 +67,177 @@ def _path_key(path: str | Path) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
-def _run_cli_sync(exe: str, args: list[str], *, cwd: str | None = None, timeout: int = 300) -> tuple[int, str, str]:
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+def _decode_cli_bytes(raw: bytes) -> str:
+    for enc in ("utf-8", "gbk", "mbcs"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _run_cli_sync_detailed(
+    exe: str,
+    args: list[str],
+    *,
+    cwd: str | None = None,
+    timeout: int | float | None = 300,
+    idle_timeout: int | float | None = None,
+    cancel_event: threading.Event | None = None,
+    registry: ActiveSubprocessRegistry | None = None,
+) -> tuple[int, str, str, bool, bool]:
+    """执行同步 CLI 子进程，支持 cancel_event、空闲超时、Job Object 与进程树清理。
+
+    返回 `(returncode, stdout, stderr, timed_out, cancelled)`。
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return -1, "", "操作已取消", False, True
+
+    creationflags = windows_no_window_flags()
+    job = ProcessTreeJob()
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             [exe, *args],
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=timeout,
             creationflags=creationflags,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return -1, "", str(exc)
+        job.close()
+        return -1, "", str(exc), False, False
 
-    def _dec(raw: bytes) -> str:
-        for enc in ("utf-8", "gbk", "mbcs"):
+    job.assign_popen(proc)
+    reg_token = registry.register(proc, job=job) if registry is not None else ""
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    activity_lock = threading.Lock()
+    last_activity = [time.monotonic()]
+
+    def _pump(stream, bucket: list[bytes]) -> None:
+        if stream is None:
+            return
+        read_fn = getattr(stream, "read1", stream.read)
+        try:
+            while True:
+                chunk = read_fn(4096)
+                if not chunk:
+                    break
+                bucket.append(chunk)
+                with activity_lock:
+                    last_activity[0] = time.monotonic()
+        except OSError:
+            pass
+        finally:
             try:
-                return raw.decode(enc)
-            except (UnicodeDecodeError, LookupError):
-                continue
-        return raw.decode("utf-8", errors="replace")
+                stream.close()
+            except OSError:
+                pass
 
-    return completed.returncode, _dec(completed.stdout), _dec(completed.stderr)
+    t_out = threading.Thread(target=_pump, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_pump, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    started_at = time.monotonic()
+    timed_out = False
+    cancelled = False
+    timeout_reason = ""
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                terminate_process_tree(proc.pid, process=proc, job=job)
+                break
+            now = time.monotonic()
+            if timeout is not None and timeout > 0 and (now - started_at) >= float(timeout):
+                timed_out = True
+                timeout_reason = f"命令执行超时（超过 {int(timeout)} 秒）"
+                terminate_process_tree(proc.pid, process=proc, job=job)
+                break
+            if idle_timeout is not None and idle_timeout > 0:
+                with activity_lock:
+                    idle_elapsed = now - last_activity[0]
+                if idle_elapsed >= float(idle_timeout):
+                    timed_out = True
+                    timeout_reason = f"命令长时间无输出响应（空闲超过 {int(idle_timeout)} 秒）"
+                    terminate_process_tree(proc.pid, process=proc, job=job)
+                    break
+            time.sleep(0.05)
+    finally:
+        if registry is not None and reg_token:
+            registry.unregister(reg_token)
+        if proc.poll() is None:
+            terminate_process_tree(proc.pid, process=proc, job=job)
+        else:
+            job.close()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    stdout_text = _decode_cli_bytes(b"".join(stdout_chunks))
+    stderr_text = _decode_cli_bytes(b"".join(stderr_chunks))
+    if cancelled:
+        return -1, stdout_text, stderr_text or "操作已取消", False, True
+    if timed_out:
+        err_msg = f"{timeout_reason}" + (f"：{stderr_text.strip()}" if stderr_text.strip() else "")
+        return -1, stdout_text, err_msg, True, False
+    return int(proc.returncode or 0), stdout_text, stderr_text, False, False
+
+
+def _run_cli_sync(
+    exe: str,
+    args: list[str],
+    *,
+    cwd: str | None = None,
+    timeout: int | float | None = 300,
+    idle_timeout: int | float | None = None,
+    cancel_event: threading.Event | None = None,
+    registry: ActiveSubprocessRegistry | None = None,
+) -> tuple[int, str, str]:
+    code, stdout, stderr, _timed_out, _cancelled = _run_cli_sync_detailed(
+        exe,
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        idle_timeout=idle_timeout,
+        cancel_event=cancel_event,
+        registry=registry,
+    )
+    return code, stdout, stderr
+
+
+_DEFAULT_RUN_CLI_SYNC = _run_cli_sync
+
+
+def _invoke_cli_sync(
+    exe: str,
+    args: list[str],
+    *,
+    cwd: str | None = None,
+    timeout: int | float | None = 300,
+    idle_timeout: int | float | None = None,
+    cancel_event: threading.Event | None = None,
+    registry: ActiveSubprocessRegistry | None = None,
+) -> tuple[int, str, str, bool, bool]:
+    """统一入口：正常走 _run_cli_sync_detailed；若单测 monkeypatch 了 _run_cli_sync 则兼容走 mock。"""
+    if _run_cli_sync is not _DEFAULT_RUN_CLI_SYNC:
+        kwargs: dict = {}
+        if cwd is not None:
+            kwargs["cwd"] = cwd
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        code, stdout, stderr = _run_cli_sync(exe, args, **kwargs)
+        return int(code), stdout, stderr, False, False
+    return _run_cli_sync_detailed(
+        exe,
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        idle_timeout=idle_timeout,
+        cancel_event=cancel_event,
+        registry=registry,
+    )
 
 
 def _is_same_or_nested(path_a: str, path_b: str) -> bool:
@@ -104,6 +259,7 @@ class VcsCheckerService:
         self._svn_dialogs: dict[str, SvnRepoDialog] = {}
         self._git_dialogs: dict[str, GitRepoDialog] = {}
         self._batch_dialogs: dict[str, BatchPluginsVcsDialog] = {}
+        self._active_procs = ActiveSubprocessRegistry()
 
     def detect_repo(self, target_path: str, *, allow_parent_search: bool = True) -> RepoDetectionResult:
         return detect_repo(target_path, allow_parent_search=allow_parent_search)
@@ -116,7 +272,14 @@ class VcsCheckerService:
         cfg = load_tool_config()
         return find_git_executable(cfg.get("git_path", ""))
 
-    def inspect_svn_repo(self, target_path: str, *, include_remote: bool = True) -> dict:
+    def inspect_svn_repo(
+        self,
+        target_path: str,
+        *,
+        include_remote: bool = True,
+        timeout: int | float = 600,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
             return {
@@ -124,25 +287,40 @@ class VcsCheckerService:
                 "svn_exe": "",
                 "repo_root": str(target_path),
                 "locked": False,
+                "incomplete": False,
+                "incomplete_items": [],
                 "local_changes": [],
                 "remote_updates": [],
                 "conflicts": [],
                 "clean": False,
+                "timed_out": False,
+                "cancelled": False,
                 "error": "未检测到 svn.exe 命令行工具",
                 "entries": [],
             }
         args = build_status_args(target_path, show_updates=include_remote)
-        code, stdout, stderr = _run_cli_sync(svn_exe, args)
+        code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
+            svn_exe,
+            args,
+            timeout=timeout,
+            cancel_event=cancel_event,
+            registry=self._active_procs,
+        )
         if code != 0:
+            err_lower = stderr.lower()
             return {
                 "ok": False,
                 "svn_exe": svn_exe,
                 "repo_root": str(target_path),
-                "locked": ("cleanup" in stderr.lower() or "e155004" in stderr.lower()),
+                "locked": ("cleanup" in err_lower or "e155004" in err_lower),
+                "incomplete": False,
+                "incomplete_items": [],
                 "local_changes": [],
                 "remote_updates": [],
                 "conflicts": [],
                 "clean": False,
+                "timed_out": timed_out,
+                "cancelled": cancelled,
                 "error": stderr.strip() or stdout.strip() or f"svn status 退出码 {code}",
                 "entries": [],
             }
@@ -154,10 +332,14 @@ class VcsCheckerService:
                 "svn_exe": svn_exe,
                 "repo_root": str(target_path),
                 "locked": False,
+                "incomplete": False,
+                "incomplete_items": [],
                 "local_changes": [],
                 "remote_updates": [],
                 "conflicts": [],
                 "clean": False,
+                "timed_out": False,
+                "cancelled": False,
                 "error": f"解析 SVN 状态失败：{exc}",
                 "entries": [],
             }
@@ -173,72 +355,191 @@ class VcsCheckerService:
             {"path": e.path, "full_path": e.full_path, "label": e.conflict_label}
             for e in summary.conflicts
         ]
+        incomplete_list = [
+            {"path": e.path, "full_path": e.full_path, "status": e.item_status, "label": e.local_label}
+            for e in summary.incomplete_entries
+        ]
         return {
             "ok": True,
             "svn_exe": svn_exe,
             "repo_root": str(target_path),
             "locked": summary.locked,
+            "incomplete": summary.has_incomplete,
+            "incomplete_items": incomplete_list,
             "local_changes": local_list,
             "remote_updates": remote_list,
             "conflicts": conflict_list,
-            "clean": not summary.has_local_changes and not summary.conflicts and not summary.locked,
+            "clean": (
+                not summary.has_local_changes
+                and not summary.conflicts
+                and not summary.locked
+                and not summary.has_incomplete
+            ),
+            "timed_out": False,
+            "cancelled": False,
             "error": "",
             "entries": local_list,
         }
 
-    def cleanup_svn_repo(self, target_path: str) -> dict:
+    def cleanup_svn_repo(
+        self,
+        target_path: str,
+        *,
+        timeout: int | float = 600,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
-            return {"ok": False, "stdout": "", "stderr": "", "error": "未检测到 svn.exe 命令行工具"}
+            return {
+                "ok": False,
+                "stdout": "",
+                "stderr": "",
+                "timed_out": False,
+                "cancelled": False,
+                "error": "未检测到 svn.exe 命令行工具",
+            }
         ensure_svn_tmp_dir(target_path)
-        code, stdout, stderr = _run_cli_sync(svn_exe, build_cleanup_args(target_path))
+        code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
+            svn_exe,
+            build_cleanup_args(target_path),
+            timeout=timeout,
+            cancel_event=cancel_event,
+            registry=self._active_procs,
+        )
         return {
             "ok": code == 0,
             "stdout": stdout,
             "stderr": stderr,
+            "timed_out": timed_out,
+            "cancelled": cancelled,
             "error": "" if code == 0 else (stderr.strip() or stdout.strip() or f"svn cleanup 退出码 {code}"),
         }
 
-    def update_svn_repo(self, target_path: str) -> dict:
+    def update_svn_repo(
+        self,
+        target_path: str,
+        *,
+        idle_timeout: int | float = 600,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
-            return {"ok": False, "updated": False, "conflicts": [], "stdout": "", "stderr": "", "error": "未检测到 svn.exe"}
+            return {
+                "ok": False,
+                "updated": False,
+                "conflicts": [],
+                "incomplete": False,
+                "timed_out": False,
+                "cancelled": False,
+                "stdout": "",
+                "stderr": "",
+                "error": "未检测到 svn.exe",
+            }
         ensure_svn_tmp_dir(target_path)
-        code, stdout, stderr = _run_cli_sync(svn_exe, build_update_args(target_path), timeout=1800)
-        if code != 0 and needs_cleanup_from_error(stderr):
+        code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
+            svn_exe,
+            build_update_args(target_path),
+            timeout=None,
+            idle_timeout=idle_timeout,
+            cancel_event=cancel_event,
+            registry=self._active_procs,
+        )
+        if code != 0 and not cancelled and not timed_out and needs_cleanup_from_error(stderr):
             ensure_svn_tmp_dir(target_path)
-            self.cleanup_svn_repo(target_path)
-            code, stdout, stderr = _run_cli_sync(svn_exe, build_update_args(target_path), timeout=1800)
+            if cancel_event is not None:
+                self.cleanup_svn_repo(target_path, cancel_event=cancel_event)
+            else:
+                self.cleanup_svn_repo(target_path)
+            code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
+                svn_exe,
+                build_update_args(target_path),
+                timeout=None,
+                idle_timeout=idle_timeout,
+                cancel_event=cancel_event,
+                registry=self._active_procs,
+            )
         if code != 0:
             return {
                 "ok": False,
                 "updated": False,
                 "conflicts": [],
+                "incomplete": False,
+                "timed_out": timed_out,
+                "cancelled": cancelled,
                 "stdout": stdout,
                 "stderr": stderr,
                 "error": stderr.strip() or stdout.strip() or f"svn update 退出码 {code}",
             }
-        after = self.inspect_svn_repo(target_path, include_remote=False)
-        conflicts = after.get("conflicts", []) if after.get("ok") else []
+        after = (
+            self.inspect_svn_repo(target_path, include_remote=False, cancel_event=cancel_event)
+            if cancel_event is not None
+            else self.inspect_svn_repo(target_path, include_remote=False)
+        )
+        if not after.get("ok"):
+            return {
+                "ok": False,
+                "updated": False,
+                "conflicts": [],
+                "incomplete": False,
+                "timed_out": bool(after.get("timed_out")),
+                "cancelled": bool(after.get("cancelled")),
+                "stdout": stdout,
+                "stderr": stderr,
+                "error": str(after.get("error") or "SVN 更新后状态核验失败"),
+            }
+        conflicts = after.get("conflicts", [])
+        still_incomplete = bool(after.get("incomplete"))
+        error_msg = ""
+        if conflicts:
+            error_msg = f"拉取后存在 {len(conflicts)} 个冲突文件"
+        elif still_incomplete:
+            error_msg = "SVN 更新结束后工作副本仍处于不完整（incomplete）状态，请检查网络/服务端后重试"
         return {
-            "ok": len(conflicts) == 0,
+            "ok": len(conflicts) == 0 and not still_incomplete,
             "updated": True,
             "conflicts": conflicts,
+            "incomplete": still_incomplete,
+            "timed_out": False,
+            "cancelled": False,
             "stdout": stdout,
             "stderr": stderr,
-            "error": f"拉取后存在 {len(conflicts)} 个冲突文件" if conflicts else "",
+            "error": error_msg,
         }
 
-    def sync_single_repo(self, repo_path: str, *, allow_pull: bool = True, pull_only: bool = False) -> dict:
+    def sync_single_repo(
+        self,
+        repo_path: str,
+        *,
+        allow_pull: bool = True,
+        pull_only: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         path = Path(repo_path)
         if not path.is_dir():
             return {"path": str(repo_path), "vcs_type": "none", "status": "missing", "message": "目录不存在"}
         det = self.detect_repo(str(path), allow_parent_search=False)
         if det.vcs_type == "svn":
-            info = self.inspect_svn_repo(str(path), include_remote=True)
-            if not info["ok"] and info.get("locked"):
-                self.cleanup_svn_repo(str(path))
-                info = self.inspect_svn_repo(str(path), include_remote=True)
+            def _inspect_svn() -> dict:
+                if cancel_event is not None:
+                    return self.inspect_svn_repo(str(path), include_remote=True, cancel_event=cancel_event)
+                return self.inspect_svn_repo(str(path), include_remote=True)
+
+            def _cleanup_svn() -> dict:
+                if cancel_event is not None:
+                    return self.cleanup_svn_repo(str(path), cancel_event=cancel_event)
+                return self.cleanup_svn_repo(str(path))
+
+            def _update_svn() -> dict:
+                if cancel_event is not None:
+                    return self.update_svn_repo(str(path), cancel_event=cancel_event)
+                return self.update_svn_repo(str(path))
+
+            info = _inspect_svn()
+            if not info["ok"] and info.get("locked") and not info.get("cancelled"):
+                _cleanup_svn()
+                info = _inspect_svn()
+            if info.get("cancelled"):
+                return {"path": str(path), "vcs_type": "svn", "status": "cancelled", "message": "操作已取消"}
             if not info["ok"]:
                 return {"path": str(path), "vcs_type": "svn", "status": "error", "message": info["error"]}
             if info["conflicts"]:
@@ -263,7 +564,8 @@ class VcsCheckerService:
                 if (pull_only and local_changes)
                 else ""
             )
-            if not info["remote_updates"]:
+            needs_pull = bool(info["remote_updates"] or info.get("incomplete"))
+            if not needs_pull:
                 return {
                     "path": str(path),
                     "vcs_type": "svn",
@@ -271,13 +573,24 @@ class VcsCheckerService:
                     "message": f"已是最新{pull_only_note}",
                 }
             if not allow_pull:
+                if info.get("incomplete"):
+                    return {
+                        "path": str(path),
+                        "vcs_type": "svn",
+                        "status": "outdated",
+                        "message": f"工作副本不完整（incomplete），需要执行 svn update 补全{pull_only_note}",
+                    }
                 return {
                     "path": str(path),
                     "vcs_type": "svn",
                     "status": "outdated",
                     "message": f"远端有 {len(info['remote_updates'])} 项更新待拉取{pull_only_note}",
                 }
-            upd = self.update_svn_repo(str(path))
+            if info.get("incomplete"):
+                _cleanup_svn()
+            upd = _update_svn()
+            if upd.get("cancelled"):
+                return {"path": str(path), "vcs_type": "svn", "status": "cancelled", "message": "操作已取消"}
             if not upd["ok"]:
                 status = "conflict" if upd.get("conflicts") else "error"
                 return {"path": str(path), "vcs_type": "svn", "status": status, "message": upd["error"]}
@@ -285,15 +598,35 @@ class VcsCheckerService:
                 "path": str(path),
                 "vcs_type": "svn",
                 "status": "updated",
-                "message": f"已拉取 {len(info['remote_updates'])} 项远端更新{pull_only_note}",
+                "message": (
+                    f"已补全不完整工作副本并同步远端{pull_only_note}"
+                    if info.get("incomplete")
+                    else f"已拉取 {len(info['remote_updates'])} 项远端更新{pull_only_note}"
+                ),
             }
 
         if det.vcs_type == "git":
             git_exe = self.get_git_executable()
             if not git_exe:
                 return {"path": str(path), "vcs_type": "git", "status": "error", "message": "未检测到 git.exe"}
-            _run_cli_sync(git_exe, build_git_fetch_args(str(path)), timeout=300)
-            code, stdout, stderr = _run_cli_sync(git_exe, build_git_status_args(str(path)), timeout=120)
+            _f_code, _f_out, _f_err, _f_to, f_cancel = _invoke_cli_sync(
+                git_exe,
+                build_git_fetch_args(str(path)),
+                timeout=300,
+                cancel_event=cancel_event,
+                registry=self._active_procs,
+            )
+            if f_cancel:
+                return {"path": str(path), "vcs_type": "git", "status": "cancelled", "message": "操作已取消"}
+            code, stdout, stderr, _s_to, s_cancel = _invoke_cli_sync(
+                git_exe,
+                build_git_status_args(str(path)),
+                timeout=120,
+                cancel_event=cancel_event,
+                registry=self._active_procs,
+            )
+            if s_cancel:
+                return {"path": str(path), "vcs_type": "git", "status": "cancelled", "message": "操作已取消"}
             if code != 0:
                 return {"path": str(path), "vcs_type": "git", "status": "error", "message": stderr.strip() or f"git status 退出码 {code}"}
             summary = parse_git_status_porcelain_v2(stdout, str(path))
@@ -310,7 +643,15 @@ class VcsCheckerService:
                 return {"path": str(path), "vcs_type": "git", "status": "up_to_date", "message": "已是最新"}
             if not allow_pull:
                 return {"path": str(path), "vcs_type": "git", "status": "outdated", "message": f"落后远端 {summary.behind} 个提交"}
-            p_code, p_out, p_err = _run_cli_sync(git_exe, build_git_pull_args(str(path)) + ["--ff-only"], timeout=600)
+            p_code, p_out, p_err, _p_to, p_cancel = _invoke_cli_sync(
+                git_exe,
+                build_git_pull_args(str(path)) + ["--ff-only"],
+                timeout=600,
+                cancel_event=cancel_event,
+                registry=self._active_procs,
+            )
+            if p_cancel:
+                return {"path": str(path), "vcs_type": "git", "status": "cancelled", "message": "操作已取消"}
             if p_code != 0:
                 return {"path": str(path), "vcs_type": "git", "status": "error", "message": p_err.strip() or p_out.strip() or f"git pull 退出码 {p_code}"}
             return {"path": str(path), "vcs_type": "git", "status": "updated", "message": f"已拉取 {summary.behind} 个远端提交"}
@@ -467,6 +808,7 @@ class VcsCheckerService:
             dialog.setParent(None)
 
     def shutdown(self) -> None:
+        self._active_procs.terminate_all()
         for dialog in list(self._svn_dialogs.values()):
             dialog.close()
         self._svn_dialogs.clear()
@@ -733,7 +1075,11 @@ class VcsProfileService:
                 repo["path"],
                 allow_pull=allow_pull,
                 pull_only=bool(repo.get("pull_only", False)),
+                cancel_event=cancel_event,
             )
+            if res.get("status") == "cancelled":
+                cancelled = True
+                break
             row = {"name": repo["name"], **res}
             results.append(row)
             if row["status"] in {"dirty", "conflict", "error", "missing"}:
@@ -763,7 +1109,7 @@ class VcsManagerPlugin(LauncherPlugin):
         "vcs.manager",
         "版本控制",
         "SVN 仓库全局管理、冲突解决、过滤规则初始化与工具环境设置",
-        version="1.2",
+        version="1.3",
         order=8,
     )
 

@@ -6,13 +6,16 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 
+from launcher.process_utils import ProcessTreeJob, terminate_process_tree
 from .config import PackError
 from .cook_index import default_cook_index_path
 from .stage_sync import parse_manifest, refresh_ufs_manifest
@@ -397,19 +400,90 @@ def _decode(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
-def _terminate(process: subprocess.Popen) -> None:
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        return
+def _terminate(process: subprocess.Popen, job: ProcessTreeJob | None = None) -> None:
+    terminate_process_tree(getattr(process, "pid", None), process=process, job=job)
+
+
+def _run_streaming_process(
+    command: list[str],
+    popen_kwargs: dict,
+    on_line,
+    *,
+    cancel_event=None,
+) -> int:
+    """使用非阻塞后台读线程 + Job Object 运行外部进程，确保静默期也能立即响应取消并清理整棵进程树。"""
+    job = ProcessTreeJob()
     try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (AttributeError, OSError):
-        process.terminate()
+        process = subprocess.Popen(command, **popen_kwargs)
+    except Exception:
+        job.close()
+        raise
+    job.assign_popen(process)
+    poll_fn = getattr(process, "poll", None)
+
+    def _is_running() -> bool:
+        return bool(callable(poll_fn) and poll_fn() is None)
+
+    line_queue: queue.Queue[bytes | None] = queue.Queue()
+
+    def _reader() -> None:
+        stream = process.stdout
+        if stream is None:
+            line_queue.put(None)
+            return
+        try:
+            for raw in iter(stream.readline, b""):
+                line_queue.put(raw)
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+            line_queue.put(None)
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+
+    terminated = False
     try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        process.kill()
+        eof = False
+        while not eof:
+            if cancel_event is not None and cancel_event.is_set():
+                terminated = True
+                _terminate(process, job=job)
+                raise PackError("操作已取消", "ERR_CANCELLED")
+            try:
+                raw = line_queue.get(timeout=0.05)
+            except queue.Empty:
+                if (not _is_running()) and not reader_thread.is_alive():
+                    break
+                continue
+            if raw is None:
+                eof = True
+                break
+            on_line(_decode(raw))
+        if cancel_event is not None and cancel_event.is_set():
+            terminated = True
+            _terminate(process, job=job)
+            raise PackError("操作已取消", "ERR_CANCELLED")
+        code = process.wait()
+        return int(code)
+    except BaseException:
+        if not terminated and _is_running():
+            terminated = True
+            _terminate(process, job=job)
+        else:
+            job.close()
+        raise
+    finally:
+        if not terminated and _is_running():
+            terminated = True
+            _terminate(process, job=job)
+        else:
+            job.close()
+        reader_thread.join(timeout=1.0)
 
 
 def _platform_subdir(platform: str) -> str:
@@ -833,58 +907,46 @@ def _stream_cook_pass(
     invalidation_reason = ""
     full_cook_reason = ""
     ddc_stats = CookDdcStats()
-    code = -1
-    process = subprocess.Popen(command, **popen_kwargs)
-    try:
-        for raw in iter(process.stdout.readline, b""):
-            if cancel_event is not None and cancel_event.is_set():
-                _terminate(process)
-                raise PackError("操作已取消", "ERR_CANCELLED")
-            line = _decode(raw)
-            log.write(line + "\n")
-            log.flush()
-            if emit:
-                emit({"event": "log", "level": "INFO", "message": line})
-            ddc_stats.feed_line(line)
-            if "LogCook:" in line:
-                if iterate and "Invalidating inisettings:" in line and not invalidation_reason:
-                    invalidation_reason = line.split("Invalidating inisettings:", 1)[1].strip()
-                if iterate and "FULL COOK:" in line and not full_cook_reason:
-                    full_cook_reason = (
-                        invalidation_reason
-                        or line.split("FULL COOK:", 1)[1].strip()
-                        or "UE 未给出原因"
-                    )
-                    if emit:
-                        emit({
-                            "event": "log",
-                            "level": "WARNING",
-                            "message": f"UE 已转为全量 Cook：{full_cook_reason}",
-                        })
-                summary = _COOK_SUMMARY.search(line)
-                if summary:
-                    recooked, reused = map(int, summary.groups())
-            match = _COOK_PROGRESS.search(line)
-            if match:
-                done, remain = (int(match.group(1)), int(match.group(2)))
-                cooked = max(cooked, done)
+
+    def _on_line(line: str) -> None:
+        nonlocal cooked, recooked, reused, invalidation_reason, full_cook_reason
+        log.write(line + "\n")
+        log.flush()
+        if emit:
+            emit({"event": "log", "level": "INFO", "message": line})
+        ddc_stats.feed_line(line)
+        if "LogCook:" in line:
+            if iterate and "Invalidating inisettings:" in line and not invalidation_reason:
+                invalidation_reason = line.split("Invalidating inisettings:", 1)[1].strip()
+            if iterate and "FULL COOK:" in line and not full_cook_reason:
+                full_cook_reason = (
+                    invalidation_reason
+                    or line.split("FULL COOK:", 1)[1].strip()
+                    or "UE 未给出原因"
+                )
                 if emit:
                     emit({
-                        "event": "progress",
-                        "phase": progress_phase,
-                        "completed": done,
-                        "total": done + remain,
-                        "current_item": "",
+                        "event": "log",
+                        "level": "WARNING",
+                        "message": f"UE 已转为全量 Cook：{full_cook_reason}",
                     })
-        code = process.wait()
-        if process.stdout is not None:
-            process.stdout.close()
-    except BaseException:
-        if process.stdout is not None:
-            process.stdout.close()
-        if process.poll() is None:
-            _terminate(process)
-        raise
+            summary = _COOK_SUMMARY.search(line)
+            if summary:
+                recooked, reused = map(int, summary.groups())
+        match = _COOK_PROGRESS.search(line)
+        if match:
+            done, remain = (int(match.group(1)), int(match.group(2)))
+            cooked = max(cooked, done)
+            if emit:
+                emit({
+                    "event": "progress",
+                    "phase": progress_phase,
+                    "completed": done,
+                    "total": done + remain,
+                    "current_item": "",
+                })
+
+    code = _run_streaming_process(command, popen_kwargs, _on_line, cancel_event=cancel_event)
     return code, cooked, recooked, reused, full_cook_reason, ddc_stats
 
 
@@ -897,28 +959,15 @@ def _stream_stage_pass(
     cancel_event=None,
 ) -> tuple[int, CookDdcStats]:
     ddc_stats = CookDdcStats()
-    code = -1
-    process = subprocess.Popen(command, **popen_kwargs)
-    try:
-        for raw in iter(process.stdout.readline, b""):
-            if cancel_event is not None and cancel_event.is_set():
-                _terminate(process)
-                raise PackError("操作已取消", "ERR_CANCELLED")
-            line = _decode(raw)
-            log.write(line + "\n")
-            log.flush()
-            if emit:
-                emit({"event": "log", "level": "INFO", "message": line})
-            ddc_stats.feed_line(line)
-        code = process.wait()
-        if process.stdout is not None:
-            process.stdout.close()
-    except BaseException:
-        if process.stdout is not None:
-            process.stdout.close()
-        if process.poll() is None:
-            _terminate(process)
-        raise
+
+    def _on_line(line: str) -> None:
+        log.write(line + "\n")
+        log.flush()
+        if emit:
+            emit({"event": "log", "level": "INFO", "message": line})
+        ddc_stats.feed_line(line)
+
+    code = _run_streaming_process(command, popen_kwargs, _on_line, cancel_event=cancel_event)
     return code, ddc_stats
 
 
@@ -1465,26 +1514,13 @@ def run_build_editor(request: BuildRequest, emit=None, cancel_event=None) -> Bui
             if emit:
                 emit({"event": "log", "level": "INFO", "message": line})
         log.flush()
-        process = subprocess.Popen(command, **popen_kwargs)
-        try:
-            for raw in iter(process.stdout.readline, b""):
-                if cancel_event is not None and cancel_event.is_set():
-                    _terminate(process)
-                    raise PackError("操作已取消", "ERR_CANCELLED")
-                line = _decode(raw)
-                log.write(line + "\n")
-                log.flush()
-                if emit:
-                    emit({"event": "log", "level": "INFO", "message": line})
-            code = process.wait()
-            if process.stdout is not None:
-                process.stdout.close()
-        except BaseException:
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.poll() is None:
-                _terminate(process)
-            raise
+        def _on_build_line(line: str) -> None:
+            log.write(line + "\n")
+            log.flush()
+            if emit:
+                emit({"event": "log", "level": "INFO", "message": line})
+
+        code = _run_streaming_process(command, popen_kwargs, _on_build_line, cancel_event=cancel_event)
 
     if code:
         raise PackError(f"编译工程 Editor 失败，退出码 {code}", "ERR_BUILD_FAILED")

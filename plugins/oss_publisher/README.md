@@ -1,7 +1,7 @@
 # OSS 发布管理（`oss_publisher`）
 
 - **插件 ID**：`oss.publisher`
-- **当前版本**：`1.11`
+- **当前版本**：`1.12`
 - **最近更新**：`2026-12-16`
 
 ## 功能简介
@@ -9,6 +9,15 @@
 提供 Unreal Engine 工程的一体化本地构建、分包打包、版本差异预览、云端发布与项目空间瘦身能力，支持阿里云 OSS 与多吉云（DogeCloud）存储及 CDN 刷新，并通过 `PluginContext` 注册 `oss.publisher` 服务供「自动打包（AutoPack）」等插件编排调用。
 
 ## 更新日志
+
+### v1.12（2026-12-16）
+
+- **修复关闭启动器或取消任务后后台 `svn.exe`、Cook / Stage / Build / UnrealPak 子进程树残留问题**：
+  - `page.py`：`WorkerJob` 接入 `launcher/process_utils.py` 的 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与整棵进程树清理；`cancel()` / `shutdown()` 超时强杀改为连根终止整棵进程树（不再仅杀 `worker.py` 放生子进程），新增线程安全的 `request_cancel_external()` 供自动打包编排器跨线程安全触发清理；同时加固 `_engine_process` 关闭清理。
+  - `packer/cooker.py`：新增非阻塞后台读线程执行器 `_run_streaming_process()`，替换 `run_cook`、`run_stage`、`run_build_editor` 中主线程阻塞 `readline()`，解决 UE 静默编译 Shader 期间无法响应取消的问题，并绑定 Job Object 确保取消或退出时瞬间清理 `RunUAT.bat → AutomationTool → UnrealEditor-Cmd → ShaderCompileWorker` 整棵进程树。
+  - `packer/unrealpak.py` 与 `slimming/vcs_backend.py`：统一接入 `ProcessTreeJob` 与 `terminate_process_tree()`。
+- **修复不完整 `.svn` 工作副本离线 `revert` 假成功问题**：
+  - `slimming/vcs_backend.py` / `slimming/operations.py`：新增本地 `incomplete` 工作副本探测与 `resume_incomplete_checkout()`；当本地 `.svn` 为上次 `checkout` 中断遗留的 `incomplete` 状态时，自动转为 `cleanup + svn update` 断点续拉补全并在结束后复检完整性，正常完整 `.svn` 仍严格保持离线 `svn revert -R` 行为。
 
 ### v1.11（2026-12-16）
 

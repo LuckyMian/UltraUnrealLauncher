@@ -415,11 +415,21 @@ def run_slim_restore(
 
     backend = _make_backend(params)
 
-    # 双模式分流：有 .svn -> 仅本地 svn revert -R；无 .svn -> 重新 svn checkout
+    # 双模式分流：有 .svn -> 若工作副本不完整（上次 checkout 中断）则 cleanup + update 续拉，否则仅本地 svn revert -R；无 .svn -> 重新 svn checkout
     if (root / '.svn').is_dir():
-        if emit:
-            emit({'event': 'log', 'level': 'info', 'message': f'检测到本地 .svn，执行离线 svn revert -R 还原：{root}'})
-        result = backend.restore_from_local_svn(root, emit=emit, cancel_event=cancel_event)
+        has_incomplete = False
+        try:
+            has_incomplete = backend.has_incomplete_working_copy(root, cancel_event=cancel_event)
+        except SlimError:
+            has_incomplete = False
+        if has_incomplete:
+            if emit:
+                emit({'event': 'log', 'level': 'warning', 'message': f'检测到本地 .svn 处于不完整（incomplete）状态（上次拉取中断），自动执行 cleanup + svn update 断点续拉：{root}'})
+            result = backend.resume_incomplete_checkout(root, emit=emit, cancel_event=cancel_event)
+        else:
+            if emit:
+                emit({'event': 'log', 'level': 'info', 'message': f'检测到本地 .svn，执行离线 svn revert -R 还原：{root}'})
+            result = backend.restore_from_local_svn(root, emit=emit, cancel_event=cancel_event)
     else:
         if not svn_url:
             raise SlimError(

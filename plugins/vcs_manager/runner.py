@@ -9,6 +9,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
+from launcher.process_utils import ProcessTreeJob, terminate_process_tree
+
 
 @dataclass(frozen=True)
 class CommandResult:
@@ -36,10 +38,12 @@ class CommandRunner(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._process = QProcess(self)
+        self._process.started.connect(self._on_started)
         self._process.readyReadStandardOutput.connect(self._on_stdout)
         self._process.readyReadStandardError.connect(self._on_stderr)
         self._process.finished.connect(self._on_finished)
         self._process.errorOccurred.connect(self._on_error)
+        self._job: ProcessTreeJob | None = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
@@ -94,21 +98,47 @@ class CommandRunner(QObject):
             except OSError:
                 pass
 
+    def _on_started(self) -> None:
+        self._release_job()
+        pid = int(self._process.processId() or 0)
+        if pid > 0:
+            job = ProcessTreeJob()
+            job.assign_pid(pid)
+            self._job = job
+
+    def _release_job(self) -> None:
+        job = self._job
+        self._job = None
+        if job is not None:
+            job.close()
+
+    def _kill_process_tree(self) -> None:
+        pid = int(self._process.processId() or 0)
+        job = self._job
+        self._job = None
+        if pid > 0 or job is not None:
+            terminate_process_tree(pid, job=job)
+        if self.is_running():
+            self._process.kill()
+
     def cancel(self) -> None:
         if not self.is_running():
+            self._release_job()
             self._cleanup_temp_files()
             return
         self._cancelled = True
         self._timer.stop()
-        self._process.kill()
+        self._kill_process_tree()
 
     def shutdown(self) -> None:
         self._callback = None
         self._timer.stop()
         if self.is_running():
             self._cancelled = True
-            self._process.kill()
+            self._kill_process_tree()
             self._process.waitForFinished(1500)
+        else:
+            self._release_job()
         self._cleanup_temp_files()
 
     def _on_stdout(self) -> None:
@@ -186,7 +216,7 @@ class CommandRunner(QObject):
     def _on_timeout(self) -> None:
         if self.is_running():
             self._timed_out = True
-            self._process.kill()
+            self._kill_process_tree()
 
     def _on_error(self, error: QProcess.ProcessError) -> None:
         if self._done:
@@ -194,6 +224,7 @@ class CommandRunner(QObject):
         if error == QProcess.ProcessError.FailedToStart:
             self._timer.stop()
             self._done = True
+            self._release_job()
             self._cleanup_temp_files()
             cb = self._callback
             self._callback = None
@@ -208,6 +239,7 @@ class CommandRunner(QObject):
         self._on_stderr()
         self._flush_line_buffers()
         self._done = True
+        self._release_job()
         self._cleanup_temp_files()
         out_bytes = b"".join(self._stdout_chunks)
         err_bytes = b"".join(self._stderr_chunks)

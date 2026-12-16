@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from launcher.process_utils import ProcessTreeJob, terminate_process_tree, windows_no_window_flags
 from .config import (
     FAT32_MAX_SIZE,
     IO_COMPRESSION_MIN_BYTES_SAVED,
@@ -102,6 +103,7 @@ class UnrealPakExecutor:
         command = self._command(args)
         self._log("> " + " ".join(command))
         output: list[str] = []
+        job = ProcessTreeJob()
         try:
             process = subprocess.Popen(
                 command,
@@ -110,48 +112,41 @@ class UnrealPakExecutor:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=(
-                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                ),
+                creationflags=windows_no_window_flags(new_process_group=True),
             )
         except OSError as exc:
+            job.close()
             raise PackError(f"UnrealPak 启动失败: {exc}", "ERR_UNREALPAK_START") from exc
+        job.assign_popen(process)
 
         def drain() -> None:
             if process.stdout is None:
                 return
-            for line in process.stdout:
-                text = line.rstrip()
-                if text:
-                    output.append(text)
-                    self._log(text)
+            try:
+                for line in process.stdout:
+                    text = line.rstrip()
+                    if text:
+                        output.append(text)
+                        self._log(text)
+            except OSError:
+                pass
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
-        while process.poll() is None:
-            if self.cancel_event is not None and self.cancel_event.is_set():
-                process.terminate()
-                try:
-                    process.wait(timeout=0.8)
-                except subprocess.TimeoutExpired:
-                    if os.name == "nt":
-                        try:
-                            subprocess.run(
-                                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                check=False,
-                            )
-                        except OSError:
-                            pass
-                    process.kill()
-                    process.wait(timeout=2)
-                reader.join(timeout=0.5)
-                if process.stdout is not None:
-                    process.stdout.close()
-                raise PackError("操作已取消", "ERR_CANCELLED")
-            time.sleep(0.03)
+        try:
+            while process.poll() is None:
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    terminate_process_tree(process.pid, process=process, job=job, grace_sec=0.5)
+                    reader.join(timeout=0.5)
+                    if process.stdout is not None:
+                        process.stdout.close()
+                    raise PackError("操作已取消", "ERR_CANCELLED")
+                time.sleep(0.03)
+        finally:
+            if process.poll() is None:
+                terminate_process_tree(process.pid, process=process, job=job)
+            else:
+                job.close()
         reader.join(timeout=1)
         if process.stdout is not None:
             process.stdout.close()
