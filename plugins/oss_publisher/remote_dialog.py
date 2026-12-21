@@ -209,6 +209,13 @@ class RemoteMaintenanceDialog(QDialog):
         else:
             self.execute_button.setEnabled(bool(self.plan.get('total_delete_objects', 0)))
 
+    def shutdown(self):
+        job = getattr(self, 'job', None)
+        if job is not None:
+            job.shutdown()
+            self.job = None
+        self._busy = False
+
     def closeEvent(self, event):
         if self._busy:
             self.job.cancel()

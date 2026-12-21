@@ -3,3 +3,4 @@ PySideSix-Frameless-Window>=0.8.2
 alibabacloud-oss-v2>=1.4.1,<2
 boto3>=1.35,<2
 websockets>=14.0,<16
+psutil>=6,<8

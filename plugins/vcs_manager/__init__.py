@@ -310,7 +310,7 @@ class VcsCheckerService:
             err_lower = stderr.lower()
             return {
                 "ok": False,
-                "svn_exe": svn_exe,
+                "returncode": code, "stderr": stderr, "svn_exe": svn_exe,
                 "repo_root": str(target_path),
                 "locked": ("cleanup" in err_lower or "e155004" in err_lower),
                 "incomplete": False,
@@ -329,7 +329,7 @@ class VcsCheckerService:
         except Exception as exc:
             return {
                 "ok": False,
-                "svn_exe": svn_exe,
+                "returncode": code, "stderr": stderr, "svn_exe": svn_exe,
                 "repo_root": str(target_path),
                 "locked": False,
                 "incomplete": False,
@@ -361,7 +361,7 @@ class VcsCheckerService:
         ]
         return {
             "ok": True,
-            "svn_exe": svn_exe,
+            "returncode": code, "stderr": stderr, "svn_exe": svn_exe,
             "repo_root": str(target_path),
             "locked": summary.locked,
             "incomplete": summary.has_incomplete,
@@ -1109,7 +1109,7 @@ class VcsManagerPlugin(LauncherPlugin):
         "vcs.manager",
         "版本控制",
         "SVN 仓库全局管理、冲突解决、过滤规则初始化与工具环境设置",
-        version="1.3",
+        version="1.4",
         order=8,
     )
 
