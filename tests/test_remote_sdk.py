@@ -74,10 +74,11 @@ class SDKTest(unittest.TestCase):
             self.assertIs(preset['enable_cloud_store'], online)
             if online:
                 self.assertEqual(preset['storage_provider'], 'dogecloud')
-            self.executor.finished.emit('failed' if online else 'success', '发布')
+            self.executor.finished_detail.emit('failed' if online else 'success', '发布', '上传失败' if online else '')
         self.assertEqual(self.controller.start.call_count, 2)
         self.assertTrue(self.preset['enable_cloud_store'])
         self.assertEqual([e['event'] for e in self.events()], ['estimate', 'completed', 'estimate', 'failed'])
+        self.assertEqual(self.events()[-1]['reason'], '上传失败')
 
     def test_validation_and_busy(self):
         self.start(trusted=False)
@@ -98,13 +99,14 @@ class SDKTest(unittest.TestCase):
         self.sdk.tick()
         self.executor.estimate.emit(123)
         self.executor.estimate.emit(124)
-        self.executor.finished.emit('paused', '编译')
+        self.executor.finished_detail.emit('paused', '编译', '检测到冲突请处理')
         for name in ['EDITOR_BUILD', 'EDITOR_BUILD', 'RUNTIME_BUILD', 'COOK']:
             self.executor.step.emit(name, name, 'running', {})
             self.executor.step.emit(name, name, 'success', {})
-        self.executor.finished.emit('success', '')
+        self.executor.finished_detail.emit('success', '', '')
         self.assertEqual([e['event'] for e in self.events()], ['estimate', 'delay', 'revised', 'revised',
                          'interrupted', 'editor_done', 'runtime_done', 'cook_start', 'cook_done', 'completed'])
+        self.assertEqual(self.events()[4]['reason'], '检测到冲突请处理')
         self.assertEqual([e['seq'] for e in self.events()], list(range(1, 11)))
 
     def test_ack_and_reconnect(self):
@@ -112,7 +114,7 @@ class SDKTest(unittest.TestCase):
         send = self.transport.send_envelope
         msg = send.call_args.args[1]['msg_id']
         self.connect(ChannelState.DISCONNECTED)
-        self.executor.finished.emit('success', '')
+        self.executor.finished_detail.emit('success', '', '')
         self.sdk.tick()
         self.assertEqual(send.call_count, 1)
         self.connect(ChannelState.CONNECTED)
@@ -152,7 +154,7 @@ class SDKTest(unittest.TestCase):
         send.assert_called_once_with(PROD, first)
         for status in ('skipped', 'skipped', 'running', 'success'):
             self.executor.step.emit('COOK', '自动 Cook', status, {})
-        self.executor.finished.emit('success', '')
+        self.executor.finished_detail.emit('success', '', '')
         self.assertEqual([e['event'] for e in self.events()], ['estimate', 'rejected', 'cook_skipped', 'completed'])
         ack.source = 'erp-prod'
         self.sdk.dispatch(PROD, ack)
@@ -220,3 +222,35 @@ class SDKTest(unittest.TestCase):
         self.assertEqual(results[0]['status'], 'paused')
         task._run_worker.assert_not_called()
         checker.update_svn_repo.assert_not_called()
+
+    def test_legacy_finished_signal_fallback(self):
+        from PySide6.QtCore import QObject, Signal
+        from plugins.remote_sdk.commands.pack import PackCommand
+
+        class LegacyExecutor(QObject):
+            step = Signal(str, str, str, dict)
+            estimate = Signal(float)
+            finished = Signal(str, str)
+            busy = False
+
+            def available(self):
+                return True
+
+            def prepare(self, url, online):
+                return ({}, SimpleNamespace(unattended=True), 60)
+
+            def try_start(self, preset, config):
+                return True
+
+        legacy = LegacyExecutor()
+        cmd = PackCommand(legacy, self.box)
+        self.addCleanup(cmd.close)
+        task_id = uuid4().hex
+        cmd.start(CHANNEL, task_id, dict(task_id=task_id, project_id='1', project_name='旧版',
+                                         svn_url=URL, publish_online=False))
+        legacy.finished.emit('paused', '前置检查')
+        legacy.finished.emit('failed', '前置检查')
+        evts = [e for e in self.events() if e['task_id'] == task_id]
+        self.assertEqual([e['event'] for e in evts], ['estimate', 'interrupted', 'failed'])
+        self.assertEqual(evts[1]['reason'], '请在打包机检查并继续任务')
+        self.assertEqual(evts[2]['reason'], '任务失败或已取消，请检查打包机日志')

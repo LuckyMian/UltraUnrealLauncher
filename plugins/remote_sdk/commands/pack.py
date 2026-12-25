@@ -2,6 +2,35 @@ import re
 import time
 from urllib.parse import urlsplit
 
+_TRACEBACK_RE = re.compile(r'(?is)\btraceback\s*\(most recent call last\):.*')
+_URL_RE = re.compile(r'(?i)\b(?:https?|svn)://[^\s]+')
+_SECRET_RE = re.compile(
+    r'''(?i)((?:password|token|secret|access[_-]?key(?:id|secret)?|authorization)["']?[:=\s]+)[^\r\n]+'''
+)
+_USER_HOME_WIN_RE = re.compile(r'(?i)\b[a-z]:\\users\\[^\\\s]+', re.ASCII)
+_USER_HOME_POSIX_RE = re.compile(r'(?i)/(?:home|users)/[^/\s]+', re.ASCII)
+
+
+def sanitize_reason(text, max_len=240):
+    """纯标准库二次脱敏并截断透传原因，严禁依赖其他业务插件。"""
+    if text is None:
+        return ''
+    cleaned = str(text)
+    if not cleaned.strip():
+        return ''
+    cleaned = _TRACEBACK_RE.sub('', cleaned)
+    cleaned = _URL_RE.sub('<URL>', cleaned)
+    cleaned = _SECRET_RE.sub(r'\1***', cleaned)
+    cleaned = _USER_HOME_WIN_RE.sub('<USER_DIR>', cleaned)
+    cleaned = _USER_HOME_POSIX_RE.sub('<USER_DIR>', cleaned)
+    cleaned = re.sub(r'[\r\n\t]+', ' ', cleaned)
+    cleaned = re.sub(r'\s{2,}', ' ', cleaned).strip()
+    if max_len > 0 and len(cleaned) > max_len:
+        if max_len == 1:
+            return cleaned[:1]
+        return cleaned[: max_len - 1].rstrip() + '…'
+    return cleaned
+
 
 def repository(value):
     if not isinstance(value, str) or not re.fullmatch(r'(?:https?|svn)://[\w.-]+(?::[0-9]+)?/[\w./-]+', value):
@@ -25,8 +54,11 @@ class PackCommand:
         self.outbox = outbox
         self.task = None
         self.interval = None
+        finished_signal = getattr(executor, 'finished_detail', None)
+        if finished_signal is None:
+            finished_signal = executor.finished
         self.bindings = [(executor.step, self.step), (executor.estimate, self.revise),
-                         (executor.finished, self.finish)]
+                         (finished_signal, self.finish)]
         for signal, handler in self.bindings:
             signal.connect(handler)
 
@@ -100,16 +132,17 @@ class PackCommand:
                 self.interval = None
                 self.outbox.add(self.task, 'delay', step=label, delay_sec=seconds(over))
 
-    def finish(self, status, label):
+    def finish(self, status, label, reason=''):
         if not self.task:
             return
         self.check_delay()
         self.interval = None
+        clean = sanitize_reason(reason)
         if status == 'paused':
-            self.outbox.add(self.task, 'interrupted', step=label, reason='请在打包机检查并继续任务')
+            self.outbox.add(self.task, 'interrupted', step=label, reason=clean or '请在打包机检查并继续任务')
             return
         if status == 'success':
             self.outbox.add(self.task, 'completed', elapsed_sec=seconds(time.monotonic() - self.started))
         else:
-            self.outbox.add(self.task, 'failed', step=label, reason='任务失败或已取消，请检查打包机日志')
+            self.outbox.add(self.task, 'failed', step=label, reason=clean or '任务失败或已取消，请检查打包机日志')
         self.task = None
