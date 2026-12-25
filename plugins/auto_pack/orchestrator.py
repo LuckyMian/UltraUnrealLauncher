@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
+import re
 import threading
 import subprocess
 import time
@@ -12,6 +13,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, QEventLoop, QThread, QTimer, Signal, Slot
 
 from .diagnostics import RunLog, redact, retryable, sample
+from .process_cleanup import cleanup_residual_processes
 from .decision import (
     decide_cook,
     decide_editor_build,
@@ -88,6 +90,238 @@ class _PipelineTask(QObject):
         self._job_lock = threading.Lock()
         self._active_job: Any = None
         self._active_loop: QEventLoop | None = None
+        self._finish_cleanup_done: bool = False
+
+    def _build_process_cleanup_targets(self, *, wc_root: str = "") -> dict[str, Any]:
+        preset = self.pipeline.preset or {}
+        state = self.pipeline.project_state or {}
+        project_root = str(state.get("project_root") or preset.get("project_root") or "").strip()
+        uproject_path = str(state.get("uproject_path") or preset.get("uproject_path") or "").strip()
+        output_dirs = [
+            str(v).strip()
+            for v in (
+                preset.get("release_dir"),
+                preset.get("staging_dir"),
+                preset.get("output_dir"),
+                preset.get("local_store_dir"),
+            )
+            if str(v or "").strip()
+        ]
+        return {
+            "project_root": project_root,
+            "uproject_path": uproject_path,
+            "wc_root": str(wc_root or project_root).strip(),
+            "output_dirs": output_dirs,
+        }
+
+    def _run_residual_process_cleanup(
+        self,
+        *,
+        trigger: str,
+        include_gui_editor: bool,
+        wc_root: str = "",
+        budget_sec: float = 8.0,
+        wait_handle_release_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        """执行第二层定向残留进程清理；预检诊断模式不强杀任何外部进程。"""
+        if self.diagnostic:
+            return {"trigger": trigger, "skipped": True, "reason": "diagnostic"}
+        targets = self._build_process_cleanup_targets(wc_root=wc_root)
+        try:
+            report = cleanup_residual_processes(
+                trigger=trigger,
+                project_root=targets["project_root"],
+                uproject_path=targets["uproject_path"],
+                wc_root=targets["wc_root"],
+                output_dirs=targets["output_dirs"],
+                include_gui_editor=include_gui_editor,
+                budget_sec=budget_sec,
+                wait_handle_release_sec=wait_handle_release_sec,
+                journal=self.journal,
+            )
+        except Exception as exc:
+            report = {
+                "trigger": trigger,
+                "skipped": False,
+                "error": str(exc),
+                "terminated_pids": [],
+                "warnings": [f"进程清理异常：{exc}"],
+            }
+        terminated = report.get("terminated_pids") or []
+        if terminated:
+            self._log(f"残留进程清理（{trigger}）已终止 {len(terminated)} 个进程：{terminated}", "WARNING")
+        for warn in (report.get("warnings") or [])[:5]:
+            self._log(f"进程清理提示：{warn}", "WARNING")
+        return report
+
+    @staticmethod
+    def _build_cleanup_failure_payload(
+        cleanup_res: dict[str, Any] | None,
+        *,
+        process_cleanup: dict[str, Any] | None = None,
+        orig_error: str = "",
+    ) -> tuple[str, dict[str, Any]]:
+        data = cleanup_res if isinstance(cleanup_res, dict) else {}
+        raw_err = str(data.get("error") or data.get("stderr") or orig_error or "svn cleanup 失败").strip()
+        error_codes = [str(c).upper() for c in (data.get("error_codes") or []) if str(c).strip()]
+        if not error_codes and raw_err:
+            for m in re.finditer(r"\bE\d{6}\b", raw_err, re.IGNORECASE):
+                code = m.group(0).upper()
+                if code not in error_codes:
+                    error_codes.append(code)
+
+        raw_rel_paths = [str(p).strip() for p in (data.get("blocked_rel_paths") or []) if str(p).strip()]
+        blocked_files = raw_rel_paths[:10]
+        blocked_files_truncated = len(raw_rel_paths) > 10
+
+        access_denied = bool(data.get("access_denied")) or ("E720005" in error_codes) or (
+            "access is denied" in raw_err.lower() or "拒绝访问" in raw_err
+        )
+        readonly_cleared = [str(p) for p in (data.get("readonly_cleared") or []) if str(p).strip()]
+        cleanup_attempts = int(data.get("attempts") or data.get("cleanup_attempts") or 1)
+        orig_summary = redact(orig_error or raw_err).strip()
+        orig_summary = re.sub(r"\s+", " ", orig_summary)[:240]
+
+        parts: list[str] = ["SVN 工作副本根目录清理失败"]
+        if error_codes:
+            parts.append(f"（{'/'.join(error_codes[:4])}）")
+        if blocked_files:
+            sample_files = "、".join(blocked_files[:2])
+            suffix = f" 等 {len(raw_rel_paths)} 项" if len(raw_rel_paths) > 2 else ""
+            parts.append(f"：阻塞文件 {sample_files}{suffix}")
+        elif orig_summary:
+            parts.append(f"：{orig_summary}")
+        message = redact("".join(parts))
+        if len(message) > 240:
+            message = message[:237] + "..."
+
+        fields: dict[str, Any] = {
+            "failure_kind": "svn_lock_cleanup_failed",
+            "error_codes": error_codes,
+            "blocked_files": blocked_files,
+            "blocked_files_truncated": blocked_files_truncated,
+            "cleanup_attempts": cleanup_attempts,
+            "access_denied": access_denied,
+            "readonly_cleared": readonly_cleared,
+            "process_cleanup": dict(process_cleanup or {}),
+            "original_error_summary": orig_summary,
+            "cleanup_result": data,
+        }
+        return message, fields
+
+    def _call_with_optional_kwargs(self, service, name: str, *args, optional_kwargs: dict[str, Any]) -> Any:
+        """按服务方法签名兼容透传可选关键字参数（及 cancel_event）。"""
+        if service is None:
+            return None
+        method = service.get(name) if isinstance(service, dict) else getattr(service, name, None)
+        if not callable(method):
+            return None
+        call_kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(method).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for k, v in optional_kwargs.items():
+                if has_var_kw or k in params:
+                    call_kwargs[k] = v
+            if "cancel_event" not in call_kwargs and (has_var_kw or "cancel_event" in params):
+                call_kwargs["cancel_event"] = self.cancel_event
+        except (TypeError, ValueError):
+            pass
+        try:
+            return method(*args, **call_kwargs)
+        except Exception as exc:
+            self._log(f"调用服务 {name} 失败：{exc}", "ERROR")
+            return None
+
+    def _cleanup_repo_root_strict(
+        self,
+        checker,
+        root: str,
+        *,
+        reason: str,
+        orig_error: str = "",
+    ) -> dict[str, Any]:
+        """对 SVN 仓库根目录执行严格清理（前置清理残留进程 + 校验返回值 + 失败结构化落盘）。"""
+        resolved_root = ""
+        if checker is not None:
+            cand_root = self._call_cancellable(checker, "resolve_svn_wc_root", root)
+            if isinstance(cand_root, str) and cand_root.strip():
+                resolved_root = cand_root.strip()
+        wc_root = resolved_root or str(root)
+
+        proc_report_box: dict[str, Any] = {}
+
+        def _pre_hook(target_wc: str) -> dict[str, Any]:
+            rep = self._run_residual_process_cleanup(
+                trigger=f"pre_cleanup:{reason}",
+                include_gui_editor=True,
+                wc_root=target_wc or wc_root,
+                budget_sec=8.0,
+                wait_handle_release_sec=2.0,
+            )
+            proc_report_box["report"] = rep
+            return rep
+
+        method = checker.get("cleanup_svn_repo") if isinstance(checker, dict) else getattr(checker, "cleanup_svn_repo", None)
+        supports_hook = False
+        if callable(method):
+            try:
+                params = inspect.signature(method).parameters
+                supports_hook = "pre_cleanup_hook" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                supports_hook = False
+
+        if not supports_hook:
+            _pre_hook(wc_root)
+
+        res = self._call_with_optional_kwargs(
+            checker,
+            "cleanup_svn_repo",
+            wc_root,
+            optional_kwargs={
+                "auto_clear_readonly": True,
+                "pre_cleanup_hook": _pre_hook,
+            },
+        )
+        data = res if isinstance(res, dict) else {"ok": bool(res), "error": "" if res else "svn cleanup 未返回有效结果"}
+        self.journal.write(
+            "svn.log",
+            action="cleanup_strict",
+            reason=reason,
+            wc_root=redact(str(data.get("wc_root") or wc_root)),
+            ok=bool(data.get("ok")),
+            cancelled=bool(data.get("cancelled")),
+            attempts=int(data.get("attempts") or 1),
+            error_codes=list(data.get("error_codes") or []),
+            blocked_rel_paths=list(data.get("blocked_rel_paths") or [])[:10],
+            readonly_cleared=list(data.get("readonly_cleared") or []),
+            error=redact(str(data.get("error") or "")),
+        )
+        if self.cancel_event.is_set() or data.get("cancelled"):
+            return {"ok": False, "cancelled": True, "wc_root": wc_root, "result": data}
+        if data.get("ok"):
+            return {
+                "ok": True,
+                "cancelled": False,
+                "wc_root": str(data.get("wc_root") or wc_root),
+                "result": data,
+                "process_cleanup": proc_report_box.get("report") or {},
+            }
+        message, failure_fields = self._build_cleanup_failure_payload(
+            data,
+            process_cleanup=proc_report_box.get("report") or {},
+            orig_error=orig_error,
+        )
+        return {
+            "ok": False,
+            "cancelled": False,
+            "wc_root": str(data.get("wc_root") or wc_root),
+            "message": message,
+            "failure_fields": failure_fields,
+            "result": data,
+        }
 
     def _service(self, name: str):
         try:
@@ -747,17 +981,34 @@ class _PipelineTask(QObject):
                         self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
                         self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                     return
-                if isinstance(checked, dict) and checked.get("ok") is False and checked.get("locked"):
-                    self._log("检测到 SVN 工作副本被锁定，尝试自动执行 svn cleanup 后重新检查…", "WARNING")
-                    self._call_cancellable(checker, "cleanup_svn_repo", root)
-                    if self._abort_if_cancelled(StepId.PROJECT_SYNC):
+                did_strict_cleanup = False
+                if isinstance(checked, dict) and (checked.get("locked") or checked.get("incomplete")):
+                    self._log("检测到 SVN 工作副本存在锁或不完整状态，先清理残留进程并执行仓库根目录 svn cleanup…", "WARNING")
+                    cleanup_outcome = self._cleanup_repo_root_strict(
+                        checker,
+                        root,
+                        reason="locked_or_incomplete",
+                        orig_error=str(checked.get("error") or ""),
+                    )
+                    if cleanup_outcome.get("cancelled") or self._abort_if_cancelled(StepId.PROJECT_SYNC):
+                        if not self.cancel_event.is_set():
+                            self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
+                            self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                         return
+                    if not cleanup_outcome.get("ok"):
+                        err_msg = str(cleanup_outcome.get("message") or "SVN 工作副本根目录清理失败")
+                        failure_fields = dict(cleanup_outcome.get("failure_fields") or {})
+                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg, **failure_fields)
+                        self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
+                        return
+                    did_strict_cleanup = True
                     checked = self._inspect_svn(checker, root, include_remote=True)
                     if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (isinstance(checked, dict) and checked.get("cancelled")):
                         if not self.cancel_event.is_set():
                             self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
                             self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                         return
+
                 if not isinstance(checked, dict) or checked.get("ok") is False:
                     err_detail = str((checked or {}).get("error") or "SVN 状态检查失败或超时").strip()
                     err_msg = f"SVN 状态检查未完成，已阻止进入后续步骤：{err_detail}"
@@ -818,9 +1069,24 @@ class _PipelineTask(QObject):
 
                 project_decision = decide_project_sync({**state, **checked}, pull_only=pull_only)
                 if project_decision.action == "cleanup_and_reinspect":
-                    self._call_cancellable(checker, "cleanup_svn_repo", root)
-                    if self._abort_if_cancelled(StepId.PROJECT_SYNC):
+                    cleanup_outcome = self._cleanup_repo_root_strict(
+                        checker,
+                        root,
+                        reason="cleanup_and_reinspect",
+                        orig_error=str(checked.get("error") or ""),
+                    )
+                    if cleanup_outcome.get("cancelled") or self._abort_if_cancelled(StepId.PROJECT_SYNC):
+                        if not self.cancel_event.is_set():
+                            self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
+                            self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                         return
+                    if not cleanup_outcome.get("ok"):
+                        err_msg = str(cleanup_outcome.get("message") or "SVN 工作副本根目录清理失败")
+                        failure_fields = dict(cleanup_outcome.get("failure_fields") or {})
+                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg, **failure_fields)
+                        self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
+                        return
+                    did_strict_cleanup = True
                     checked = self._inspect_svn(checker, root, include_remote=True)
                     if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (isinstance(checked, dict) and checked.get("cancelled")):
                         if not self.cancel_event.is_set():
@@ -842,45 +1108,89 @@ class _PipelineTask(QObject):
                         return
                     project_decision = decide_project_sync({**state, **checked}, pull_only=pull_only)
                 if project_decision.action == "update":
-                    if checked.get("incomplete") or checked.get("locked"):
-                        self._log("检测到工作副本不完整或存在锁，先执行 svn cleanup 再续拉 svn update…", "WARNING")
-                        self._call_cancellable(checker, "cleanup_svn_repo", root)
-                        if self._abort_if_cancelled(StepId.PROJECT_SYNC):
+                    if (checked.get("incomplete") or checked.get("locked")) and not did_strict_cleanup:
+                        self._log("检测到工作副本不完整或存在锁，先执行仓库根目录 svn cleanup 再续拉 svn update…", "WARNING")
+                        cleanup_outcome = self._cleanup_repo_root_strict(
+                            checker,
+                            root,
+                            reason="pre_update",
+                            orig_error=str(checked.get("error") or ""),
+                        )
+                        if cleanup_outcome.get("cancelled") or self._abort_if_cancelled(StepId.PROJECT_SYNC):
+                            if not self.cancel_event.is_set():
+                                self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
+                                self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                             return
-                    updated = self._call_cancellable(checker, "update_svn_repo", root)
+                        if not cleanup_outcome.get("ok"):
+                            err_msg = str(cleanup_outcome.get("message") or "SVN 工作副本根目录清理失败")
+                            failure_fields = dict(cleanup_outcome.get("failure_fields") or {})
+                            self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg, **failure_fields)
+                            self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
+                            return
+
+                    update_proc_box: dict[str, Any] = {}
+
+                    def _update_pre_cleanup_hook(target_wc: str) -> dict[str, Any]:
+                        rep = self._run_residual_process_cleanup(
+                            trigger="pre_cleanup:update_retry",
+                            include_gui_editor=True,
+                            wc_root=target_wc or root,
+                            budget_sec=8.0,
+                            wait_handle_release_sec=2.0,
+                        )
+                        update_proc_box["report"] = rep
+                        return rep
+
+                    updated = self._call_with_optional_kwargs(
+                        checker,
+                        "update_svn_repo",
+                        root,
+                        optional_kwargs={
+                            "auto_clear_readonly": True,
+                            "pre_cleanup_hook": _update_pre_cleanup_hook,
+                        },
+                    )
                     if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (isinstance(updated, dict) and updated.get("cancelled")):
                         if not self.cancel_event.is_set():
                             self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
                             self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                         return
                     if not updated or not updated.get("ok"):
-                        direct_conflicts = list((updated or {}).get("conflicts") or [])
-                        if direct_conflicts:
-                            self._abort_on_svn_conflict(
-                                StepId.PROJECT_SYNC,
-                                direct_conflicts,
-                                sync_stage="post_update",
+                        if isinstance(updated, dict) and updated.get("failed_phase") == "cleanup":
+                            err_msg, failure_fields = self._build_cleanup_failure_payload(
+                                updated,
+                                process_cleanup=update_proc_box.get("report") or {},
+                                orig_error=str(updated.get("original_error") or updated.get("error") or ""),
                             )
-                            return
-                        timed_out = bool(isinstance(updated, dict) and updated.get("timed_out"))
-                        if not timed_out and not self.cancel_event.is_set():
-                            fallback_check = self._inspect_svn(checker, root, include_remote=False)
-                            if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (
-                                isinstance(fallback_check, dict) and fallback_check.get("cancelled")
-                            ):
-                                if not self.cancel_event.is_set():
-                                    self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
-                                    self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
-                                return
-                            if isinstance(fallback_check, dict) and fallback_check.get("conflicts"):
+                            project_decision = Decision(False, "cleanup_failed", err_msg, NodeStatus.FAILED, failure_fields)
+                        else:
+                            direct_conflicts = list((updated or {}).get("conflicts") or [])
+                            if direct_conflicts:
                                 self._abort_on_svn_conflict(
                                     StepId.PROJECT_SYNC,
-                                    fallback_check.get("conflicts"),
+                                    direct_conflicts,
                                     sync_stage="post_update",
                                 )
                                 return
-                        fail_reason = str((updated or {}).get("error") or "SVN 更新未完成")
-                        project_decision = Decision(False, "update_failed", fail_reason, NodeStatus.FAILED, {"result": updated or {}})
+                            timed_out = bool(isinstance(updated, dict) and updated.get("timed_out"))
+                            if not timed_out and not self.cancel_event.is_set():
+                                fallback_check = self._inspect_svn(checker, root, include_remote=False)
+                                if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (
+                                    isinstance(fallback_check, dict) and fallback_check.get("cancelled")
+                                ):
+                                    if not self.cancel_event.is_set():
+                                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
+                                        self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
+                                    return
+                                if isinstance(fallback_check, dict) and fallback_check.get("conflicts"):
+                                    self._abort_on_svn_conflict(
+                                        StepId.PROJECT_SYNC,
+                                        fallback_check.get("conflicts"),
+                                        sync_stage="post_update",
+                                    )
+                                    return
+                            fail_reason = str((updated or {}).get("error") or "SVN 更新未完成")
+                            project_decision = Decision(False, "update_failed", fail_reason, NodeStatus.FAILED, {"result": updated or {}})
                     else:
                         if updated.get("conflicts"):
                             self._abort_on_svn_conflict(
@@ -1318,6 +1628,20 @@ class _PipelineTask(QObject):
                     break
             if resolved_step is None:
                 resolved_step = self._current_step
+
+        # 中断/失败收尾：两层进程清理（预检诊断模式不强杀外部进程）
+        if not ok and not self.diagnostic and not self._finish_cleanup_done:
+            self._finish_cleanup_done = True
+            is_paused_without_cancel = status == NodeStatus.PAUSED and not self.cancel_event.is_set()
+            # 第一层：清理 UUL 自身记录的活跃子进程树
+            self.request_cancel_active_job(force_shutdown=not is_paused_without_cancel)
+            # 第二层：定向清理残留构建工具/SVN（PAUSED 态保留 GUI UnrealEditor.exe）
+            self._run_residual_process_cleanup(
+                trigger=f"finish:{status.value}",
+                include_gui_editor=not is_paused_without_cancel,
+                budget_sec=8.0,
+            )
+
         self.journal.write('diagnostics.jsonl', phase='finish', resources=sample(self.context))
         self.journal.write('task.log', level=status.value, message=redact(message))
         self.journal.write('result.json', ok=ok, status=status.value, message=redact(message),
@@ -1406,7 +1730,7 @@ class AutoPackOrchestrator(QObject):
         self.pipeline: PipelineContext | None = None
         self._last_config: PipelineConfig | None = None
         self._last_preset: dict[str, Any] = {}
-        self._paused_step: int | None = None
+        self._last_diagnostic: bool = False
         self.paused = False
         self._paused_step: int | None = None
         self._terminal_emitted_for_run = False
@@ -1441,6 +1765,54 @@ class AutoPackOrchestrator(QObject):
             "pack_mode": pack_mode,
         }
 
+    def _cleanup_residual_for_last_run(
+        self,
+        *,
+        trigger: str,
+        include_gui_editor: bool,
+        budget_sec: float,
+        async_run: bool = False,
+    ) -> None:
+        if self._last_diagnostic:
+            return
+        preset = self._last_preset or {}
+        state = (self.pipeline.project_state if self.pipeline is not None else {}) or {}
+        project_root = str(state.get("project_root") or preset.get("project_root") or "").strip()
+        uproject_path = str(state.get("uproject_path") or preset.get("uproject_path") or "").strip()
+        if not project_root and not uproject_path:
+            return
+        output_dirs = [
+            str(v).strip()
+            for v in (
+                preset.get("release_dir"),
+                preset.get("staging_dir"),
+                preset.get("output_dir"),
+                preset.get("local_store_dir"),
+            )
+            if str(v or "").strip()
+        ]
+        journal = self.task.journal if self.task is not None else None
+
+        def _do_cleanup() -> None:
+            try:
+                cleanup_residual_processes(
+                    trigger=trigger,
+                    project_root=project_root,
+                    uproject_path=uproject_path,
+                    wc_root=project_root,
+                    output_dirs=output_dirs,
+                    include_gui_editor=include_gui_editor,
+                    budget_sec=budget_sec,
+                    journal=journal,
+                )
+            except Exception:
+                pass
+
+        if async_run:
+            threading.Thread(target=_do_cleanup, name=f"autopack-proc-cleanup-{trigger}", daemon=True).start()
+        else:
+            _do_cleanup()
+
     @property
     def running(self) -> bool:
         return self.thread is not None and self.thread.isRunning()
@@ -1454,6 +1826,7 @@ class AutoPackOrchestrator(QObject):
         self.cancel_event.clear()
         self._last_config = config or PipelineConfig()
         self._last_preset = dict(preset or {})
+        self._last_diagnostic = bool(diagnostic)
         self.pipeline = PipelineContext(config=self._last_config, preset=self._last_preset)
         self.thread = QThread(self)
         self.task = _PipelineTask(
@@ -1516,6 +1889,12 @@ class AutoPackOrchestrator(QObject):
             cancel_result = self._build_cancel_result("任务已取消", trigger="cancel")
             self.paused = False
             self._paused_step = None
+            self._cleanup_residual_for_last_run(
+                trigger="cancel_paused",
+                include_gui_editor=True,
+                budget_sec=8.0,
+                async_run=True,
+            )
             self.pipeline = None
             if not self._terminal_emitted_for_run:
                 self._terminal_emitted_for_run = True
@@ -1566,6 +1945,7 @@ class AutoPackOrchestrator(QObject):
         self.running_changed.emit(False)
 
     def shutdown(self) -> None:
+        task_ref = self.task
         self.cancel()
         if self.thread is not None and self.thread.isRunning():
             if not self.thread.wait(2500):
@@ -1575,5 +1955,13 @@ class AutoPackOrchestrator(QObject):
                 self.thread.wait(2500)
         elif self.task is not None:
             self.task.request_cancel_active_job(force_shutdown=True)
+        need_second_layer = task_ref is None or not getattr(task_ref, "_finish_cleanup_done", False)
+        if need_second_layer:
+            self._cleanup_residual_for_last_run(
+                trigger="shutdown",
+                include_gui_editor=True,
+                budget_sec=3.0,
+                async_run=False,
+            )
         self.task = None
         self.thread = None

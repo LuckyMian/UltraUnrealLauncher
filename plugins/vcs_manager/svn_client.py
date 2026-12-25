@@ -5,9 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import locale
+import os
 from pathlib import Path
+import re
+import stat
 import sys
 import tempfile
+from typing import Any, Iterable
 import xml.etree.ElementTree as ET
 
 
@@ -339,15 +343,269 @@ def parse_svn_log_xml(xml_text: str) -> list[SvnLogEntry]:
     return result
 
 
+_E720005_WC_CONTEXT_HINTS = (
+    ".svn",
+    "move",
+    "work queue",
+    "wc db",
+    "cleanup",
+    "pristine",
+    "can't set file",
+    "can't open file",
+    "can't remove file",
+    "工作队列",
+    "移动",
+)
+
+_SVN_ERROR_CODE_RE = re.compile(r"\bE\d{6}\b", re.IGNORECASE)
+_SVN_MOVE_PATHS_RE = re.compile(
+    r"Can't\s+move\s+'([^']+)'\s+to\s+'([^']+)'",
+    re.IGNORECASE,
+)
+_SVN_QUOTED_PATH_RE = re.compile(r"'([^'\r\n]+)'")
+
+
 def needs_cleanup_from_error(stderr_text: str) -> bool:
     lower = (stderr_text or "").lower()
-    return (
+    if (
         "e155004" in lower
+        or "e155037" in lower
+        or "e155009" in lower
         or ("working copy" in lower and "locked" in lower)
         or "run 'svn cleanup'" in lower
         or "svn cleanup" in lower
+        or "previous operation has not finished" in lower
+        or "failed to run the wc db work queue" in lower
         or "unable to create pristine install stream" in lower
+    ):
+        return True
+    if "e720005" in lower and any(hint in lower for hint in _E720005_WC_CONTEXT_HINTS):
+        return True
+    return False
+
+
+def _looks_like_fs_path(token: str) -> bool:
+    text = (token or "").strip()
+    if not text or len(text) < 2:
+        return False
+    low = text.lower()
+    if low.startswith(("svn ", "http://", "https://", "svn://")):
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", text) or text.startswith("\\\\") or text.startswith("/"):
+        return True
+    if ("\\" in text or "/" in text) and not low.startswith("e1"):
+        return True
+    return False
+
+
+def _to_sanitized_rel_path(raw_path: str, wc_root: str) -> str:
+    text = (raw_path or "").strip()
+    if not text:
+        return ""
+    if wc_root:
+        try:
+            root_path = Path(wc_root).resolve()
+            cand = Path(text)
+            cand_resolved = (cand if cand.is_absolute() else (root_path / cand)).resolve()
+            if cand_resolved.is_relative_to(root_path):
+                rel = cand_resolved.relative_to(root_path).as_posix()
+                return rel if rel else "."
+        except (OSError, ValueError):
+            pass
+        # 回退字符串前缀匹配（兼容单测中构造的虚拟 Windows 盘符路径）
+        norm_root = os.path.normpath(wc_root).replace("/", "\\").rstrip("\\").lower()
+        norm_cand = os.path.normpath(text).replace("/", "\\")
+        if norm_cand.lower() == norm_root:
+            return "."
+        prefix = norm_root + "\\"
+        if norm_cand.lower().startswith(prefix):
+            return norm_cand[len(prefix) :].replace("\\", "/")
+    # 不在 wc_root 内时仅保留文件名，避免泄露本机绝对路径
+    return Path(text.replace("\\", "/")).name or text
+
+
+def parse_svn_error_details(
+    stderr: str,
+    stdout: str = "",
+    wc_root: str = "",
+) -> dict[str, Any]:
+    """解析 SVN 错误输出，提取去重错误码、阻塞路径与脱敏相对路径。"""
+    combined = "\n".join(part for part in (stderr or "", stdout or "") if part)
+    lower = combined.lower()
+
+    error_codes: list[str] = []
+    for match in _SVN_ERROR_CODE_RE.finditer(combined):
+        code = match.group(0).upper()
+        if code not in error_codes:
+            error_codes.append(code)
+
+    blocked_paths: list[str] = []
+    seen_norm: set[str] = set()
+
+    def _add_path(raw: str) -> None:
+        cleaned = (raw or "").strip()
+        if not _looks_like_fs_path(cleaned):
+            return
+        key = os.path.normcase(os.path.normpath(cleaned))
+        if key not in seen_norm:
+            seen_norm.add(key)
+            blocked_paths.append(cleaned)
+
+    # 优先提取 move 'src' to 'dst'，并将目标文件排在前面便于定位业务资产
+    for mv in _SVN_MOVE_PATHS_RE.finditer(combined):
+        _add_path(mv.group(2))
+        _add_path(mv.group(1))
+
+    for quoted in _SVN_QUOTED_PATH_RE.finditer(combined):
+        _add_path(quoted.group(1))
+
+    blocked_rel_paths: list[str] = []
+    seen_rel: set[str] = set()
+    for p in blocked_paths:
+        rel = _to_sanitized_rel_path(p, wc_root)
+        if not rel or rel == ".":
+            continue
+        key = rel.lower()
+        if key not in seen_rel:
+            seen_rel.add(key)
+            blocked_rel_paths.append(rel)
+
+    access_denied = (
+        "E720005" in error_codes
+        or "access is denied" in lower
+        or "拒绝访问" in combined
+        or "permission denied" in lower
     )
+    work_queue_stuck = (
+        "E155009" in error_codes
+        or "E155037" in error_codes
+        or "wc db work queue" in lower
+        or "previous operation has not finished" in lower
+    )
+    return {
+        "error_codes": error_codes,
+        "blocked_paths": blocked_paths,
+        "blocked_rel_paths": blocked_rel_paths,
+        "access_denied": access_denied,
+        "work_queue_stuck": work_queue_stuck,
+    }
+
+
+def resolve_wc_root_fallback(target_path: str) -> str:
+    """向上查找最近的包含 .svn 目录的祖先目录作为工作副本根目录（避免误清父仓库）。"""
+    raw = str(target_path or "").strip()
+    if not raw:
+        return ""
+    try:
+        current = Path(raw)
+        if current.is_file():
+            current = current.parent
+        for candidate in (current, *current.parents):
+            if (candidate / ".svn").is_dir():
+                return str(candidate)
+    except OSError:
+        pass
+    return raw
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if attrs & reparse_flag:
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _has_reparse_in_chain(path: Path, stop_at: Path) -> bool:
+    """检查 path 及位于 stop_at 之下的每一级父目录是否包含 symlink/junction/重解析点。"""
+    cur = path
+    while True:
+        if _is_reparse_or_symlink(cur):
+            return True
+        if cur == stop_at or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def clear_readonly_for_paths(wc_root: str, paths: Iterable[str]) -> list[str]:
+    """仅对严格位于 wc_root 内的普通阻塞文件或 .svn/tmp/svn-* 解除只读位。
+
+    安全边界：
+    - 严格校验 `resolved.is_relative_to(root_resolved)`，拒绝路径逃逸；
+    - 拒绝目录、符号链接/junction/重解析点；
+    - 拒绝 `.svn/wc.db*` 及除 `.svn/tmp/svn-*` 外的全部 `.svn` 元数据文件。
+    """
+    raw_root = str(wc_root or "").strip()
+    if not raw_root:
+        return []
+    try:
+        root_path = Path(raw_root)
+        if not root_path.is_dir() or _is_reparse_or_symlink(root_path):
+            return []
+        root_resolved = root_path.resolve()
+    except OSError:
+        return []
+
+    cleared: list[str] = []
+    seen: set[str] = set()
+    for raw in paths or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            cand = Path(text)
+            if not cand.is_absolute():
+                cand = root_resolved / cand
+            # 先在不解析符号链接的状态下检测路径及其中间目录是否含重解析点
+            if not cand.exists() and not cand.is_symlink():
+                continue
+            if _is_reparse_or_symlink(cand):
+                continue
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                continue
+            if _has_reparse_in_chain(cand, root_resolved):
+                continue
+            if not resolved.is_file():
+                continue
+
+            rel = resolved.relative_to(root_resolved)
+            parts_lower = [part.lower() for part in rel.parts]
+            if not parts_lower:
+                continue
+            if parts_lower[0] == ".svn":
+                # 仅允许 .svn/tmp/svn-* 临时文件，明确禁止 .svn/wc.db* 与其他元数据
+                if not (
+                    len(parts_lower) == 3
+                    and parts_lower[1] == "tmp"
+                    and parts_lower[2].startswith("svn-")
+                ):
+                    continue
+
+            st = os.lstat(resolved)
+            attrs = getattr(st, "st_file_attributes", 0)
+            readonly_flag = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)
+            is_readonly = (not bool(st.st_mode & stat.S_IWRITE)) or bool(attrs & readonly_flag)
+            if not is_readonly:
+                continue
+
+            os.chmod(resolved, st.st_mode | stat.S_IWRITE)
+            rel_posix = rel.as_posix()
+            if rel_posix not in seen:
+                seen.add(rel_posix)
+                cleared.append(rel_posix)
+        except (OSError, ValueError):
+            continue
+    return cleared
 
 
 def ensure_svn_tmp_dir(target_path: str) -> bool:
