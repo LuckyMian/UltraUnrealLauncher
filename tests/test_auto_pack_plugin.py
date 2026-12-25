@@ -942,10 +942,18 @@ class AutoPackPluginTests(unittest.TestCase):
             page = AutoPackPage(_Context(ROOT), storage=storage)
             self.addCleanup(page.shutdown)
 
-            self.assertFalse(page.project_pull_only_check.isChecked())
+            self.assertTrue(page.project_pull_only_check.isChecked())
             page.config_name_edit.setText("仅拉取配置")
-            page.project_pull_only_check.setChecked(True)
+            page.project_pull_only_check.setChecked(False)
             page.save_config()
+
+            reloaded_false = AutoPackPage(_Context(ROOT), storage=storage)
+            self.addCleanup(reloaded_false.shutdown)
+            self.assertFalse(reloaded_false.project_pull_only_check.isChecked())
+            self.assertFalse(reloaded_false._config().project_pull_only)
+
+            reloaded_false.project_pull_only_check.setChecked(True)
+            reloaded_false.save_config()
 
             reloaded = AutoPackPage(_Context(ROOT), storage=storage)
             self.addCleanup(reloaded.shutdown)

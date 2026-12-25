@@ -460,6 +460,88 @@ class _PipelineTask(QObject):
                 self._set_step(self._current_step, NodeStatus.FAILED, f"流水线异常：{exc}")
             self._finish(False, NodeStatus.FAILED, f"自动打包流水线异常：{exc}", interrupted_step=self._current_step)
 
+    @staticmethod
+    def _sanitize_conflict_path(item: Any, project_root: str = "") -> tuple[str, str]:
+        """提取并脱敏单条冲突记录的相对路径（绝不读取 full_path，单条长度 <= 80 字符）。"""
+        raw_path = ""
+        status = "C"
+        if isinstance(item, dict):
+            raw_path = str(item.get("path") or "").strip()
+            raw_status = str(item.get("status") or item.get("item") or "").strip()
+            if raw_status:
+                status = raw_status[:24]
+        elif isinstance(item, str):
+            raw_path = item.strip()
+        if not raw_path:
+            return "", status
+        normalized = raw_path.replace("\\", "/")
+        candidate = Path(normalized)
+        if candidate.is_absolute() or (len(normalized) >= 2 and normalized[1] == ":") or normalized.startswith("//"):
+            rel = ""
+            if project_root:
+                try:
+                    rel = candidate.relative_to(Path(project_root)).as_posix()
+                except ValueError:
+                    rel = ""
+            normalized = rel or candidate.name
+        normalized = redact(normalized).replace("\\", "/").lstrip("/")
+        if len(normalized) > 80:
+            normalized = normalized[:77] + "..."
+        return normalized, status
+
+    def _abort_on_svn_conflict(
+        self,
+        step: StepId,
+        conflicts: Any,
+        *,
+        sync_stage: str,
+        project_name: str = "",
+    ) -> None:
+        """统一收口 SVN 冲突中断：输出脱敏相对路径列表与中文摘要并置为 PAUSED。"""
+        raw_list = list(conflicts or []) if isinstance(conflicts, (list, tuple, set)) else ([conflicts] if conflicts else [])
+        resolved_project = str(
+            project_name
+            or self.pipeline.project_state.get("project_name")
+            or self.pipeline.preset.get("project_name")
+            or self.pipeline.preset.get("preset_name")
+            or self.pipeline.preset.get("name")
+            or ""
+        ).strip()
+        root = str(self.pipeline.project_state.get("project_root") or self.pipeline.preset.get("project_root") or "")
+        sanitized: list[dict[str, str]] = []
+        for item in raw_list:
+            rel_path, status = self._sanitize_conflict_path(item, root)
+            entry = {"path": rel_path or "<unknown>", "status": status}
+            sanitized.append(entry)
+        conflict_count = len(raw_list)
+        conflict_truncated = conflict_count > 10
+        stored_conflicts = sanitized[:10]
+
+        stage_label = "更新前检查" if sync_stage == "pre_update_check" else "SVN 更新后"
+        proj_prefix = f"项目「{resolved_project}」" if resolved_project else "项目仓库"
+        preview_paths = [c["path"] for c in stored_conflicts[:5] if c.get("path")]
+        if preview_paths:
+            files_summary = "、".join(preview_paths)
+            if conflict_count > len(preview_paths):
+                files_summary += f" 等 {conflict_count} 项"
+            message = f"{proj_prefix}在{stage_label}检测到 {conflict_count} 个 SVN 冲突，已暂停等待人工处理：{files_summary}"
+        else:
+            message = f"{proj_prefix}在{stage_label}检测到 {conflict_count} 个 SVN 冲突，已暂停等待人工处理"
+        if len(message) > 240:
+            message = message[:237] + "..."
+
+        self._set_step(
+            step,
+            NodeStatus.PAUSED,
+            message,
+            conflicts=stored_conflicts,
+            conflict_count=conflict_count,
+            conflict_truncated=conflict_truncated,
+            sync_stage=sync_stage,
+            project_name=resolved_project,
+        )
+        self._finish(False, NodeStatus.PAUSED, message, interrupted_step=step)
+
     def _inspect_svn(self, checker, root, *, include_remote):
         delays = (5, 15, 30) if include_remote and self.pipeline.config.unattended else ()
         for attempt, delay in enumerate((0, *delays), 1):
@@ -470,9 +552,11 @@ class _PipelineTask(QObject):
             result = self._call_cancellable(checker, 'inspect_svn_repo', root, include_remote=include_remote)
             data = result if isinstance(result, dict) else {}
             self.journal.write('svn.log', attempt=attempt, remote=include_remote,
+                               pull_only=bool(self.pipeline.config.project_pull_only),
                                error=redact(data.get('error', '') if data else '状态服务未返回有效结果'),
                                stderr=redact(data.get('stderr', '')),
                                local_changes=len(data.get('local_changes') or []),
+                               remote_updates=len(data.get('remote_updates') or []),
                                conflicts=len(data.get('conflicts') or []),
                                **{k: data.get(k) for k in ('ok', 'clean', 'locked', 'incomplete',
                                                            'timed_out', 'cancelled', 'returncode')})
@@ -605,7 +689,9 @@ class _PipelineTask(QObject):
                 if root.exists() and any(root.iterdir()) and (
                     not state.get("has_svn") or not state.get("has_uproject")
                 ):
-                    self._finish(False, NodeStatus.PAUSED, "目录非空且工程不完整，请手动检查后继续", interrupted_step=StepId.PROJECT_SYNC)
+                    msg = "目录非空且工程不完整，请手动检查后继续"
+                    self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, msg)
+                    self._finish(False, NodeStatus.PAUSED, msg, interrupted_step=StepId.PROJECT_SYNC)
                     return
             if project_decision.action in {"slim_restore", "revert_and_update"}:
                 self._log(
@@ -628,9 +714,31 @@ class _PipelineTask(QObject):
                 if cfg.unattended:
                     # 状态检查不提供仓库 URL；用同一个 SVN 客户端核对实际工作副本。
                     exe = self._call(checker, "get_svn_executable")
-                    info = subprocess.run([exe, "info", "--show-item", "url", "--non-interactive", "--", root],
-                                          capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    if info.returncode or info.stdout.decode().strip().rstrip("/") != preset["svn_url"].rstrip("/"):
+                    if not exe or (isinstance(exe, str) and not exe.strip()):
+                        err_msg = "未找到可用的 SVN 客户端，无法校验工作副本仓库地址"
+                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg)
+                        self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
+                        return
+                    try:
+                        info = subprocess.run(
+                            [exe, "info", "--show-item", "url", "--non-interactive", "--", root],
+                            capture_output=True,
+                            timeout=30,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        err_msg = f"校验 SVN 工作副本地址失败：{redact(str(exc))}"
+                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg)
+                        self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
+                        return
+                    actual_url = (
+                        info.stdout.decode("utf-8", errors="replace")
+                        if isinstance(info.stdout, (bytes, bytearray))
+                        else str(info.stdout or "")
+                    ).strip().rstrip("/")
+                    expected_url = str(preset.get("svn_url") or "").strip().rstrip("/")
+                    if info.returncode or actual_url != expected_url:
+                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, "工作副本与任务仓库不一致")
                         self._finish(False, NodeStatus.FAILED, "工作副本与任务仓库不一致", interrupted_step=StepId.PROJECT_SYNC)
                         return
                 checked = self._inspect_svn(checker, root, include_remote=True)
@@ -638,17 +746,6 @@ class _PipelineTask(QObject):
                     if not self.cancel_event.is_set():
                         self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
                         self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
-                    return
-                if cfg.unattended and (not checked or not checked.get("ok") or not checked.get("clean") or checked.get("local_changes")
-                                       or checked.get("conflicts") or checked.get("locked") or checked.get("incomplete")):
-                    reasons = [label for key, label in (('locked', '工作副本锁定'), ('incomplete', '工作副本不完整'),
-                                                         ('local_changes', '本地修改'), ('conflicts', '冲突')) if checked.get(key)]
-                    if not checked.get('ok'):
-                        reasons.append(redact(checked.get('error') or '状态查询失败'))
-                    reason = '；'.join(reasons) or '工作副本未确认干净'
-                    message = f'请检查 SVN 状态及本地修改后继续：{reason}'
-                    self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, message)
-                    self._finish(False, NodeStatus.PAUSED, message, interrupted_step=StepId.PROJECT_SYNC)
                     return
                 if isinstance(checked, dict) and checked.get("ok") is False and checked.get("locked"):
                     self._log("检测到 SVN 工作副本被锁定，尝试自动执行 svn cleanup 后重新检查…", "WARNING")
@@ -668,12 +765,26 @@ class _PipelineTask(QObject):
                     self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
                     return
 
+                if checked.get("conflicts"):
+                    self._abort_on_svn_conflict(
+                        StepId.PROJECT_SYNC,
+                        checked.get("conflicts"),
+                        sync_stage="pre_update_check",
+                    )
+                    return
+
                 local_changes = list(checked.get("local_changes") or [])
-                # 若工作副本缺失文件（状态全为 '!' missing 且无其他修改），自动先执行 SVN 还原再重新检查
+                # 若工作副本缺失文件（状态全为 '!' missing 且无其他修改）：
+                # 本地模式自动执行 SVN 还原；无人值守模式跳过自动还原并暂停保护现场。
                 if local_changes and all(
                     isinstance(item, dict) and str(item.get("status") or item.get("item") or "").strip().lower() in {"!", "missing"}
                     for item in local_changes
                 ):
+                    if cfg.unattended:
+                        msg = f"检测到工作副本存在 {len(local_changes)} 项缺失文件（!），无人值守模式跳过自动还原，请手动检查后继续"
+                        self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, msg, local_changes=local_changes)
+                        self._finish(False, NodeStatus.PAUSED, msg, interrupted_step=StepId.PROJECT_SYNC)
+                        return
                     self._log(f"检测到工作副本有 {len(local_changes)} 项缺失文件（!），先自动执行 SVN 还原…", "LOG")
                     restore_res = self._run_worker("slim_restore")
                     if self._abort_if_cancelled(StepId.PROJECT_SYNC):
@@ -697,6 +808,13 @@ class _PipelineTask(QObject):
                         self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg, result=checked or {})
                         self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
                         return
+                    if checked.get("conflicts"):
+                        self._abort_on_svn_conflict(
+                            StepId.PROJECT_SYNC,
+                            checked.get("conflicts"),
+                            sync_stage="pre_update_check",
+                        )
+                        return
 
                 project_decision = decide_project_sync({**state, **checked}, pull_only=pull_only)
                 if project_decision.action == "cleanup_and_reinspect":
@@ -715,6 +833,13 @@ class _PipelineTask(QObject):
                         self._set_step(StepId.PROJECT_SYNC, NodeStatus.FAILED, err_msg, result=checked or {})
                         self._finish(False, NodeStatus.FAILED, err_msg, interrupted_step=StepId.PROJECT_SYNC)
                         return
+                    if checked.get("conflicts"):
+                        self._abort_on_svn_conflict(
+                            StepId.PROJECT_SYNC,
+                            checked.get("conflicts"),
+                            sync_stage="pre_update_check",
+                        )
+                        return
                     project_decision = decide_project_sync({**state, **checked}, pull_only=pull_only)
                 if project_decision.action == "update":
                     if checked.get("incomplete") or checked.get("locked"):
@@ -729,17 +854,59 @@ class _PipelineTask(QObject):
                             self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
                         return
                     if not updated or not updated.get("ok"):
-                        has_conflicts = bool(isinstance(updated, dict) and updated.get("conflicts"))
-                        fail_status = NodeStatus.PAUSED if has_conflicts else NodeStatus.FAILED
-                        fail_reason = str((updated or {}).get("error") or ("SVN 更新后存在冲突" if has_conflicts else "SVN 更新未完成"))
-                        project_decision = Decision(False, "pause" if has_conflicts else "update_failed", fail_reason, fail_status, {"result": updated or {}})
+                        direct_conflicts = list((updated or {}).get("conflicts") or [])
+                        if direct_conflicts:
+                            self._abort_on_svn_conflict(
+                                StepId.PROJECT_SYNC,
+                                direct_conflicts,
+                                sync_stage="post_update",
+                            )
+                            return
+                        timed_out = bool(isinstance(updated, dict) and updated.get("timed_out"))
+                        if not timed_out and not self.cancel_event.is_set():
+                            fallback_check = self._inspect_svn(checker, root, include_remote=False)
+                            if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (
+                                isinstance(fallback_check, dict) and fallback_check.get("cancelled")
+                            ):
+                                if not self.cancel_event.is_set():
+                                    self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
+                                    self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
+                                return
+                            if isinstance(fallback_check, dict) and fallback_check.get("conflicts"):
+                                self._abort_on_svn_conflict(
+                                    StepId.PROJECT_SYNC,
+                                    fallback_check.get("conflicts"),
+                                    sync_stage="post_update",
+                                )
+                                return
+                        fail_reason = str((updated or {}).get("error") or "SVN 更新未完成")
+                        project_decision = Decision(False, "update_failed", fail_reason, NodeStatus.FAILED, {"result": updated or {}})
                     else:
+                        if updated.get("conflicts"):
+                            self._abort_on_svn_conflict(
+                                StepId.PROJECT_SYNC,
+                                updated.get("conflicts"),
+                                sync_stage="post_update",
+                            )
+                            return
                         state = self._call(oss, "inspect_project_state", preset) or state
                         post_check = self._inspect_svn(checker, root, include_remote=False)
-                        if isinstance(post_check, dict) and (post_check.get("ok") is False or post_check.get("incomplete") or post_check.get("conflicts")):
-                            if post_check.get("conflicts"):
-                                project_decision = Decision(False, "pause", f"SVN 更新后存在 {len(post_check['conflicts'])} 个冲突文件", NodeStatus.PAUSED, {"result": post_check})
-                            elif post_check.get("incomplete"):
+                        if self._abort_if_cancelled(StepId.PROJECT_SYNC) or (
+                            isinstance(post_check, dict) and post_check.get("cancelled")
+                        ):
+                            if not self.cancel_event.is_set():
+                                self._set_step(StepId.PROJECT_SYNC, NodeStatus.PAUSED, "任务已取消")
+                                self._finish(False, NodeStatus.PAUSED, "任务已取消", interrupted_step=StepId.PROJECT_SYNC)
+                            return
+                        if isinstance(post_check, dict) and post_check.get("conflicts"):
+                            self._abort_on_svn_conflict(
+                                StepId.PROJECT_SYNC,
+                                post_check.get("conflicts"),
+                                sync_stage="post_update",
+                            )
+                            return
+                        if isinstance(post_check, dict) and (post_check.get("ok") is False or post_check.get("incomplete")):
+                            if post_check.get("incomplete"):
                                 project_decision = Decision(False, "update_incomplete", "SVN 更新结束后工作副本仍不完整（incomplete），已阻止进入后续步骤", NodeStatus.FAILED, {"result": post_check})
                             else:
                                 project_decision = Decision(False, "update_failed", f"SVN 更新后状态核验失败：{post_check.get('error') or '未知错误'}", NodeStatus.FAILED, {"result": post_check})
@@ -1241,16 +1408,49 @@ class AutoPackOrchestrator(QObject):
         self._last_preset: dict[str, Any] = {}
         self._paused_step: int | None = None
         self.paused = False
+        self._paused_step: int | None = None
+        self._terminal_emitted_for_run = False
+
+    def _is_last_unattended(self) -> bool:
+        return bool(getattr(self._last_config, "unattended", False))
+
+    def _build_cancel_result(self, reason: str = "任务已取消", *, trigger: str = "cancel") -> dict[str, Any]:
+        step_int = self._paused_step
+        step_label = ""
+        if step_int is not None:
+            try:
+                sid = StepId(int(step_int))
+                step_label = f"{sid.display_code}. {sid.label}"
+            except (TypeError, ValueError):
+                step_int = None
+        preset = self._last_preset or {}
+        project_state = self.pipeline.project_state if self.pipeline is not None else {}
+        pack_mode = self._last_config.pack_mode.value if self._last_config is not None else ""
+        return {
+            "ok": False,
+            "status": NodeStatus.FAILED.value,
+            "message": reason,
+            "interrupted_step": step_int,
+            "interrupted_step_label": step_label,
+            "trigger": trigger,
+            "unattended": self._is_last_unattended(),
+            "cancelled": True,
+            "project_name": str(project_state.get("project_name") or preset.get("project_name") or ""),
+            "preset_name": str(preset.get("preset_name") or preset.get("name") or ""),
+            "preset_id": str(preset.get("id") or (self._last_config.preset_id if self._last_config else "")),
+            "pack_mode": pack_mode,
+        }
 
     @property
     def running(self) -> bool:
         return self.thread is not None and self.thread.isRunning()
 
     def start(self, preset: dict[str, Any], config: PipelineConfig | None = None, *, diagnostic: bool = False) -> bool:
-        if self.thread is not None or (self.paused and self._last_config.unattended):
+        if self.thread is not None or (self.paused and self._is_last_unattended()):
             return False
         self.paused = False
         self._paused_step = None
+        self._terminal_emitted_for_run = False
         self.cancel_event.clear()
         self._last_config = config or PipelineConfig()
         self._last_preset = dict(preset or {})
@@ -1282,10 +1482,11 @@ class AutoPackOrchestrator(QObject):
     def continue_current(self, config: PipelineConfig | None = None, preset: dict[str, Any] | None = None) -> bool:
         if self.running or not self.pipeline:
             return False
-        if self._last_config.unattended:
+        if self._is_last_unattended():
             if not self.paused or self.thread is not None:
                 return False
             self.paused = False
+            self._paused_step = None
             return self.start(self._last_preset, self._last_config)
         effective_preset = dict(preset) if preset else self._last_preset
         return self.start(effective_preset, config or self._last_config)
@@ -1293,44 +1494,58 @@ class AutoPackOrchestrator(QObject):
     def run_diagnostic(self, preset: dict[str, Any], config: PipelineConfig | None = None) -> bool:
         return self.start(preset, config, diagnostic=True)
 
+    def abort_paused_remote(self, reason: str = "用户手动取消远程任务") -> bool:
+        if self.thread is not None or not (self.paused and self._is_last_unattended()):
+            return False
+        self.cancel_event.set()
+        cancel_result = self._build_cancel_result(reason, trigger="manual_override")
+        self.paused = False
+        self._paused_step = None
+        self.pipeline = None
+        if not self._terminal_emitted_for_run:
+            self._terminal_emitted_for_run = True
+            self.completed.emit(cancel_result)
+        self.running_changed.emit(False)
+        return True
+
     def cancel(self) -> None:
         self.cancel_event.set()
         if self.task is not None:
             self.task.request_cancel_active_job(force_shutdown=False)
         if self.paused and self.thread is None:
-            paused_step = self._paused_step
+            cancel_result = self._build_cancel_result("任务已取消", trigger="cancel")
             self.paused = False
             self._paused_step = None
-            unattended = bool(self._last_config and self._last_config.unattended)
-            preset = self._last_preset or {}
-            project_state = self.pipeline.project_state if self.pipeline is not None else {}
-            pack_mode = self._last_config.pack_mode.value if self._last_config is not None else ""
-            self.completed.emit(
-                dict(
-                    ok=False,
-                    status="failed",
-                    message="任务已取消",
-                    interrupted_step=paused_step,
-                    trigger="remote" if unattended else "manual",
-                    unattended=unattended,
-                    cancelled=True,
-                    project_name=str(project_state.get("project_name") or preset.get("project_name") or ""),
-                    preset_name=str(preset.get("preset_name") or preset.get("name") or ""),
-                    preset_id=str(preset.get("id") or (self._last_config.preset_id if self._last_config else "")),
-                    pack_mode=pack_mode,
-                )
-            )
+            self.pipeline = None
+            if not self._terminal_emitted_for_run:
+                self._terminal_emitted_for_run = True
+                self.completed.emit(cancel_result)
             self.running_changed.emit(False)
 
     def _completed(self, result: dict) -> None:
-        self.paused = result.get("status") == "paused" and not self.cancel_event.is_set()
-        self._paused_step = result.get("interrupted_step") if self.paused else None
-        if self.cancel_event.is_set():
+        was_cancelled = self.cancel_event.is_set()
+        status = str(result.get("status") or "")
+        if was_cancelled:
             result = dict(result, cancelled=True)
-            if self._last_config is not None and self._last_config.unattended:
+            if self._is_last_unattended():
                 raw_msg = str(result.get("message") or "").strip()
                 norm_msg = raw_msg if (raw_msg and "取消" in raw_msg) else "任务已取消"
-                result = dict(result, ok=False, status="failed", message=norm_msg)
+                result = dict(
+                    result,
+                    ok=False,
+                    status=NodeStatus.FAILED.value,
+                    message=norm_msg,
+                    trigger=result.get("trigger") or "cancel",
+                    unattended=True,
+                )
+                status = NodeStatus.FAILED.value
+        self.paused = (status == NodeStatus.PAUSED.value) and not was_cancelled
+        if self.paused:
+            raw_step = result.get("interrupted_step")
+            self._paused_step = int(raw_step) if raw_step is not None else None
+        else:
+            self._paused_step = None
+            self._terminal_emitted_for_run = True
         self.completed.emit(result)
 
     def _thread_finished(self) -> None:
@@ -1340,6 +1555,14 @@ class AutoPackOrchestrator(QObject):
             self.thread.deleteLater()
         self.task = None
         self.thread = None
+        if self.paused and self.cancel_event.is_set():
+            cancel_result = self._build_cancel_result("任务已取消", trigger="cancel")
+            self.paused = False
+            self._paused_step = None
+            self.pipeline = None
+            if not self._terminal_emitted_for_run:
+                self._terminal_emitted_for_run = True
+                self.completed.emit(cancel_result)
         self.running_changed.emit(False)
 
     def shutdown(self) -> None:

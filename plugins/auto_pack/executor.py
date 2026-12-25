@@ -433,7 +433,7 @@ class PackExecutor(QObject):
         preset['svn_url'] = url
         if online:
             preset['storage_provider'] = 'dogecloud'
-        config = PipelineConfig(unattended=True, preset_id=preset.get('id', ''))
+        config = PipelineConfig(unattended=True, preset_id=preset.get('id', ''), project_pull_only=True)
         plan = estimate_pipeline_plan(config, preset, history_store=self.controller.timing_store)
         return preset, config, plan.planned_total_sec
 

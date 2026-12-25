@@ -57,7 +57,7 @@ def default_config_values() -> dict[str, Any]:
         "min_free_disk_gb": DEFAULT_MIN_FREE_DISK_GB,
         "auto_continue_after_preview": True,
         "publish_online": False,
-        "project_pull_only": False,
+        "project_pull_only": True,
         "enabled_steps": serialize_enabled_steps(None),
         "slim_mode": DEFAULT_SLIM_MODE.value,
     }
