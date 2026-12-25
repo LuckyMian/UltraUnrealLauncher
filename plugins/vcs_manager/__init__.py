@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 import subprocess
 import threading
 import time
+from typing import Any, Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -54,9 +56,12 @@ from .svn_client import (
     build_cleanup_args,
     build_status_args,
     build_update_args,
+    clear_readonly_for_paths,
     ensure_svn_tmp_dir,
     needs_cleanup_from_error,
+    parse_svn_error_details,
     parse_svn_status_xml,
+    resolve_wc_root_fallback,
 )
 from .svn_panel import SvnRepoDialog
 from .svn_repo_manager_tab import SvnRepoManagerTab
@@ -307,12 +312,11 @@ class VcsCheckerService:
             registry=self._active_procs,
         )
         if code != 0:
-            err_lower = stderr.lower()
             return {
                 "ok": False,
                 "returncode": code, "stderr": stderr, "svn_exe": svn_exe,
                 "repo_root": str(target_path),
-                "locked": ("cleanup" in err_lower or "e155004" in err_lower),
+                "locked": needs_cleanup_from_error(stderr),
                 "incomplete": False,
                 "incomplete_items": [],
                 "local_changes": [],
@@ -381,38 +385,168 @@ class VcsCheckerService:
             "entries": local_list,
         }
 
+    def resolve_svn_wc_root(
+        self,
+        target_path: str,
+        *,
+        timeout: int | float = 15,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """解析 SVN 工作副本根目录：目录自身已含 `.svn` 直接命中，否则优先 `svn info --show-item wc-root`，失败走本地 `.svn` 回退。"""
+        raw = str(target_path or "").strip()
+        if not raw:
+            return ""
+        try:
+            direct = Path(raw)
+            if direct.is_dir() and (direct / ".svn").is_dir():
+                return str(direct)
+        except OSError:
+            pass
+        svn_exe = self.get_svn_executable()
+        if svn_exe:
+            code, stdout, _stderr, _timed_out, cancelled = _invoke_cli_sync(
+                svn_exe,
+                ["info", "--show-item", "wc-root", "--non-interactive", raw],
+                timeout=timeout,
+                cancel_event=cancel_event,
+                registry=self._active_procs,
+            )
+            if not cancelled and code == 0:
+                first_line = next((line.strip() for line in (stdout or "").splitlines() if line.strip()), "")
+                if first_line and (os.sep in first_line or "/" in first_line or ":" in first_line):
+                    return str(Path(first_line))
+        return resolve_wc_root_fallback(raw)
+
+    def _call_cleanup_compat(
+        self,
+        target_path: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        auto_clear_readonly: bool = False,
+        pre_cleanup_hook: Callable[[str], Any] | None = None,
+    ) -> dict:
+        """签名兼容地调用 self.cleanup_svn_repo（兼容单测 monkeypatch）。"""
+        fn = self.cleanup_svn_repo
+        kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if cancel_event is not None and (has_var_kw or "cancel_event" in params):
+                kwargs["cancel_event"] = cancel_event
+            if has_var_kw or "auto_clear_readonly" in params:
+                kwargs["auto_clear_readonly"] = auto_clear_readonly
+            if pre_cleanup_hook is not None and (has_var_kw or "pre_cleanup_hook" in params):
+                kwargs["pre_cleanup_hook"] = pre_cleanup_hook
+        except (TypeError, ValueError):
+            if cancel_event is not None:
+                kwargs["cancel_event"] = cancel_event
+        res = fn(target_path, **kwargs)
+        return res if isinstance(res, dict) else {"ok": bool(res), "error": "" if res else "svn cleanup 失败"}
+
     def cleanup_svn_repo(
         self,
         target_path: str,
         *,
         timeout: int | float = 600,
         cancel_event: threading.Event | None = None,
+        auto_clear_readonly: bool = False,
+        pre_cleanup_hook: Callable[[str], Any] | None = None,
     ) -> dict:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
             return {
                 "ok": False,
+                "wc_root": str(target_path),
+                "attempts": 0,
                 "stdout": "",
                 "stderr": "",
                 "timed_out": False,
                 "cancelled": False,
                 "error": "未检测到 svn.exe 命令行工具",
+                "error_codes": [],
+                "blocked_paths": [],
+                "blocked_rel_paths": [],
+                "readonly_cleared": [],
+                "access_denied": False,
+                "work_queue_stuck": False,
             }
-        ensure_svn_tmp_dir(target_path)
+        wc_root = self.resolve_svn_wc_root(target_path, cancel_event=cancel_event) or str(target_path)
+        pre_cleanup_result: Any = None
+        if callable(pre_cleanup_hook):
+            try:
+                pre_cleanup_result = pre_cleanup_hook(wc_root)
+            except Exception:
+                pre_cleanup_result = None
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "ok": False,
+                "wc_root": wc_root,
+                "attempts": 0,
+                "stdout": "",
+                "stderr": "操作已取消",
+                "timed_out": False,
+                "cancelled": True,
+                "error": "操作已取消",
+                "error_codes": [],
+                "blocked_paths": [],
+                "blocked_rel_paths": [],
+                "readonly_cleared": [],
+                "access_denied": False,
+                "work_queue_stuck": False,
+                "pre_cleanup_result": pre_cleanup_result,
+            }
+
+        ensure_svn_tmp_dir(wc_root)
+        attempts = 1
         code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
             svn_exe,
-            build_cleanup_args(target_path),
+            build_cleanup_args(wc_root),
             timeout=timeout,
             cancel_event=cancel_event,
             registry=self._active_procs,
         )
+        details = parse_svn_error_details(stderr, stdout, wc_root)
+        readonly_cleared: list[str] = []
+
+        # E720005 拒绝访问时，按安全边界解除目标文件只读属性后最多重试 1 次（总计 <= 2 次）
+        if (
+            code != 0
+            and not cancelled
+            and not timed_out
+            and auto_clear_readonly
+            and details.get("access_denied")
+            and details.get("blocked_paths")
+        ):
+            cleared = clear_readonly_for_paths(wc_root, details["blocked_paths"])
+            if cleared:
+                readonly_cleared = cleared
+                ensure_svn_tmp_dir(wc_root)
+                attempts = 2
+                code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
+                    svn_exe,
+                    build_cleanup_args(wc_root),
+                    timeout=timeout,
+                    cancel_event=cancel_event,
+                    registry=self._active_procs,
+                )
+                details = parse_svn_error_details(stderr, stdout, wc_root)
+
         return {
             "ok": code == 0,
+            "wc_root": wc_root,
+            "attempts": attempts,
             "stdout": stdout,
             "stderr": stderr,
             "timed_out": timed_out,
             "cancelled": cancelled,
             "error": "" if code == 0 else (stderr.strip() or stdout.strip() or f"svn cleanup 退出码 {code}"),
+            "error_codes": details["error_codes"],
+            "blocked_paths": details["blocked_paths"],
+            "blocked_rel_paths": details["blocked_rel_paths"],
+            "readonly_cleared": readonly_cleared,
+            "access_denied": bool(details["access_denied"]),
+            "work_queue_stuck": bool(details["work_queue_stuck"]),
+            "pre_cleanup_result": pre_cleanup_result,
         }
 
     def update_svn_repo(
@@ -421,6 +555,8 @@ class VcsCheckerService:
         *,
         idle_timeout: int | float = 600,
         cancel_event: threading.Event | None = None,
+        auto_clear_readonly: bool = True,
+        pre_cleanup_hook: Callable[[str], Any] | None = None,
     ) -> dict:
         svn_exe = self.get_svn_executable()
         if not svn_exe:
@@ -445,11 +581,52 @@ class VcsCheckerService:
             registry=self._active_procs,
         )
         if code != 0 and not cancelled and not timed_out and needs_cleanup_from_error(stderr):
+            first_error = stderr.strip() or stdout.strip()
             ensure_svn_tmp_dir(target_path)
-            if cancel_event is not None:
-                self.cleanup_svn_repo(target_path, cancel_event=cancel_event)
-            else:
-                self.cleanup_svn_repo(target_path)
+            cleanup_res = self._call_cleanup_compat(
+                target_path,
+                cancel_event=cancel_event,
+                auto_clear_readonly=auto_clear_readonly,
+                pre_cleanup_hook=pre_cleanup_hook,
+            )
+            if cleanup_res.get("cancelled"):
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "conflicts": [],
+                    "incomplete": False,
+                    "timed_out": False,
+                    "cancelled": True,
+                    "failed_phase": "cleanup",
+                    "cleanup_ok": False,
+                    "cleanup_result": cleanup_res,
+                    "stdout": str(cleanup_res.get("stdout") or ""),
+                    "stderr": str(cleanup_res.get("stderr") or "操作已取消"),
+                    "error": str(cleanup_res.get("error") or "操作已取消"),
+                }
+            if not cleanup_res.get("ok"):
+                # 严禁在 cleanup 失败后盲目重试 svn update，避免真实 E720005 被 E155037 掩盖
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "conflicts": [],
+                    "incomplete": False,
+                    "timed_out": bool(cleanup_res.get("timed_out")),
+                    "cancelled": False,
+                    "failed_phase": "cleanup",
+                    "cleanup_ok": False,
+                    "cleanup_result": cleanup_res,
+                    "cleanup_attempts": int(cleanup_res.get("attempts") or 1),
+                    "error_codes": list(cleanup_res.get("error_codes") or []),
+                    "blocked_paths": list(cleanup_res.get("blocked_paths") or []),
+                    "blocked_rel_paths": list(cleanup_res.get("blocked_rel_paths") or []),
+                    "readonly_cleared": list(cleanup_res.get("readonly_cleared") or []),
+                    "access_denied": bool(cleanup_res.get("access_denied")),
+                    "original_error": first_error,
+                    "stdout": str(cleanup_res.get("stdout") or ""),
+                    "stderr": str(cleanup_res.get("stderr") or ""),
+                    "error": str(cleanup_res.get("error") or first_error or "svn cleanup 失败"),
+                }
             code, stdout, stderr, timed_out, cancelled = _invoke_cli_sync(
                 svn_exe,
                 build_update_args(target_path),
@@ -525,18 +702,38 @@ class VcsCheckerService:
                 return self.inspect_svn_repo(str(path), include_remote=True)
 
             def _cleanup_svn() -> dict:
-                if cancel_event is not None:
-                    return self.cleanup_svn_repo(str(path), cancel_event=cancel_event)
-                return self.cleanup_svn_repo(str(path))
+                return self._call_cleanup_compat(
+                    str(path),
+                    cancel_event=cancel_event,
+                    auto_clear_readonly=True,
+                )
 
             def _update_svn() -> dict:
                 if cancel_event is not None:
                     return self.update_svn_repo(str(path), cancel_event=cancel_event)
                 return self.update_svn_repo(str(path))
 
+            def _cleanup_failed_payload(cleanup_res: dict) -> dict:
+                if cleanup_res.get("cancelled"):
+                    return {"path": str(path), "vcs_type": "svn", "status": "cancelled", "message": "操作已取消"}
+                return {
+                    "path": str(path),
+                    "vcs_type": "svn",
+                    "status": "error",
+                    "failed_phase": "cleanup",
+                    "cleanup_ok": False,
+                    "error_codes": list(cleanup_res.get("error_codes") or []),
+                    "blocked_rel_paths": list(cleanup_res.get("blocked_rel_paths") or []),
+                    "access_denied": bool(cleanup_res.get("access_denied")),
+                    "readonly_cleared": list(cleanup_res.get("readonly_cleared") or []),
+                    "message": str(cleanup_res.get("error") or "svn cleanup 失败"),
+                }
+
             info = _inspect_svn()
             if not info["ok"] and info.get("locked") and not info.get("cancelled"):
-                _cleanup_svn()
+                cleanup_res = _cleanup_svn()
+                if not cleanup_res.get("ok"):
+                    return _cleanup_failed_payload(cleanup_res)
                 info = _inspect_svn()
             if info.get("cancelled"):
                 return {"path": str(path), "vcs_type": "svn", "status": "cancelled", "message": "操作已取消"}
@@ -587,13 +784,27 @@ class VcsCheckerService:
                     "message": f"远端有 {len(info['remote_updates'])} 项更新待拉取{pull_only_note}",
                 }
             if info.get("incomplete"):
-                _cleanup_svn()
+                cleanup_res = _cleanup_svn()
+                if not cleanup_res.get("ok"):
+                    return _cleanup_failed_payload(cleanup_res)
             upd = _update_svn()
             if upd.get("cancelled"):
                 return {"path": str(path), "vcs_type": "svn", "status": "cancelled", "message": "操作已取消"}
             if not upd["ok"]:
                 status = "conflict" if upd.get("conflicts") else "error"
-                return {"path": str(path), "vcs_type": "svn", "status": status, "message": upd["error"]}
+                err_payload: dict[str, Any] = {
+                    "path": str(path),
+                    "vcs_type": "svn",
+                    "status": status,
+                    "message": upd["error"],
+                }
+                if upd.get("failed_phase"):
+                    err_payload["failed_phase"] = upd["failed_phase"]
+                    err_payload["cleanup_ok"] = bool(upd.get("cleanup_ok", False))
+                    err_payload["error_codes"] = list(upd.get("error_codes") or [])
+                    err_payload["blocked_rel_paths"] = list(upd.get("blocked_rel_paths") or [])
+                    err_payload["access_denied"] = bool(upd.get("access_denied"))
+                return err_payload
             return {
                 "path": str(path),
                 "vcs_type": "svn",

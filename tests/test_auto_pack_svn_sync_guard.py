@@ -316,6 +316,166 @@ class AutoPackSvnSyncGuardTests(unittest.TestCase):
         self.assertEqual(pipeline.step_states[StepId.PROJECT_SYNC].status, NodeStatus.FAILED)
         self.assertNotIn("stage", recorder)
 
+    def test_orchestrator_step3_strict_cleanup_failure_records_structured_fields_and_skips_update(self):
+        """步骤 3 遇到 locked/incomplete 且根目录 cleanup 失败时，绝不再调 svn update，并落盘结构化失败字段。"""
+        recorder: list[str] = []
+        call_log: list[str] = []
+        state = {
+            "project_root": "E:/Demo",
+            "project_name": "Demo",
+            "root_exists": True,
+            "dir_empty": False,
+            "has_svn": True,
+            "has_uproject": True,
+            "svn_url": "http://172.16.1.13:3690/Demo",
+            "cooked": {"target_exists": False},
+            "runtime": {"runtime_ready": False},
+        }
+        oss = {
+            "inspect_project_state": lambda _preset: dict(state),
+            "build_operation_params": lambda _preset, op, ov: {"operation": op, **ov},
+            "create_worker_job": lambda _parent=None: _StubWorkerJob(recorder, {"stage": {"ok": True}}),
+            "get_active_credentials": lambda _preset: {},
+        }
+
+        def inspect_svn(_root, include_remote=True, cancel_event=None):
+            call_log.append("inspect")
+            return {
+                "ok": False,
+                "locked": True,
+                "incomplete": True,
+                "local_changes": [],
+                "remote_updates": [],
+                "conflicts": [],
+                "clean": False,
+                "error": "svn: E155004: Working copy locked",
+            }
+
+        def cleanup_svn(root, cancel_event=None, auto_clear_readonly=False, pre_cleanup_hook=None):
+            call_log.append(f"cleanup:{root}:{auto_clear_readonly}")
+            if callable(pre_cleanup_hook):
+                pre_cleanup_hook(root)
+            return {
+                "ok": False,
+                "wc_root": root,
+                "attempts": 2,
+                "error": "svn: E155009 + E720005: Access is denied",
+                "error_codes": ["E155009", "E720005"],
+                "blocked_rel_paths": [f"Content/WH_UI/Asset_{i}.uasset" for i in range(12)],
+                "access_denied": True,
+                "readonly_cleared": ["Content/WH_UI/Asset_0.uasset"],
+            }
+
+        def update_svn(_root, cancel_event=None):
+            call_log.append("update")
+            return {"ok": True}
+
+        checker = {
+            "resolve_svn_wc_root": lambda _root, cancel_event=None: "E:/Demo",
+            "inspect_svn_repo": inspect_svn,
+            "cleanup_svn_repo": cleanup_svn,
+            "update_svn_repo": update_svn,
+        }
+        ctx = _MockContext({"oss.publisher": oss, "vcs.checker": checker})
+        pipeline = PipelineContext(preset={"id": "p1", "project_root": "E:/Demo"}, config=self._make_base_config())
+        task = _PipelineTask(ctx, pipeline, diagnostic=False, cancel_event=threading.Event())
+        completed_payload: list[dict] = []
+        task.completed.connect(completed_payload.append)
+        with mock.patch("plugins.auto_pack.orchestrator.cleanup_residual_processes", return_value={"terminated_pids": [999], "warnings": []}):
+            task.run()
+
+        self.assertFalse(completed_payload[0]["ok"])
+        self.assertEqual(completed_payload[0]["status"], "failed")
+        step_state = pipeline.step_states[StepId.PROJECT_SYNC]
+        self.assertEqual(step_state.status, NodeStatus.FAILED)
+        self.assertEqual(step_state.result.get("failure_kind"), "svn_lock_cleanup_failed")
+        self.assertEqual(step_state.result.get("error_codes"), ["E155009", "E720005"])
+        self.assertEqual(len(step_state.result.get("blocked_files") or []), 10)
+        self.assertTrue(step_state.result.get("blocked_files_truncated"))
+        self.assertEqual(step_state.result.get("cleanup_attempts"), 2)
+        self.assertTrue(step_state.result.get("access_denied"))
+        self.assertEqual(step_state.result.get("readonly_cleared"), ["Content/WH_UI/Asset_0.uasset"])
+        self.assertEqual(step_state.result.get("process_cleanup", {}).get("terminated_pids"), [999])
+        self.assertNotIn("update", call_log)
+        self.assertNotIn("stage", recorder)
+
+    def test_orchestrator_unattended_auto_cleans_lock_and_continues(self):
+        """远程 unattended 遇 locked/incomplete 自动清理残留进程并执行根目录 cleanup，成功后继续打包。"""
+        recorder: list[str] = []
+        call_log: list[str] = []
+        repo_state = {"locked": True, "incomplete": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            project_root = Path(tmp) / "Demo"
+            (project_root / ".svn").mkdir(parents=True)
+            (project_root / "Demo.uproject").write_text("{}", encoding="utf-8")
+
+            state = {
+                "project_root": str(project_root),
+                "project_name": "Demo",
+                "root_exists": True,
+                "dir_empty": False,
+                "has_svn": True,
+                "has_uproject": True,
+                "svn_url": "http://172.16.1.13:3690/Demo",
+                "cooked": {"target_exists": False},
+                "runtime": {"runtime_ready": False},
+            }
+            oss = {
+                "inspect_project_state": lambda _preset: dict(state),
+                "build_operation_params": lambda _preset, op, ov: {"operation": op, **ov},
+                "create_worker_job": lambda _parent=None: _StubWorkerJob(recorder, {"stage": {"ok": True}}),
+                "get_active_credentials": lambda _preset: {},
+            }
+
+            def inspect_svn(_root, include_remote=True, cancel_event=None):
+                call_log.append(f"inspect:{include_remote}")
+                return {
+                    "ok": not repo_state["locked"],
+                    "locked": repo_state["locked"],
+                    "incomplete": repo_state["incomplete"],
+                    "local_changes": [],
+                    "remote_updates": [],
+                    "conflicts": [],
+                    "clean": not repo_state["locked"] and not repo_state["incomplete"],
+                    "error": "locked" if repo_state["locked"] else "",
+                }
+
+            def cleanup_svn(root, cancel_event=None, auto_clear_readonly=False, pre_cleanup_hook=None):
+                call_log.append("cleanup")
+                repo_state["locked"] = False
+                return {"ok": True, "wc_root": root, "attempts": 1}
+
+            def update_svn(_root, cancel_event=None, auto_clear_readonly=True, pre_cleanup_hook=None):
+                call_log.append("update")
+                repo_state["incomplete"] = False
+                return {"ok": True, "updated": True, "conflicts": [], "incomplete": False}
+
+            checker = {
+                "get_svn_executable": lambda: "svn.exe",
+                "resolve_svn_wc_root": lambda _root, cancel_event=None: str(project_root),
+                "inspect_svn_repo": inspect_svn,
+                "cleanup_svn_repo": cleanup_svn,
+                "update_svn_repo": update_svn,
+            }
+            cfg = self._make_base_config()
+            cfg.unattended = True
+            ctx = _MockContext({"oss.publisher": oss, "vcs.checker": checker})
+            preset = {"id": "p1", "project_root": str(project_root), "svn_url": "http://172.16.1.13:3690/Demo"}
+            pipeline = PipelineContext(preset=preset, config=cfg)
+            task = _PipelineTask(ctx, pipeline, diagnostic=False, cancel_event=threading.Event())
+            completed_payload: list[dict] = []
+            task.completed.connect(completed_payload.append)
+            fake_info = mock.Mock(returncode=0, stdout=b"http://172.16.1.13:3690/Demo\n")
+            with mock.patch("plugins.auto_pack.orchestrator.subprocess.run", return_value=fake_info), \
+                 mock.patch("plugins.auto_pack.orchestrator.cleanup_residual_processes", return_value={"terminated_pids": [], "warnings": []}):
+                task.run()
+
+            self.assertTrue(completed_payload[0]["ok"])
+            self.assertEqual(pipeline.step_states[StepId.PROJECT_SYNC].status, NodeStatus.SUCCESS)
+            self.assertIn("cleanup", call_log)
+            self.assertIn("update", call_log)
+            self.assertIn("stage", recorder)
+
 
 if __name__ == "__main__":
     unittest.main()
