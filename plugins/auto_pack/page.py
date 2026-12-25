@@ -167,6 +167,7 @@ class AutoPackPage(QWidget):
         self._active_step_started_mono: float | None = None
         self._active_sub_progress: dict[str, Any] | None = None
         self._reported_progress = None
+        self._last_result_continuable: bool = False
         self._timing_timer = QTimer(self)
         self._timing_timer.setInterval(200)
         self._timing_timer.timeout.connect(self._on_timing_tick)
@@ -261,9 +262,9 @@ class AutoPackPage(QWidget):
         self.auto_continue_check = QCheckBox("打包预览后自动继续执行打包")
         self.auto_continue_check.setChecked(True)
         self.project_pull_only_check = QCheckBox("项目仓库仅拉取不提交")
-        self.project_pull_only_check.setChecked(False)
+        self.project_pull_only_check.setChecked(True)
         self.project_pull_only_check.setToolTip(
-            "勾选后，步骤 3 同步项目 SVN 仓库时即使本地有未提交改动也不暂停拦截，直接拉取远端更新（遇冲突仍会暂停人工解决）"
+            "默认开启：步骤 3 同步项目 SVN 仓库时忽略普通本地未提交改动并直接拉取远端更新，不执行提交；遇 SVN 冲突仍会暂停等待人工解决（取消勾选则在存在本地改动时暂停拦截）"
         )
         aux_row.addWidget(self.auto_continue_check)
         aux_row.addWidget(self.project_pull_only_check)
@@ -476,7 +477,7 @@ class AutoPackPage(QWidget):
         self.min_disk_spin.setValue(int(cfg.get("min_free_disk_gb", DEFAULT_MIN_FREE_DISK_GB)))
         self.auto_continue_check.setChecked(bool(cfg.get("auto_continue_after_preview", True)))
         self.publish_combo.setCurrentIndex(int(cfg.get("publish_online", False)))
-        self.project_pull_only_check.setChecked(bool(cfg.get("project_pull_only", False)))
+        self.project_pull_only_check.setChecked(bool(cfg.get("project_pull_only", True)))
         self.flowchart.set_enabled_steps(cfg.get("enabled_steps"))
         self.set_slim_mode(cfg.get("slim_mode", DEFAULT_SLIM_MODE.value))
 
@@ -547,13 +548,13 @@ class AutoPackPage(QWidget):
             self._reset_config_fields()
             self._update_preset_summary()
             self._update_profile_summary()
-            self.delete_config_button.setEnabled(False)
+            self._sync_action_buttons()
             if persist_last:
                 self.store.set_last_config_id("")
             return
         self._config_id = cfg["id"]
         self._apply_config_dict(cfg)
-        self.delete_config_button.setEnabled(not self.orchestrator.running)
+        self._sync_action_buttons()
         if persist_last:
             self.store.set_last_config_id(cfg["id"])
 
@@ -712,17 +713,12 @@ class AutoPackPage(QWidget):
             self._apply_preset_selection(target_id, self._desired_oss_preset_name)
         if service is None:
             self.service_notice.setText("未检测到 OSS 发布管理插件，无法执行一键打包")
-            self.quick_init_button.setEnabled(False)
-            self.start_button.setEnabled(False)
-            self.diagnostic_button.setEnabled(False)
         else:
             if self.store.storage_error:
                 self.service_notice.setText("自动打包配置文件损坏，原文件已保留。请修复或移走后重新打开页面；当前仍可手动配置并运行。")
             else:
                 self.service_notice.setText("")
-            self.quick_init_button.setEnabled(not self.orchestrator.running)
-            self.start_button.setEnabled(not self.orchestrator.running and bool(self._presets))
-            self.diagnostic_button.setEnabled(not self.orchestrator.running and bool(self._presets))
+        self._sync_action_buttons()
         self._update_preset_summary()
 
     @Slot()
@@ -780,11 +776,11 @@ class AutoPackPage(QWidget):
                 str(profile.get("id") or ""),
             )
         target_id = self._desired_vcs_profile_id or current_selected_id
-        self.profile_combo.setEnabled(service is not None and not self.orchestrator.running)
         self.profile_combo.blockSignals(False)
         self._apply_profile_selection(target_id, self._desired_vcs_profile_name)
         if service is None:
             self.profile_summary.setText("未启用版本控制插件，将跳过外部仓库同步")
+        self._sync_action_buttons()
         self._update_profile_summary()
 
     def _selected_preset(self) -> dict[str, Any]:
@@ -938,8 +934,74 @@ class AutoPackPage(QWidget):
         elided = self.status_label.fontMetrics().elidedText(raw, Qt.TextElideMode.ElideRight, width)
         self.status_label.setText(elided)
 
+    def _sync_action_buttons(self) -> None:
+        """单一真源：根据 orchestrator 运行态、暂停态与依赖服务统一同步全部操作按钮与编辑控件状态。"""
+        running = bool(self.orchestrator.running or self.orchestrator.thread is not None)
+        paused = bool(self.orchestrator.paused)
+        remote_paused = bool(paused and self.orchestrator._is_last_unattended())
+        has_oss = self._service("oss.publisher") is not None
+        has_vcs = self._service("vcs.profiles") is not None
+        has_presets = bool(self._presets)
+
+        self.config_combo.setEnabled(not running)
+        for button in self.config_buttons:
+            if button is self.delete_config_button:
+                button.setEnabled(not running and bool(self._config_id and self.store.get_config(self._config_id)))
+            else:
+                button.setEnabled(not running)
+        self.select_all_steps_button.setEnabled(not running)
+        self.auto_continue_check.setEnabled(not running)
+        self.publish_combo.setEnabled(not running)
+        self.project_pull_only_check.setEnabled(not running)
+        self.flowchart.set_editing_enabled(not running)
+        for radio in self._slim_mode_buttons.values():
+            radio.setEnabled(not running)
+        self.quick_init_button.setEnabled(not running and has_oss)
+        self.profile_combo.setEnabled(not running and has_vcs)
+
+        # 远程暂停时保留「一键开始打包」可点击（点击后弹窗二次确认先取消远程任务再切换手动打包），
+        # 禁用「仅预检诊断」防止切页 refresh_presets() 误亮。
+        self.start_button.setEnabled(not running and has_oss and has_presets)
+        self.start_button.setToolTip(
+            "当前有远程任务处于暂停态，点击后可确认先取消远程任务并改用手动打包"
+            if remote_paused
+            else ""
+        )
+        self.diagnostic_button.setEnabled(not running and not remote_paused and has_oss and has_presets)
+        self.cancel_button.setEnabled(running or paused)
+
+        if remote_paused:
+            self.continue_button.setText("继续远程任务")
+            self.cancel_button.setText("取消远程任务")
+        else:
+            self.continue_button.setText("从当前步继续")
+            self.cancel_button.setText("取消任务")
+
+        if running:
+            self.continue_button.setEnabled(False)
+        elif remote_paused:
+            self.continue_button.setEnabled(True)
+        else:
+            self.continue_button.setEnabled(bool(self.orchestrator.pipeline is not None and self._last_result_continuable))
+
     @Slot()
     def start_pipeline(self) -> None:
+        if self.orchestrator.paused and self.orchestrator._is_last_unattended():
+            reply = QMessageBox.question(
+                self,
+                "远程任务已暂停",
+                "当前存在已暂停的远程无人值守任务。\n\n"
+                "是否先取消远程任务（向 ERP 回报失败并释放锁），并改用当前配置执行手动打包？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self._sync_action_buttons()
+                return
+            if not self.orchestrator.abort_paused_remote("用户取消已暂停的远程任务并切换为手动打包"):
+                QMessageBox.warning(self, "无法取消远程任务", "当前无法取消已暂停的远程任务，请稍后重试。")
+                self._sync_action_buttons()
+                return
         preset = self._resolve_latest_preset()
         if not preset:
             self._show_interrupt_dialog({
@@ -951,16 +1013,34 @@ class AutoPackPage(QWidget):
         config = self._config()
         if not self._validate_before_start(preset, config):
             return
+        if not self.orchestrator.start(preset, config):
+            QMessageBox.warning(
+                self,
+                "无法启动自动打包",
+                "当前已有任务正在运行或远程任务尚未释放，无法启动新的自动打包任务。",
+            )
+            self._sync_action_buttons()
+            return
+        self._last_result_continuable = False
         self.flowchart.reset()
         self._reset_timing_ui()
         self._update_status_card("准备自动打包…", "启动中", "#58a6ff", "#4f9cff", "正在初始化任务并计算各步骤预计耗时…")
-        self.continue_button.setEnabled(False)
-        self.orchestrator.start(preset, config)
+        self._sync_action_buttons()
 
     @Slot()
     def continue_pipeline(self) -> None:
-        if self.orchestrator.paused and self.orchestrator._last_config.unattended:
-            self.orchestrator.continue_current()
+        if self.orchestrator.paused and self.orchestrator._is_last_unattended():
+            if not self.orchestrator.continue_current():
+                QMessageBox.warning(
+                    self,
+                    "无法继续远程任务",
+                    "当前远程任务状态不可继续，请检查任务状态或点击「取消远程任务」。",
+                )
+                self._sync_action_buttons()
+                return
+            self._last_result_continuable = False
+            self._update_status_card("继续执行远程打包…", "启动中", "#58a6ff", "#4f9cff", "正在继续执行已暂停的远程自动打包任务…")
+            self._sync_action_buttons()
             return
         preset = self._resolve_latest_preset() or self.orchestrator._last_preset
         if not preset:
@@ -968,11 +1048,19 @@ class AutoPackPage(QWidget):
         config = self._config()
         if not self._validate_before_start(preset, config):
             return
+        if not self.orchestrator.continue_current(config, preset=preset):
+            QMessageBox.warning(
+                self,
+                "无法继续自动打包",
+                "当前没有可续跑的任务上下文或已有任务正在运行。",
+            )
+            self._sync_action_buttons()
+            return
+        self._last_result_continuable = False
         self.flowchart.reset()
         self._reset_timing_ui()
         self._update_status_card("继续执行自动打包…", "启动中", "#58a6ff", "#4f9cff", "正在从断点续跑并同步各步骤状态…")
-        if self.orchestrator.continue_current(config, preset=preset):
-            self.continue_button.setEnabled(False)
+        self._sync_action_buttons()
 
     @Slot()
     def run_diagnostic(self) -> None:
@@ -987,10 +1075,19 @@ class AutoPackPage(QWidget):
         config = self._config()
         if not self._validate_before_start(preset, config):
             return
+        if not self.orchestrator.run_diagnostic(preset, config):
+            QMessageBox.warning(
+                self,
+                "无法执行预检诊断",
+                "当前已有任务正在运行或远程任务处于暂停态，无法执行预检诊断。",
+            )
+            self._sync_action_buttons()
+            return
+        self._last_result_continuable = False
         self.flowchart.reset()
         self._reset_timing_ui()
         self._update_status_card("预检诊断中…", "诊断中", "#58a6ff", "#4f9cff", "正在执行环境与依赖预检（不会触发真实构建与发布）…")
-        self.orchestrator.run_diagnostic(preset, config)
+        self._sync_action_buttons()
 
     @Slot()
     def cancel_pipeline(self) -> None:
@@ -1211,7 +1308,11 @@ class AutoPackPage(QWidget):
             finished_ok=ok,
         )
         status_val = str(result.get("status") or "")
-        self.continue_button.setEnabled(status_val in {NodeStatus.PAUSED.value, NodeStatus.FAILED.value})
+        self._last_result_continuable = bool(
+            not ok
+            and status_val in {NodeStatus.PAUSED.value, NodeStatus.FAILED.value}
+            and self.orchestrator.pipeline is not None
+        )
 
         msg = str(result.get("message") or ("任务完成" if ok else "任务已中断"))
         if ok:
@@ -1227,12 +1328,16 @@ class AutoPackPage(QWidget):
                     interrupted_label = ""
             node_st = NodeStatus.PAUSED if status_val == NodeStatus.PAUSED.value else NodeStatus.FAILED
             badge_text, text_color, accent_color = _STATUS_ZH[node_st]
-            title = interrupted_label or f"自动打包{badge_text}"
-            self._update_status_card(title, badge_text, text_color, accent_color, msg)
-            if not getattr(self.orchestrator._last_config, "unattended", False):
-                self._show_interrupt_dialog(result)
+            if self.orchestrator.paused and self.orchestrator._is_last_unattended():
+                title = f"远程任务已暂停 · {interrupted_label}" if interrupted_label else "远程任务已暂停"
+                guide = f"{msg}  |  可处理后点「继续远程任务」，点「取消远程任务」释放锁，或点「一键开始打包」切换手动打包"
+                self._update_status_card(title, badge_text, text_color, accent_color, guide)
             else:
-                self.continue_button.setEnabled(self.orchestrator.paused)
+                title = interrupted_label or f"自动打包{badge_text}"
+                self._update_status_card(title, badge_text, text_color, accent_color, msg)
+                if not self.orchestrator._is_last_unattended():
+                    self._show_interrupt_dialog(result)
+        self._sync_action_buttons()
 
     @Slot(dict)
     def _on_first_pack_confirmation_requested(self, payload: dict) -> None:
@@ -1266,32 +1371,10 @@ class AutoPackPage(QWidget):
 
     @Slot(bool)
     def _running_changed(self, running: bool) -> None:
-        if running and self.orchestrator._last_config.unattended:
+        if running and self.orchestrator._is_last_unattended():
             self.flowchart.reset()
             self._reset_timing_ui()
-        self.config_combo.setEnabled(not running)
-        for button in self.config_buttons:
-            if button is self.delete_config_button:
-                button.setEnabled(not running and bool(self._config_id and self.store.get_config(self._config_id)))
-            else:
-                button.setEnabled(not running)
-        self.select_all_steps_button.setEnabled(not running)
-        self.auto_continue_check.setEnabled(not running)
-        self.publish_combo.setEnabled(not running)
-        self.project_pull_only_check.setEnabled(not running)
-        self.flowchart.set_editing_enabled(not running)
-        for radio in self._slim_mode_buttons.values():
-            radio.setEnabled(not running)
-        self.quick_init_button.setEnabled(not running and self._service("oss.publisher") is not None)
-        self.profile_combo.setEnabled(not running and self._service("vcs.profiles") is not None)
-        self.start_button.setEnabled(not running and bool(self._presets))
-        self.diagnostic_button.setEnabled(not running and bool(self._presets))
-        self.cancel_button.setEnabled(running or self.orchestrator.paused)
-        if self.orchestrator.paused and self.orchestrator._last_config.unattended:
-            self.start_button.setEnabled(False)
-            self.diagnostic_button.setEnabled(False)
-        if running:
-            self.continue_button.setEnabled(False)
+        self._sync_action_buttons()
 
     def shutdown(self) -> None:
         self._shutting_down = True
