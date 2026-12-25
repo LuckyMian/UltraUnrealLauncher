@@ -1188,6 +1188,30 @@ class _PipelineTask(QObject):
         )
         payload = result.as_dict()
         payload["timing"] = timing_record
+        payload["trigger"] = (
+            "diagnostic"
+            if self.diagnostic
+            else ("remote" if self.pipeline.config.unattended else "manual")
+        )
+        payload["unattended"] = bool(self.pipeline.config.unattended)
+        payload["run_id"] = self._run_id
+        payload["project_name"] = str(
+            self.pipeline.project_state.get("project_name")
+            or self.pipeline.preset.get("project_name")
+            or ""
+        )
+        payload["preset_name"] = str(
+            self.pipeline.preset.get("preset_name")
+            or self.pipeline.preset.get("name")
+            or ""
+        )
+        payload["preset_id"] = str(
+            self.pipeline.preset.get("id")
+            or self.pipeline.config.preset_id
+            or ""
+        )
+        payload["pack_mode"] = self.pipeline.config.pack_mode.value
+        payload["cancelled"] = bool(self.cancel_event.is_set())
         self.completed.emit(payload)
 
 
@@ -1215,6 +1239,7 @@ class AutoPackOrchestrator(QObject):
         self.pipeline: PipelineContext | None = None
         self._last_config: PipelineConfig | None = None
         self._last_preset: dict[str, Any] = {}
+        self._paused_step: int | None = None
         self.paused = False
 
     @property
@@ -1225,6 +1250,7 @@ class AutoPackOrchestrator(QObject):
         if self.thread is not None or (self.paused and self._last_config.unattended):
             return False
         self.paused = False
+        self._paused_step = None
         self.cancel_event.clear()
         self._last_config = config or PipelineConfig()
         self._last_preset = dict(preset or {})
@@ -1272,14 +1298,39 @@ class AutoPackOrchestrator(QObject):
         if self.task is not None:
             self.task.request_cancel_active_job(force_shutdown=False)
         if self.paused and self.thread is None:
+            paused_step = self._paused_step
             self.paused = False
-            self.completed.emit(dict(ok=False, status="failed", message="任务已取消"))
+            self._paused_step = None
+            unattended = bool(self._last_config and self._last_config.unattended)
+            preset = self._last_preset or {}
+            project_state = self.pipeline.project_state if self.pipeline is not None else {}
+            pack_mode = self._last_config.pack_mode.value if self._last_config is not None else ""
+            self.completed.emit(
+                dict(
+                    ok=False,
+                    status="failed",
+                    message="任务已取消",
+                    interrupted_step=paused_step,
+                    trigger="remote" if unattended else "manual",
+                    unattended=unattended,
+                    cancelled=True,
+                    project_name=str(project_state.get("project_name") or preset.get("project_name") or ""),
+                    preset_name=str(preset.get("preset_name") or preset.get("name") or ""),
+                    preset_id=str(preset.get("id") or (self._last_config.preset_id if self._last_config else "")),
+                    pack_mode=pack_mode,
+                )
+            )
             self.running_changed.emit(False)
 
     def _completed(self, result: dict) -> None:
         self.paused = result.get("status") == "paused" and not self.cancel_event.is_set()
-        if self.cancel_event.is_set() and self._last_config.unattended:
-            result = dict(result, ok=False, status="failed")
+        self._paused_step = result.get("interrupted_step") if self.paused else None
+        if self.cancel_event.is_set():
+            result = dict(result, cancelled=True)
+            if self._last_config is not None and self._last_config.unattended:
+                raw_msg = str(result.get("message") or "").strip()
+                norm_msg = raw_msg if (raw_msg and "取消" in raw_msg) else "任务已取消"
+                result = dict(result, ok=False, status="failed", message=norm_msg)
         self.completed.emit(result)
 
     def _thread_finished(self) -> None:
