@@ -390,7 +390,8 @@ class AutoPackPauseLockFixTests(unittest.TestCase):
             res = completed_events[0][1]
             self.assertEqual(res["status"], "failed")
             self.assertEqual(res["interrupted_step"], int(StepId.PROJECT_SYNC))
-            self.assertEqual(res["trigger"], "cancel")
+            self.assertEqual(res["trigger"], "remote")
+            self.assertEqual(res["cancel_source"], "cancel")
             self.assertTrue(res["unattended"])
 
             idx_exec_finished = next(i for i, e in enumerate(events) if e[0] == "exec_finished")
@@ -429,7 +430,8 @@ class AutoPackPauseLockFixTests(unittest.TestCase):
             self.assertEqual(len(emitted), 1)
             self.assertEqual(emitted[0]["status"], "failed")
             self.assertEqual(emitted[0]["interrupted_step"], int(StepId.PROJECT_SYNC))
-            self.assertEqual(emitted[0]["trigger"], "cancel")
+            self.assertEqual(emitted[0]["trigger"], "remote")
+            self.assertEqual(emitted[0]["cancel_source"], "cancel")
             self.assertTrue(emitted[0]["unattended"])
 
     def test_page_refresh_presets_does_not_misenable_diagnostic_and_start_prompts_rescue(self):
@@ -505,7 +507,8 @@ class AutoPackPauseLockFixTests(unittest.TestCase):
             self.assertFalse(page.orchestrator.paused)
             self.assertEqual(len(completed_results), 1)
             self.assertEqual(completed_results[0]["status"], "failed")
-            self.assertEqual(completed_results[0]["trigger"], "manual_override")
+            self.assertEqual(completed_results[0]["trigger"], "remote")
+            self.assertEqual(completed_results[0]["cancel_source"], "manual_override")
             self.assertEqual(len(started_manual), 1)
             self.assertFalse(started_manual[0][1].unattended)
 

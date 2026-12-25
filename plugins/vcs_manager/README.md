@@ -1,14 +1,19 @@
 # 版本控制（`vcs_manager`）
 
 - **插件 ID**：`vcs.manager`
-- **当前版本**：`1.4`
-- **最近更新**：`2026-12-16`
+- **当前版本**：`1.5`
+- **最近更新**：`2026-12-25`
 
 ## 功能简介
 
 统一管理本机 SVN 与 Git 仓库及工具环境，提供「仓库管理（SVN + Git 混管）」多配置总表、独立的 SVN/Git 图形化管理面板、冲突解决与 UE 专属过滤规则初始化脚本调用，并通过 `PluginContext` 注册 `vcs.checker`、`vcs.profiles` 服务及右键菜单扩展。
 
 ## 更新日志
+
+### v1.5（2026-12-25）
+
+- 扩展 `svn_client.py` 锁死/工作队列错误识别（`E155037`、`E155009`、带工作副本上下文的 `E720005`），新增 `parse_svn_error_details()`、`resolve_wc_root_fallback()` 与严格限定在 `wc_root` 内的 `clear_readonly_for_paths()`。
+- `VcsCheckerService` 新增 `resolve_svn_wc_root()`，升级 `cleanup_svn_repo()` 始终作用于仓库根目录并支持 `pre_cleanup_hook` 与 `E720005` 去只读后最多重试 1 次；修复 `update_svn_repo()` 与 `sync_single_repo()` 丢弃 `cleanup` 返回值的缺陷，清理失败立即返回真实根因（`failed_phase="cleanup"`），不再盲目重试 `svn update` 掩盖为 `E155037`。
 
 ### v1.4（2026-12-21）
 

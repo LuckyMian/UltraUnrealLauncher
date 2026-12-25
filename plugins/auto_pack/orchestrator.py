@@ -1738,7 +1738,7 @@ class AutoPackOrchestrator(QObject):
     def _is_last_unattended(self) -> bool:
         return bool(getattr(self._last_config, "unattended", False))
 
-    def _build_cancel_result(self, reason: str = "任务已取消", *, trigger: str = "cancel") -> dict[str, Any]:
+    def _build_cancel_result(self, reason: str = "任务已取消", *, cancel_source: str = "cancel") -> dict[str, Any]:
         step_int = self._paused_step
         step_label = ""
         if step_int is not None:
@@ -1750,14 +1750,17 @@ class AutoPackOrchestrator(QObject):
         preset = self._last_preset or {}
         project_state = self.pipeline.project_state if self.pipeline is not None else {}
         pack_mode = self._last_config.pack_mode.value if self._last_config is not None else ""
+        unattended = self._is_last_unattended()
+        run_trigger = "diagnostic" if self._last_diagnostic else ("remote" if unattended else "manual")
         return {
             "ok": False,
             "status": NodeStatus.FAILED.value,
             "message": reason,
             "interrupted_step": step_int,
             "interrupted_step_label": step_label,
-            "trigger": trigger,
-            "unattended": self._is_last_unattended(),
+            "trigger": run_trigger,
+            "cancel_source": cancel_source,
+            "unattended": unattended,
             "cancelled": True,
             "project_name": str(project_state.get("project_name") or preset.get("project_name") or ""),
             "preset_name": str(preset.get("preset_name") or preset.get("name") or ""),
@@ -1871,7 +1874,7 @@ class AutoPackOrchestrator(QObject):
         if self.thread is not None or not (self.paused and self._is_last_unattended()):
             return False
         self.cancel_event.set()
-        cancel_result = self._build_cancel_result(reason, trigger="manual_override")
+        cancel_result = self._build_cancel_result(reason, cancel_source="manual_override")
         self.paused = False
         self._paused_step = None
         self.pipeline = None
@@ -1886,7 +1889,7 @@ class AutoPackOrchestrator(QObject):
         if self.task is not None:
             self.task.request_cancel_active_job(force_shutdown=False)
         if self.paused and self.thread is None:
-            cancel_result = self._build_cancel_result("任务已取消", trigger="cancel")
+            cancel_result = self._build_cancel_result("任务已取消", cancel_source="cancel")
             self.paused = False
             self._paused_step = None
             self._cleanup_residual_for_last_run(
@@ -1914,7 +1917,8 @@ class AutoPackOrchestrator(QObject):
                     ok=False,
                     status=NodeStatus.FAILED.value,
                     message=norm_msg,
-                    trigger=result.get("trigger") or "cancel",
+                    trigger=result.get("trigger") or "remote",
+                    cancel_source="cancel",
                     unattended=True,
                 )
                 status = NodeStatus.FAILED.value
@@ -1935,7 +1939,7 @@ class AutoPackOrchestrator(QObject):
         self.task = None
         self.thread = None
         if self.paused and self.cancel_event.is_set():
-            cancel_result = self._build_cancel_result("任务已取消", trigger="cancel")
+            cancel_result = self._build_cancel_result("任务已取消", cancel_source="cancel")
             self.paused = False
             self._paused_step = None
             self.pipeline = None
